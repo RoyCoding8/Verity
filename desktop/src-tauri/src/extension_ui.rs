@@ -486,3 +486,326 @@ fn validate_answer(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use verity_core::json::parse_json;
+
+    #[test]
+    fn tracks_and_validates_all_four_dialog_kinds() {
+        let now = Instant::now();
+        let mut tracker = ExtensionUiTracker::new();
+
+        let confirm_id = DialogId::parse("dlg-confirm").unwrap();
+        tracker
+            .register_at(
+                PendingDialog {
+                    id: confirm_id.clone(),
+                    kind: DialogKind::Confirm,
+                    title: Some("Proceed?".to_string()),
+                    message: None,
+                    placeholder: None,
+                    prefill: None,
+                    options: Vec::new(),
+                    timeout_ms: None,
+                    deadline_ms: None,
+                },
+                now,
+            )
+            .unwrap();
+
+        assert_eq!(
+            tracker.resolve_at(
+                &confirm_id,
+                ExtensionUiAnswer::Value("yes".to_string()),
+                now
+            ),
+            Err(ExtensionUiError::InvalidAnswerForKind {
+                id: confirm_id.clone(),
+                kind: DialogKind::Confirm,
+            })
+        );
+        assert_eq!(tracker.open_count(), 1);
+
+        let resp = tracker
+            .resolve_at(&confirm_id, ExtensionUiAnswer::Confirmed(true), now)
+            .unwrap();
+        let parsed = parse_json(&resp.to_jsonl()).unwrap();
+        assert_eq!(
+            parsed.get("type").and_then(JsonValue::as_str),
+            Some("extension_ui_response")
+        );
+        assert_eq!(
+            parsed.get("id").and_then(JsonValue::as_str),
+            Some("dlg-confirm")
+        );
+        assert_eq!(
+            parsed.get("confirmed").and_then(JsonValue::as_bool),
+            Some(true)
+        );
+        assert_eq!(tracker.open_count(), 0);
+
+        let select_id = DialogId::parse("dlg-select").unwrap();
+        tracker
+            .register_at(
+                PendingDialog {
+                    id: select_id.clone(),
+                    kind: DialogKind::Select,
+                    title: Some("Pick one".to_string()),
+                    message: None,
+                    placeholder: None,
+                    prefill: None,
+                    options: vec!["alpha".to_string(), "beta".to_string()],
+                    timeout_ms: None,
+                    deadline_ms: None,
+                },
+                now,
+            )
+            .unwrap();
+        assert!(matches!(
+            tracker.resolve_at(
+                &select_id,
+                ExtensionUiAnswer::Value("gamma".to_string()),
+                now
+            ),
+            Err(ExtensionUiError::InvalidSelection { .. })
+        ));
+        let sel_resp = tracker
+            .resolve_at(
+                &select_id,
+                ExtensionUiAnswer::Value("beta".to_string()),
+                now,
+            )
+            .unwrap();
+        let sel_json = parse_json(&sel_resp.to_jsonl()).unwrap();
+        assert_eq!(
+            sel_json.get("value").and_then(JsonValue::as_str),
+            Some("beta")
+        );
+
+        let input_id = DialogId::parse("dlg-input").unwrap();
+        let editor_id = DialogId::parse("dlg-editor").unwrap();
+        tracker
+            .register_at(
+                PendingDialog {
+                    id: input_id.clone(),
+                    kind: DialogKind::Input,
+                    title: None,
+                    message: None,
+                    placeholder: None,
+                    prefill: None,
+                    options: Vec::new(),
+                    timeout_ms: None,
+                    deadline_ms: None,
+                },
+                now,
+            )
+            .unwrap();
+        tracker
+            .register_at(
+                PendingDialog {
+                    id: editor_id.clone(),
+                    kind: DialogKind::Editor,
+                    title: None,
+                    message: None,
+                    placeholder: None,
+                    prefill: None,
+                    options: Vec::new(),
+                    timeout_ms: None,
+                    deadline_ms: None,
+                },
+                now,
+            )
+            .unwrap();
+        let in_resp = tracker
+            .resolve_at(
+                &input_id,
+                ExtensionUiAnswer::Value("hello".to_string()),
+                now,
+            )
+            .unwrap();
+        assert_eq!(
+            parse_json(&in_resp.to_jsonl())
+                .unwrap()
+                .get("value")
+                .and_then(JsonValue::as_str),
+            Some("hello")
+        );
+        let ed_resp = tracker
+            .resolve_at(&editor_id, ExtensionUiAnswer::Cancelled, now)
+            .unwrap();
+        assert_eq!(
+            parse_json(&ed_resp.to_jsonl())
+                .unwrap()
+                .get("cancelled")
+                .and_then(JsonValue::as_bool),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn expires_timed_out_dialogs_idempotently() {
+        let t0 = Instant::now();
+        let mut tracker = ExtensionUiTracker::new();
+        let id = DialogId::parse("dlg-timeout").unwrap();
+        tracker
+            .register_at(
+                PendingDialog {
+                    id: id.clone(),
+                    kind: DialogKind::Input,
+                    title: Some("Timed".to_string()),
+                    message: None,
+                    placeholder: None,
+                    prefill: None,
+                    options: Vec::new(),
+                    timeout_ms: Some(5_000),
+                    deadline_ms: None,
+                },
+                t0,
+            )
+            .unwrap();
+
+        assert!(tracker
+            .purge_expired_at(t0 + Duration::from_secs(4))
+            .is_empty());
+        let expired = tracker.purge_expired_at(t0 + Duration::from_secs(5));
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0].id, id);
+        assert_eq!(expired[0].answer, ExtensionUiAnswer::Cancelled);
+        assert!(tracker
+            .purge_expired_at(t0 + Duration::from_secs(6))
+            .is_empty());
+        assert_eq!(
+            tracker.resolve_at(
+                &id,
+                ExtensionUiAnswer::Cancelled,
+                t0 + Duration::from_secs(6)
+            ),
+            Err(ExtensionUiError::UnknownDialog(id))
+        );
+
+        let id2 = DialogId::parse("dlg-timeout-2").unwrap();
+        let id3 = DialogId::parse("dlg-fresh").unwrap();
+        assert!(tracker
+            .register_at(
+                PendingDialog {
+                    id: id2.clone(),
+                    kind: DialogKind::Confirm,
+                    title: None,
+                    message: None,
+                    placeholder: None,
+                    prefill: None,
+                    options: Vec::new(),
+                    timeout_ms: Some(1_000),
+                    deadline_ms: None,
+                },
+                t0 + Duration::from_secs(6),
+            )
+            .unwrap()
+            .is_empty());
+        let purged_on_register = tracker
+            .register_at(
+                PendingDialog {
+                    id: id3,
+                    kind: DialogKind::Confirm,
+                    title: None,
+                    message: None,
+                    placeholder: None,
+                    prefill: None,
+                    options: Vec::new(),
+                    timeout_ms: None,
+                    deadline_ms: None,
+                },
+                t0 + Duration::from_secs(8),
+            )
+            .unwrap();
+        assert_eq!(purged_on_register.len(), 1);
+        assert_eq!(purged_on_register[0].id, id2);
+        assert_eq!(purged_on_register[0].answer, ExtensionUiAnswer::Cancelled);
+    }
+
+    #[test]
+    fn parses_extension_ui_request_json() {
+        let raw = parse_json(
+            r#"{"type":"extension_ui_request","id":"req-ui-1","method":"select","title":"Choose","description":"Pick target","placeholder":"Search...","prefill":"a","options":["a","b"],"timeoutMs":1500}"#,
+        )
+        .unwrap();
+        let before_ms = system_now_epoch_ms();
+        let dialog = parse_extension_ui_request(&raw).unwrap();
+        assert_eq!(dialog.id.as_str(), "req-ui-1");
+        assert_eq!(dialog.kind, DialogKind::Select);
+        assert_eq!(dialog.title.as_deref(), Some("Choose"));
+        assert_eq!(dialog.message.as_deref(), Some("Pick target"));
+        assert_eq!(dialog.placeholder.as_deref(), Some("Search..."));
+        assert_eq!(dialog.prefill.as_deref(), Some("a"));
+        assert_eq!(dialog.options, vec!["a".to_string(), "b".to_string()]);
+        assert_eq!(dialog.timeout_ms, Some(1500));
+        assert!(dialog.deadline_ms.is_some_and(|d| d >= before_ms + 1500));
+
+        let huge = parse_json(
+            r#"{"type":"extension_ui_request","id":"req-huge","method":"confirm","title":"Huge","timeout":1e20}"#,
+        )
+        .unwrap();
+        let huge_dialog = parse_extension_ui_request(&huge).unwrap();
+        assert_eq!(huge_dialog.id.as_str(), "req-huge");
+        assert_eq!(huge_dialog.timeout_ms, None);
+        assert_eq!(huge_dialog.deadline_ms, None);
+    }
+
+    #[test]
+    fn parses_all_five_fire_and_forget_extension_ui_effects() {
+        let notify = parse_json(
+            r#"{"type":"extension_ui_request","id":"e1","method":"notify","message":"Saved!","notifyType":"info"}"#,
+        )
+        .unwrap();
+        let eff = parse_extension_ui_effect(&notify).unwrap();
+        assert_eq!(eff.method, "notify");
+        assert_eq!(eff.message.as_deref(), Some("Saved!"));
+        assert_eq!(eff.notify_type.as_deref(), Some("info"));
+
+        let status = parse_json(
+            r#"{"type":"extension_ui_request","id":"e2","method":"setStatus","statusKey":"git","statusText":"main"}"#,
+        )
+        .unwrap();
+        let eff = parse_extension_ui_effect(&status).unwrap();
+        assert_eq!(eff.method, "setStatus");
+        assert_eq!(eff.status_key.as_deref(), Some("git"));
+        assert_eq!(eff.status_text.as_deref(), Some("main"));
+
+        let widget = parse_json(
+            r#"{"type":"extension_ui_request","id":"e3","method":"setWidget","widgetKey":"tests","widgetLines":["3 passed","0 failed"]}"#,
+        )
+        .unwrap();
+        let eff = parse_extension_ui_effect(&widget).unwrap();
+        assert_eq!(eff.method, "setWidget");
+        assert_eq!(eff.widget_key.as_deref(), Some("tests"));
+        assert_eq!(
+            eff.widget_lines,
+            Some(vec!["3 passed".to_string(), "0 failed".to_string()])
+        );
+
+        let title = parse_json(
+            r#"{"type":"extension_ui_request","id":"e4","method":"setTitle","title":"Verity - Auth"}"#,
+        )
+        .unwrap();
+        let eff = parse_extension_ui_effect(&title).unwrap();
+        assert_eq!(eff.method, "setTitle");
+        assert_eq!(eff.title.as_deref(), Some("Verity - Auth"));
+
+        let editor_text = parse_json(
+            r#"{"type":"extension_ui_request","id":"e5","method":"set_editor_text","text":"/compact focus on auth"}"#,
+        )
+        .unwrap();
+        let eff = parse_extension_ui_effect(&editor_text).unwrap();
+        assert_eq!(eff.method, "set_editor_text");
+        assert_eq!(eff.text.as_deref(), Some("/compact focus on auth"));
+
+        let confirm = parse_json(
+            r#"{"type":"extension_ui_request","id":"d1","method":"confirm","title":"Sure?"}"#,
+        )
+        .unwrap();
+        assert!(parse_extension_ui_effect(&confirm).is_none());
+    }
+}
