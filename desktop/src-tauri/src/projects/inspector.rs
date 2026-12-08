@@ -208,3 +208,121 @@ pub async fn git_repo_status(project_path: String) -> Result<GitRepoStatus, Stri
 pub async fn git_init_repo(project_path: String) -> Result<GitRepoStatus, String> {
     run_blocking(move || init_git_repo_at(Path::new(project_path.trim()))).await
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fs_util::unique_temp_dir;
+    use std::fs;
+
+    #[test]
+    fn parses_git_status_porcelain_v2_table() {
+        let cases = [
+            (
+                "clean branch with ahead/behind",
+                "# branch.oid 1234567890\n# branch.head main\n# branch.upstream origin/main\n# branch.ab +3 -1\n",
+                GitRepoStatus {
+                    is_git_repo: true,
+                    branch: Some("main".to_string()),
+                    detached: false,
+                    dirty_count: 0,
+                    staged_count: 0,
+                    untracked_count: 0,
+                    ahead: 3,
+                    behind: 1,
+                    is_bare: false,
+                    has_head_commit: true,
+                    is_repo_root: false,
+                },
+            ),
+            (
+                "detached head with staged, dirty, renamed, unmerged, and untracked",
+                concat!(
+                    "# branch.oid 1234567890\n",
+                    "# branch.head (detached)\n",
+                    "1 M. N... 100644 100644 100644 a b staged.rs\n",
+                    "1 .M N... 100644 100644 100644 a b dirty.rs\n",
+                    "1 MM N... 100644 100644 100644 a b both.rs\n",
+                    "2 R. N... 100644 100644 100644 a b R100 new.rs\told.rs\n",
+                    "u UU N... 100644 100644 100644 100644 a b c conflict.rs\n",
+                    "? untracked-a.txt\n",
+                    "? untracked-b.txt\n",
+                    "! ignored.log\n",
+                ),
+                GitRepoStatus {
+                    is_git_repo: true,
+                    branch: None,
+                    detached: true,
+                    dirty_count: 3,
+                    staged_count: 3,
+                    untracked_count: 2,
+                    ahead: 0,
+                    behind: 0,
+                    is_bare: false,
+                    has_head_commit: true,
+                    is_repo_root: false,
+                },
+            ),
+            (
+                "unborn initial branch",
+                "# branch.oid (initial)\n# branch.head main\n",
+                GitRepoStatus {
+                    is_git_repo: true,
+                    branch: Some("main".to_string()),
+                    detached: false,
+                    dirty_count: 0,
+                    staged_count: 0,
+                    untracked_count: 0,
+                    ahead: 0,
+                    behind: 0,
+                    is_bare: false,
+                    has_head_commit: false,
+                    is_repo_root: false,
+                },
+            ),
+        ];
+
+        for (label, input, expected) in cases {
+            assert_eq!(parse_git_status_porcelain_v2(input), expected, "{label}");
+        }
+    }
+
+    #[test]
+    fn non_git_dir_returns_false_and_git_init_initializes_repo() {
+        let dir = unique_temp_dir("git-inspector");
+        let before = read_git_repo_status(&dir).unwrap();
+        assert_eq!(before, GitRepoStatus::default());
+        assert!(!before.is_git_repo);
+
+        fs::write(dir.join("hello.txt"), "hello\n").unwrap();
+        let after = init_git_repo_at(&dir).unwrap();
+        assert!(after.is_git_repo);
+        assert!(!after.detached);
+        assert!(!after.is_bare);
+        assert!(!after.has_head_commit);
+        assert!(after.is_repo_root);
+        assert_eq!(after.untracked_count, 1);
+
+        let nested = dir.join("nested");
+        fs::create_dir_all(&nested).unwrap();
+        let nested_status = read_git_repo_status(&nested).unwrap();
+        assert!(nested_status.is_git_repo);
+        assert!(!nested_status.is_repo_root);
+
+        let bare = unique_temp_dir("git-inspector-bare");
+        assert!(verity_runtime::git::run_git(&bare, &["init", "--bare"])
+            .unwrap()
+            .status
+            .success());
+        let bare_status = read_git_repo_status(&bare).unwrap();
+        assert!(bare_status.is_git_repo);
+        assert!(bare_status.is_bare);
+        assert!(!bare_status.has_head_commit);
+        assert!(bare_status.is_repo_root);
+        assert!(init_git_repo_at(&bare).is_err());
+        assert!(!bare.join(".git").exists());
+
+        let _ = fs::remove_dir_all(&bare);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
