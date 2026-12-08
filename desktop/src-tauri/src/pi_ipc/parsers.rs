@@ -1938,3 +1938,126 @@ pub(super) fn require_non_empty(field: &str, value: &str) -> Result<String, Stri
     }
     Ok(trimmed.to_string())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pi_session::MAX_TOOL_OUTPUT_BYTES;
+
+    #[test]
+    fn tool_call_and_tool_result_preserve_command_args_summary_exit_code_and_detail() {
+        let raw = serde_json::json!({
+            "messages": [
+                {
+                    "id": "a-1",
+                    "role": "assistant",
+                    "timestamp": "2026-12-03T10:00:00Z",
+                    "content": [
+                        {
+                            "type": "toolCall",
+                            "id": "tc-bash",
+                            "name": "bash",
+                            "arguments": { "command": "cargo test -p verity-core" }
+                        },
+                        {
+                            "type": "toolCall",
+                            "id": "tc-read",
+                            "name": "read",
+                            "arguments": { "path": "crates/verity-core/src/lib.rs" }
+                        }
+                    ]
+                },
+                {
+                    "role": "toolResult",
+                    "toolCallId": "tc-bash",
+                    "isError": true,
+                    "details": { "exitCode": 101 },
+                    "content": [{ "type": "text", "text": "test result: FAILED. 1 failed" }]
+                },
+                {
+                    "role": "toolResult",
+                    "toolCallId": "tc-read",
+                    "isError": false,
+                    "content": [{ "type": "text", "text": "pub mod session;" }]
+                }
+            ]
+        })
+        .to_string();
+        let parsed = parse_chat_messages(&parse_json(&raw).unwrap());
+        assert_eq!(parsed.len(), 1);
+        let calls = parsed[0].tool_calls.as_ref().expect("tool calls");
+        assert_eq!(calls.len(), 2);
+
+        assert_eq!(calls[0].id, "tc-bash");
+        assert_eq!(
+            calls[0].command.as_deref(),
+            Some("cargo test -p verity-core")
+        );
+        assert_eq!(calls[0].exit_code, Some(101));
+        assert_eq!(
+            calls[0].detail.as_deref(),
+            Some("test result: FAILED. 1 failed")
+        );
+        assert_eq!(calls[0].status, "error");
+
+        assert_eq!(calls[1].id, "tc-read");
+        assert_eq!(calls[1].command, None);
+        assert_eq!(
+            calls[1].args_summary.as_deref(),
+            Some("crates/verity-core/src/lib.rs")
+        );
+        assert_eq!(calls[1].detail.as_deref(), Some("pub mod session;"));
+
+        assert_eq!(
+            summarize_tool_detail("{\n  \"task_id\": \"t-1\",\n  \"status\": \"cleaned\"\n}")
+                .as_deref(),
+            Some("t-1 (cleaned)")
+        );
+        assert_eq!(
+            summarize_tool_detail("{\n  \"count\": 2\n}").as_deref(),
+            Some("\"count\": 2")
+        );
+        assert_eq!(summarize_tool_detail("{\n}"), None);
+
+        let oversized = "x".repeat(MAX_TOOL_OUTPUT_BYTES + 2048);
+        let capped = truncate_tool_output(oversized);
+        assert!(capped.len() <= MAX_TOOL_OUTPUT_BYTES);
+        assert!(capped.contains("[truncated "));
+    }
+
+    #[test]
+    fn custom_subagent_complete_message_reloads_as_notice() {
+        let raw = serde_json::json!({
+            "messages": [
+                {
+                    "id": "n-1",
+                    "role": "custom",
+                    "customType": "verity-subagent-complete",
+                    "details": { "task_id": "task-1", "status": "completed" },
+                    "timestamp": "2026-12-03T10:01:00Z",
+                    "content": "[verity-subagent-complete] Background delegation finished (task-1)"
+                },
+                {
+                    "id": "n-2",
+                    "role": "assistant",
+                    "timestamp": "2026-12-03T10:02:00Z",
+                    "content": "[verity-subagent-complete] Background delegation finished (task-2)"
+                }
+            ]
+        })
+        .to_string();
+        let parsed = parse_chat_messages(&parse_json(&raw).unwrap());
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].role, "notice");
+        assert_eq!(
+            parsed[0].custom_type.as_deref(),
+            Some("verity-subagent-complete")
+        );
+        assert_eq!(
+            parsed[0].details,
+            Some(serde_json::json!({ "task_id": "task-1", "status": "completed" }))
+        );
+        assert_eq!(parsed[1].role, "notice");
+        assert_eq!(parsed[1].details, None);
+    }
+}
