@@ -21,6 +21,7 @@ pub mod sha256;
 pub mod types;
 pub mod url;
 pub mod verdict;
+pub mod watchdog;
 
 pub use attachments::{
     validate_image_bytes, validate_pending_attachment_meta, validate_pending_attachment_meta_bytes,
@@ -71,4 +72,8 @@ pub use verdict::{
     can_approve_gate_core, classify_kani_core, classify_kani_report, CheckKind, CheckStatus,
     CheckView, CheckerVerdict, GateError, HygieneReport, HygieneViolation, KaniCheck, KaniCheckRef,
     KaniReport, VerdictCore, VerdictReason, VerdictStatus,
+};
+pub use watchdog::{
+    evaluate_watchdog, WatchdogConfig, WatchdogVerdict, DEFAULT_HARD_CAP_SECS,
+    DEFAULT_INACTIVITY_SECS,
 };
