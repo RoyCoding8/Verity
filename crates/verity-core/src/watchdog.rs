@@ -60,3 +60,63 @@ pub const fn evaluate_watchdog(
 
     WatchdogVerdict::Continue { next_deadline_secs }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn evaluate_watchdog_matrix() {
+        let cfg = WatchdogConfig::default();
+        let cases = [
+            (
+                100,
+                100,
+                100,
+                WatchdogVerdict::Continue {
+                    next_deadline_secs: 220,
+                },
+            ),
+            (
+                100,
+                180,
+                219,
+                WatchdogVerdict::Continue {
+                    next_deadline_secs: 300,
+                },
+            ),
+            (100, 100, 220, WatchdogVerdict::InactivityTimeout),
+            (
+                100,
+                1850,
+                1860,
+                WatchdogVerdict::Continue {
+                    next_deadline_secs: 1900,
+                },
+            ),
+            (100, 1900, 1900, WatchdogVerdict::HardCapTimeout),
+            (
+                100,
+                50,
+                80,
+                WatchdogVerdict::Continue {
+                    next_deadline_secs: 220,
+                },
+            ),
+            (
+                u64::MAX - 10,
+                u64::MAX - 5,
+                u64::MAX,
+                WatchdogVerdict::Continue {
+                    next_deadline_secs: u64::MAX,
+                },
+            ),
+        ];
+        for (started, last_activity, now, expected) in cases {
+            assert_eq!(
+                evaluate_watchdog(cfg, started, last_activity, now),
+                expected
+            );
+        }
+    }
+}
