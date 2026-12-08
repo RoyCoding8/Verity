@@ -1,0 +1,40 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Verity",
+  "version": "0.3.0",
+  "identifier": "dev.verity.desktop",
+  "build": {
+    "beforeDevCommand": "npm run sidecar:prepare && npm run dev",
+    "devUrl": "http://localhost:5173",
+    "beforeBuildCommand": "npm run sidecar:prepare -- --release && npm run build",
+    "frontendDist": "../ui/dist"
+  },
+  "bundle": {
+    "externalBin": [
+      "binaries/verity"
+    ],
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ]
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "Verity",
+        "width": 1280,
+        "height": 840,
+        "minWidth": 960,
+        "minHeight": 640,
+        "dragDropEnabled": false
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:"
+    }
+  }
+}
