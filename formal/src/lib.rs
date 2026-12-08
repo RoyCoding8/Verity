@@ -5,3 +5,9 @@ pub(crate) fn pick<T: Copy>(choices: &[T]) -> T {
     choices[idx]
 }
 
+#[cfg(kani)]
+mod check_policy_laws;
+#[cfg(kani)]
+mod desktop_core_laws;
+#[cfg(kani)]
+mod json_laws;
