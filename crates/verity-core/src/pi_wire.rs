@@ -430,3 +430,180 @@ pub fn is_upstream_unavailable_error(message: &str) -> bool {
         || lower.contains("overload")
         || lower.contains("service unavailable")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::json::parse_json;
+
+    #[test]
+    fn boundary_parsers_handle_known_and_unknown_wire_strings() {
+        assert_eq!(WireRole::parse_str("user"), WireRole::User);
+        assert_eq!(WireRole::parse_str("assistant"), WireRole::Assistant);
+        assert_eq!(WireRole::parse_str("toolResult"), WireRole::ToolResult);
+        assert_eq!(WireRole::parse_str("system"), WireRole::Other);
+
+        assert_eq!(WireStopReason::parse_str("stop"), WireStopReason::Stop);
+        assert_eq!(
+            WireStopReason::parse_str("tool_use"),
+            WireStopReason::ToolUse
+        );
+        assert_eq!(WireStopReason::parse_str("error"), WireStopReason::Error);
+        assert_eq!(
+            WireStopReason::parse_str("aborted"),
+            WireStopReason::Aborted
+        );
+        assert_eq!(WireStopReason::parse_str("other"), WireStopReason::Unknown);
+    }
+
+    #[test]
+    fn limits_rpc_record_nesting() {
+        assert!(check_record_depth(r#"{"summary":"[\"{]"}"#).is_ok());
+        let deep = format!(
+            "{}{}",
+            "[".repeat(MAX_RPC_DEPTH + 1),
+            "]".repeat(MAX_RPC_DEPTH + 1)
+        );
+        assert!(matches!(
+            check_record_depth(&deep),
+            Err(PiWireError::Protocol(_))
+        ));
+    }
+
+    #[test]
+    fn extracts_nested_assistant_message_event_text_deltas_only() {
+        let nested = parse_json(
+            r#"{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"hello"}}"#,
+        )
+        .unwrap();
+        assert_eq!(extract_text_delta(&nested), Some("hello"));
+
+        let thinking = parse_json(
+            r#"{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","delta":"secret"}}"#,
+        )
+        .unwrap();
+        assert_eq!(extract_text_delta(&thinking), None);
+
+        let flat = parse_json(r#"{"type":"message_update","delta":"world"}"#).unwrap();
+        assert_eq!(extract_text_delta(&flat), Some("world"));
+
+        let malformed =
+            parse_json(r#"{"type":"message_update","delta":"bad","assistantMessageEvent":{}}"#)
+                .unwrap();
+        assert_eq!(extract_text_delta(&malformed), None);
+    }
+
+    #[test]
+    fn will_retry_clears_prior_assistant_failure() {
+        let mut turn = PromptTurn::default();
+        for raw in [
+            r#"{"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"transient 502"}}"#,
+            r#"{"type":"agent_end","willRetry":true}"#,
+            r#"{"type":"message_update","delta":"recovered"}"#,
+            r#"{"type":"agent_end","willRetry":false}"#,
+            r#"{"type":"agent_settled","aborted":false}"#,
+        ] {
+            let ev = parse_json(raw).unwrap();
+            let settled = turn.accept(&ev, "p1", 4).unwrap();
+            if raw.contains("agent_settled") {
+                assert!(settled);
+            } else {
+                assert!(!settled);
+            }
+        }
+        let out = turn.finish().unwrap();
+        assert_eq!(out.final_text, "recovered");
+        assert!(out.settled);
+
+        let mut unsettled = PromptTurn::default();
+        let ev = parse_json(r#"{"type":"message_update","delta":"partial"}"#).unwrap();
+        assert!(!unsettled.accept(&ev, "p1", 4).unwrap());
+        assert!(!unsettled.finish().unwrap().settled);
+
+        let huge = "a".repeat(MAX_RPC_BYTES + 1);
+        let huge_msg = JsonValue::Object(std::collections::BTreeMap::from([
+            ("type".into(), JsonValue::String("message_end".into())),
+            (
+                "message".into(),
+                JsonValue::Object(std::collections::BTreeMap::from([
+                    ("role".into(), JsonValue::String("assistant".into())),
+                    (
+                        "content".into(),
+                        JsonValue::Array(vec![JsonValue::Object(
+                            std::collections::BTreeMap::from([
+                                ("type".into(), JsonValue::String("text".into())),
+                                ("text".into(), JsonValue::String(huge.clone())),
+                            ]),
+                        )]),
+                    ),
+                ])),
+            ),
+        ]));
+        assert!(matches!(
+            PromptTurn::default().accept(&huge_msg, "p1", 4),
+            Err(PiWireError::Protocol(_))
+        ));
+
+        let huge_settle = JsonValue::Object(std::collections::BTreeMap::from([
+            ("type".into(), JsonValue::String("agent_settled".into())),
+            ("summary".into(), JsonValue::String(huge)),
+        ]));
+        assert!(matches!(
+            PromptTurn::default().accept(&huge_settle, "p1", 4),
+            Err(PiWireError::Protocol(_))
+        ));
+    }
+
+    #[test]
+    fn paired_tool_call_and_execution_start_are_not_double_counted() {
+        let mut turn = PromptTurn::default();
+        for raw in [
+            r#"{"type":"tool_call","toolCallId":"tc-1","name":"read"}"#,
+            r#"{"type":"tool_execution_start","toolCallId":"tc-1","name":"read"}"#,
+            r#"{"type":"tool_call","name":"grep"}"#,
+            r#"{"type":"tool_execution_start","name":"grep"}"#,
+            r#"{"type":"tool_execution_start","name":"ls"}"#,
+            r#"{"type":"agent_settled"}"#,
+        ] {
+            let ev = parse_json(raw).unwrap();
+            let _ = turn.accept(&ev, "p1", 3).unwrap();
+        }
+        let out = turn.finish().unwrap();
+        assert_eq!(out.tool_calls, 3);
+    }
+
+    #[test]
+    fn verify_selected_state_enforces_provider_model_and_thinking() {
+        let ok = parse_json(
+            r#"{"data":{"model":{"provider":"openai","id":"gpt-5"},"thinkingLevel":"high"}}"#,
+        )
+        .unwrap();
+        assert!(verify_selected_state(&ok, "openai", "gpt-5", Some("high")).is_ok());
+        assert!(verify_selected_state(&ok, "openai", "gpt-5", None).is_ok());
+        assert!(verify_selected_state(&ok, "anthropic", "gpt-5", Some("high")).is_err());
+        assert!(verify_selected_state(&ok, "openai", "gpt-4", Some("high")).is_err());
+        assert!(verify_selected_state(&ok, "openai", "gpt-5", Some("low")).is_err());
+    }
+
+    #[test]
+    fn classifies_upstream_unavailable_errors() {
+        for (msg, expected) in [
+            ("HTTP 503 Service Unavailable", true),
+            ("status=503 upstream failed", true),
+            ("429 Too Many Requests", true),
+            ("provider returned auth_unavailable", true),
+            ("model is currently overloaded", true),
+            ("upstream overload detected", true),
+            ("Service Unavailable: try again later", true),
+            ("line 5030 syntax error", false),
+            ("port 14290 refused", false),
+            ("tool call budget exceeded (5/4)", false),
+            (
+                "missing or malformed structured candidate submission",
+                false,
+            ),
+        ] {
+            assert_eq!(is_upstream_unavailable_error(msg), expected, "case: {msg}");
+        }
+    }
+}
