@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/verity-core",
+    "formal",
 ]
 exclude = ["desktop/src-tauri"]
 resolver = "2"
