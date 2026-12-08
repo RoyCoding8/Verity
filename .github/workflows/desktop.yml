@@ -149,3 +149,33 @@ jobs:
           name: desktop-release-${{ matrix.os }}
           path: ${{ runner.temp }}/release-assets/*
           if-no-files-found: error
+
+  release:
+    name: Create draft GitHub Release
+    needs: desktop
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download release assets
+        uses: actions/download-artifact@v4
+        with:
+          pattern: desktop-release-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Create or update draft GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ls -la release-assets
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" release-assets/* --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" release-assets/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --draft \
+              --title "Verity $GITHUB_REF_NAME" \
+              --generate-notes
+          fi
