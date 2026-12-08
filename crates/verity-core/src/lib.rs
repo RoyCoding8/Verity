@@ -16,6 +16,7 @@ pub mod pi_wire;
 pub mod provider;
 pub mod restore_policy;
 pub mod scope;
+pub mod session;
 pub mod sha256;
 pub mod types;
 pub mod url;
@@ -61,6 +62,10 @@ pub use restore_policy::{
     RestoreDiffStatus, RestoreEntryAction,
 };
 pub use scope::{check_scope, check_scope_core, within_str, ScopeError, ScopeViolationKind};
+pub use session::{
+    rollback_session_command, transition_session, SessionActivity, SessionCommand, SessionError,
+    SessionTransition, MAX_PENDING_QUEUE,
+};
 pub use types::{sha256_bytes, CommitOid, RelPath, SpecDigest, TaskId, TypeError, VerifierKind};
 pub use verdict::{
     can_approve_gate_core, classify_kani_core, classify_kani_report, CheckKind, CheckStatus,
