@@ -11,8 +11,10 @@ pub mod json;
 pub mod kani_discover;
 pub mod kani_export;
 pub mod mcp;
+pub mod provider;
 pub mod sha256;
 pub mod types;
+pub mod url;
 pub mod verdict;
 
 pub use attachments::{
@@ -44,6 +46,11 @@ pub use kani_export::{
 pub use mcp::{
     is_valid_jsonrpc_number_id, parse_mcp_envelope, validate_jsonrpc_id, McpEnvelope,
     McpEnvelopeError,
+};
+pub use provider::{
+    provider_env_key_name, validate_external_open_url, validate_external_open_url_bytes,
+    validate_external_sign_in_url, validate_provider_id, validate_provider_id_bytes,
+    validate_provider_url, validate_provider_url_bytes, ProviderError,
 };
 pub use types::{sha256_bytes, CommitOid, RelPath, SpecDigest, TaskId, TypeError, VerifierKind};
 pub use verdict::{
