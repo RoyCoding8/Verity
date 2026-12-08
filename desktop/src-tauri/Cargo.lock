@@ -3876,12 +3876,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "verity-core"
+version = "0.3.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "verity-desktop"
 version = "0.3.0"
 dependencies = [
  "embed-resource",
+ "serde",
  "tauri",
  "tauri-build",
+ "verity-core",
 ]
 
 [[package]]
