@@ -242,3 +242,140 @@ pub fn parse_porcelain_v2_branch(stdout: &str) -> GitPorcelainSummary {
 
     summary
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_branch_ref_is_idempotent() {
+        assert_eq!(normalize_branch_ref("main"), "refs/heads/main");
+        assert_eq!(normalize_branch_ref("refs/heads/main"), "refs/heads/main");
+        assert_eq!(
+            normalize_branch_ref(&normalize_branch_ref("feat/x")),
+            "refs/heads/feat/x"
+        );
+    }
+
+    #[test]
+    fn decide_merge_action_truth_table() {
+        assert_eq!(decide_merge_action(true, true), MergeAction::AlreadyMerged);
+        assert_eq!(decide_merge_action(true, false), MergeAction::AlreadyMerged);
+        assert_eq!(decide_merge_action(false, false), MergeAction::TargetMoved);
+        assert_eq!(
+            decide_merge_action(false, true),
+            MergeAction::ProceedToMerge
+        );
+    }
+
+    #[test]
+    fn parse_raw_diff_z_accepts_regular_and_rejects_symlink_and_submodule() {
+        let ok = b":100644 100755 aaa bbb M\0src/lib.rs\0";
+        assert_eq!(
+            parse_raw_diff_z(ok).unwrap(),
+            vec![RelPath::parse("src/lib.rs").unwrap()]
+        );
+
+        let symlink = b":000000 120000 000 aaa A\0link\0";
+        assert_eq!(
+            parse_raw_diff_z(symlink).unwrap_err(),
+            "non-regular file in committed diff: link"
+        );
+
+        let submodule = b":160000 000000 aaa 000 D\0sub\0";
+        assert_eq!(
+            parse_raw_diff_z(submodule).unwrap_err(),
+            "non-regular file in committed diff: sub"
+        );
+    }
+
+    #[test]
+    fn parse_merge_tree_z_rejects_empty_conflict_list_on_exit_1() {
+        let oid = "a".repeat(40);
+        let clean = format!("{oid}\0");
+        assert_eq!(
+            parse_merge_tree_z(false, clean.as_bytes()).unwrap(),
+            MergeOutcome::Clean {
+                tree_oid: CommitOid::parse(&oid).unwrap()
+            }
+        );
+
+        assert!(parse_merge_tree_z(true, clean.as_bytes()).is_err());
+
+        let conflict = format!("{oid}\0src/lib.rs\0");
+        assert_eq!(
+            parse_merge_tree_z(true, conflict.as_bytes()).unwrap(),
+            MergeOutcome::Conflict {
+                conflicted_paths: vec![RelPath::parse("src/lib.rs").unwrap()]
+            }
+        );
+    }
+
+    #[test]
+    fn parse_cat_file_batch_parses_blobs_skips_missing_and_enforces_limits() {
+        let stream = b"oid1 blob 5\nhello\noid2 missing\noid3 blob 6\na\nb\x00c\n\noid4 blob 0\n\n";
+        let parsed = parse_cat_file_batch(stream, 64).unwrap();
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed["oid1"], b"hello");
+        assert_eq!(parsed["oid3"], b"a\nb\x00c\n");
+        assert_eq!(parsed["oid4"], b"");
+        assert!(!parsed.contains_key("oid2"));
+
+        assert_eq!(
+            parse_cat_file_batch(b"oid1 blob 5", 64).unwrap_err(),
+            "truncated cat-file header"
+        );
+        assert_eq!(
+            parse_cat_file_batch(b"oid1 blob 10\nshort", 64).unwrap_err(),
+            "truncated cat-file body"
+        );
+        assert_eq!(
+            parse_cat_file_batch(b"oid1 blob nope\n", 64).unwrap_err(),
+            "invalid size in cat-file header"
+        );
+        assert!(parse_cat_file_batch(b"oid1 blob 5\nhello\n", 4)
+            .unwrap_err()
+            .contains("exceeds supported limit"));
+    }
+
+    #[test]
+    fn parse_porcelain_v2_branch_parses_headers_counts_and_detached_head() {
+        let attached = "# branch.oid 0123456789abcdef0123456789abcdef01234567
+# branch.head main
+# branch.upstream origin/main
+# branch.ab +3 -2
+1 M. N... 100644 100644 100644 aaa bbb src/staged.rs
+1 .M N... 100644 100644 100644 aaa bbb src/dirty.rs
+2 RM N... 100644 100644 100644 aaa bbb R100 src/new.rs\tsrc/old.rs
+u UU N... 100644 100644 100644 100644 aaa bbb ccc src/conflict.rs
+? untracked.txt
+! ignored.log
+";
+        assert_eq!(
+            parse_porcelain_v2_branch(attached),
+            GitPorcelainSummary {
+                branch: Some("main".to_string()),
+                detached: false,
+                dirty_count: 3,
+                staged_count: 2,
+                untracked_count: 1,
+                ahead: 3,
+                behind: 2,
+            }
+        );
+
+        let detached = "# branch.oid (initial)\r\n# branch.head (detached)\r\n";
+        assert_eq!(
+            parse_porcelain_v2_branch(detached),
+            GitPorcelainSummary {
+                branch: None,
+                detached: true,
+                dirty_count: 0,
+                staged_count: 0,
+                untracked_count: 0,
+                ahead: 0,
+                behind: 0,
+            }
+        );
+    }
+}

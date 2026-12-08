@@ -6,6 +6,7 @@ pub mod delegation;
 pub mod extension_ui_core;
 pub mod git_parse;
 pub mod hygiene;
+pub mod json;
 pub mod sha256;
 pub mod types;
 pub mod verdict;
