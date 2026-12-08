@@ -541,3 +541,124 @@ fn check_ignored_collisions(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paths_collide_checks_exact_and_directory_prefix_boundaries() {
+        for (ignored, changed, expected) in [
+            ("out.log", "out.log", true),
+            ("build/", "build/app.js", true),
+            ("build", "build/app.js", true),
+            ("build/cache.dat", "build", true),
+            ("build/", "build2/app.js", false),
+            (".verity/", "affected.txt", false),
+            ("", "affected.txt", false),
+        ] {
+            assert_eq!(
+                paths_collide(ignored, changed),
+                expected,
+                "paths_collide({ignored:?}, {changed:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn integrate_branch_refuses_to_overwrite_colliding_ignored_file_or_dir() {
+        let dir = std::env::temp_dir().join(format!(
+            "verity-git-ignore-collision-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(run_git(&dir, &["init", "-b", "main"])
+            .unwrap()
+            .status
+            .success());
+        std::fs::write(
+            dir.join(".gitignore"),
+            "local.env
+ignored_dir/
+",
+        )
+        .unwrap();
+        let base = commit_worktree_changes(&dir, "base").unwrap();
+
+        for (case, ignored_rel, merged_rel) in [
+            ("file", "local.env", "local.env"),
+            ("dir", "ignored_dir/secret.txt", "ignored_dir/tracked.txt"),
+        ] {
+            assert!(
+                run_git(&dir, &["checkout", "-B", "candidate", base.as_str()])
+                    .unwrap()
+                    .status
+                    .success()
+            );
+            let target_file = dir.join(merged_rel);
+            if let Some(parent) = target_file.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(
+                &target_file,
+                "from-merge
+",
+            )
+            .unwrap();
+            assert!(run_git(&dir, &["add", "-f", merged_rel])
+                .unwrap()
+                .status
+                .success());
+            assert!(run_git(
+                &dir,
+                &[
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "commit",
+                    "-m",
+                    "add colliding file",
+                ],
+            )
+            .unwrap()
+            .status
+            .success());
+            let merged = read_ref(&dir, "HEAD").unwrap().unwrap();
+
+            assert!(run_git(&dir, &["checkout", "main"])
+                .unwrap()
+                .status
+                .success());
+            let local_file = dir.join(ignored_rel);
+            if let Some(parent) = local_file.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(
+                &local_file,
+                "keep-local
+",
+            )
+            .unwrap();
+
+            let err = integrate_branch(&dir, "refs/heads/main", &merged, &base).unwrap_err();
+            assert!(
+                err.to_string().contains("ignored path"),
+                "{case}: unexpected error: {err}"
+            );
+            assert_eq!(
+                read_ref(&dir, "refs/heads/main").unwrap(),
+                Some(base.clone())
+            );
+            assert_eq!(
+                std::fs::read_to_string(&local_file).unwrap(),
+                "keep-local
+"
+            );
+            let _ = std::fs::remove_file(&local_file);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
