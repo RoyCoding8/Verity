@@ -1,0 +1,16 @@
+[package]
+name = "verity-cli"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Headless CLI and local STDIO MCP server for Verity"
+
+[[bin]]
+name = "verity"
+path = "src/main.rs"
+
+[dependencies]
+ctrlc = { version = "3", features = ["termination"] }
+serde_json = "1"
+verity-core = { path = "../verity-core" }
+verity-runtime = { path = "../verity-runtime" }
