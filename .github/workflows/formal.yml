@@ -283,3 +283,106 @@ jobs:
           VERITY_KANI="$checkers/kani" VERITY_CARGO_KANI="$checkers/cargo-kani" \
             cargo test --locked -p verity-runtime --test delegation_formal_live \
               live_formal_kani_checks_candidate_and_rejects_invalid_controls -- --exact --ignored --nocapture
+
+  verus:
+    name: Verus proofs
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Select core verification
+        id: affected
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          paths="crates/ formal/ .github/workflows/formal.yml Cargo.toml Cargo.lock"
+          if [ "$EVENT_NAME" = pull_request ] && [ -n "$BASE_SHA" ] && \
+            git diff --quiet "$BASE_SHA...HEAD" -- $paths; then
+            echo 'run=false' >> "$GITHUB_OUTPUT"
+          elif [ "$EVENT_NAME" = push ] && [ -n "$BEFORE_SHA" ] && [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ] && \
+            git cat-file -e "$BEFORE_SHA^{commit}" 2>/dev/null && \
+            git diff --quiet "$BEFORE_SHA..HEAD" -- $paths; then
+            echo 'run=false' >> "$GITHUB_OUTPUT"
+          else
+            echo 'run=true' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install pinned Verus and prove core decisions
+        if: steps.affected.outputs.run == 'true'
+        run: |
+          version=0.2026.11.22.1ce6a59
+          archive="$RUNNER_TEMP/verus.zip"
+          curl --fail --location --retry 3 --output "$archive" \
+            "https://github.com/verus-lang/verus/releases/download/release/$version/verus-$version-x86-linux.zip"
+          printf '%s  %s\n' c955d5958877f4f907cce80aa996d4239a481984829d82e325938c7bf242b0db "$archive" | sha256sum --check
+          unzip -q "$archive" -d "$RUNNER_TEMP"
+          rustup toolchain install 1.100.0 --profile minimal
+          "$RUNNER_TEMP/verus-x86-linux/verus" --cfg verus_only --edition 2021 --crate-type lib \
+            '-Zcrate-attr=feature(proc_macro_hygiene,sized_hierarchy)' --time crates/verity-core/src/lib.rs
+
+      - name: Qualify native Verus delegation checks
+        if: steps.affected.outputs.run == 'true'
+        env:
+          VERITY_VERUS: ${{ runner.temp }}/verus-x86-linux/verus
+        run: |
+          cargo test --locked -p verity-runtime --test delegation_formal_live \
+            live_formal_verus_checks_candidate_and_rejects_invalid_controls -- --exact --ignored --nocapture
+
+  lean:
+    name: Lean contract checks (live Linux)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Select Lean verification
+        id: affected
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          paths="crates/verity-core/ crates/verity-runtime/ .github/workflows/formal.yml Cargo.toml Cargo.lock"
+          if [ "$EVENT_NAME" = pull_request ] && [ -n "$BASE_SHA" ] && \
+            git diff --quiet "$BASE_SHA...HEAD" -- $paths; then
+            echo 'run=false' >> "$GITHUB_OUTPUT"
+          elif [ "$EVENT_NAME" = push ] && [ -n "$BEFORE_SHA" ] && [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ] && \
+            git cat-file -e "$BEFORE_SHA^{commit}" 2>/dev/null && \
+            git diff --quiet "$BEFORE_SHA..HEAD" -- $paths; then
+            echo 'run=false' >> "$GITHUB_OUTPUT"
+          else
+            echo 'run=true' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install Rust toolchain
+        if: steps.affected.outputs.run == 'true'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Lean archive support
+        if: steps.affected.outputs.run == 'true'
+        run: sudo apt-get update && sudo apt-get install -y zstd
+
+      - name: Install Lean 4.35.0
+        if: steps.affected.outputs.run == 'true'
+        run: |
+          archive="$RUNNER_TEMP/lean.tar.zst"
+          curl --fail --location --retry 3 --output "$archive" \
+            https://github.com/leanprover/lean4/releases/download/v4.35.0/lean-4.35.0-linux.tar.zst
+          echo "7289597a44543246c9227b8cae501767e095ce17f6d448b95fc4a8dc97268f6d  $archive" | sha256sum --check
+          mkdir -p "$RUNNER_TEMP/lean"
+          tar --zstd --extract --file "$archive" --directory "$RUNNER_TEMP/lean" --strip-components=1
+
+      - name: Qualify native Lean delegation checks
+        if: steps.affected.outputs.run == 'true'
+        run: |
+          lean_bin="$RUNNER_TEMP/lean/bin"
+          export PATH="$lean_bin:$PATH"
+          cargo test --locked -p verity-runtime --test delegation_formal_live \
+            live_formal_lean_checks_candidate_and_rejects_invalid_controls -- --exact --ignored --nocapture
