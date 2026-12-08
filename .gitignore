@@ -1,4 +1,7 @@
 target/
+/node_modules/
+/desktop/ui/node_modules/
+/desktop/ui/dist/
 /.verity/
 .worktrees/
 tmp/

@@ -1,0 +1,12 @@
+{
+  "name": "verity",
+  "version": "0.2.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "description": "Verity: local-first desktop app and CLI for verified Pi coding-agent delegation",
+  "scripts": {
+    "setup": "npm --prefix desktop/ui install",
+    "dev": "npm --prefix desktop/ui run dev",
+    "build": "npm --prefix desktop/ui run build"
+  }
+}
