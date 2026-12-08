@@ -99,3 +99,33 @@ pub fn provider_env_key_name(id: &str) -> String {
         .collect();
     format!("VERITY_DESKTOP_KEY_{suffix}")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn provider_id_and_env_key_name_match_desktop_policy() {
+        assert_eq!(
+            validate_provider_id("my-provider_1"),
+            Ok("my-provider_1".to_string())
+        );
+        assert_eq!(validate_provider_id(&"a".repeat(64)), Ok("a".repeat(64)));
+        assert_eq!(
+            validate_provider_id(""),
+            Err(ProviderError::InvalidProviderIdLength)
+        );
+        assert_eq!(
+            validate_provider_id(&"a".repeat(65)),
+            Err(ProviderError::InvalidProviderIdLength)
+        );
+        assert_eq!(
+            validate_provider_id("bad.id"),
+            Err(ProviderError::InvalidProviderIdChar)
+        );
+        assert_eq!(
+            provider_env_key_name("open-router_v2"),
+            "VERITY_DESKTOP_KEY_OPEN_ROUTER_V2"
+        );
+    }
+}
