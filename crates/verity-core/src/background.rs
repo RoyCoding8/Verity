@@ -196,3 +196,89 @@ impl WakeQueue {
         batch
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn background_threshold_matrix() {
+        let cases = [
+            (0, 0, false),
+            (0, 999, false),
+            (10, 0, false),
+            (10, 9, false),
+            (10, 10, true),
+            (10, 25, true),
+        ];
+        for (secs, elapsed, expected) in cases {
+            assert_eq!(
+                BackgroundThreshold::new(secs).should_auto_background(elapsed),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn task_run_state_transitions_and_abort_detachment() {
+        let states = [
+            TaskRunState::Foreground,
+            TaskRunState::Backgrounded,
+            TaskRunState::CompletedPendingWake,
+            TaskRunState::Notified,
+        ];
+        for state in states {
+            assert_eq!(
+                parent_abort_cancels(state),
+                state == TaskRunState::Foreground
+            );
+            assert_eq!(
+                transition_to_background(state).is_ok(),
+                state == TaskRunState::Foreground
+            );
+        }
+
+        let bg = transition_to_background(TaskRunState::Foreground).unwrap();
+        assert_eq!(bg, TaskRunState::Backgrounded);
+        assert!(!parent_abort_cancels(bg));
+        assert!(transition_to_background(bg).is_err());
+
+        let pending = record_completion(bg);
+        assert_eq!(pending, TaskRunState::CompletedPendingWake);
+        assert_eq!(
+            record_completion(pending),
+            TaskRunState::CompletedPendingWake
+        );
+        assert_eq!(
+            record_completion(TaskRunState::Foreground),
+            TaskRunState::Notified
+        );
+        assert_eq!(
+            record_completion(TaskRunState::Notified),
+            TaskRunState::Notified
+        );
+    }
+
+    #[test]
+    fn wake_queue_deduplicates_preserves_fifo_and_respects_capacity() {
+        let mut queue = WakeQueue::new(2);
+        assert!(queue.enqueue_once("task-1"));
+        assert!(!queue.enqueue_once("task-1"));
+        assert!(queue.enqueue_once("task-2"));
+        assert!(!queue.enqueue_once("task-3"));
+        assert!(!queue.has_notified("task-3"));
+
+        assert_eq!(queue.drain_batch(0), Vec::<String>::new());
+        assert_eq!(queue.drain_batch(1), vec!["task-1".to_string()]);
+        assert!(!queue.enqueue_once("task-1"));
+        assert!(queue.enqueue_once("task-3"));
+
+        assert_eq!(
+            queue.drain_batch(5),
+            vec!["task-2".to_string(), "task-3".to_string()]
+        );
+        assert!(queue.is_empty());
+        assert!(!queue.enqueue_once("task-2"));
+        assert!(!queue.enqueue_once("task-3"));
+    }
+}
