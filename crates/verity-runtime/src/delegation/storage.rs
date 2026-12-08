@@ -990,3 +990,224 @@ pub fn load_transcript(repo: &Path, task_id: &str) -> Result<Option<serde_json::
     let parsed: serde_json::Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
     Ok(Some(parsed))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            loop {
+                let unique = NEXT.fetch_add(1, Ordering::Relaxed);
+                let path = std::env::temp_dir().join(format!(
+                    "verity-storage-cleanup-{}-{unique}-{label}",
+                    std::process::id()
+                ));
+                match fs::create_dir(&path) {
+                    Ok(()) => return Self(path),
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(error) => panic!("create {}: {error}", path.display()),
+                }
+            }
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn setup_partial_removal_fixture(
+        label: &str,
+        task_name: &str,
+        write_intent: bool,
+    ) -> (TempDir, PathBuf, PathBuf, PathBuf, CommitOid, String) {
+        let temp = TempDir::new(label);
+        let repo = temp.0.join("repo");
+        fs::create_dir(&repo).unwrap();
+        assert!(git::run_git(&repo, &["init", "-b", "main"])
+            .unwrap()
+            .status
+            .success());
+        fs::write(
+            repo.join(".gitignore"),
+            ".verity/
+",
+        )
+        .unwrap();
+        fs::write(
+            repo.join("file.txt"),
+            "base
+",
+        )
+        .unwrap();
+        let base = git::commit_worktree_changes(&repo, "base").unwrap();
+
+        let repo = repository(&repo).unwrap();
+        let task = TaskId::parse(task_name).unwrap();
+        let worktree = repo.join(".verity/worktrees").join(task.as_str());
+        git::create_worktree(&repo, &worktree, &task, &base).unwrap();
+        fs::write(
+            worktree.join("file.txt"),
+            "candidate
+",
+        )
+        .unwrap();
+        let candidate = git::commit_worktree_changes(&worktree, "candidate").unwrap();
+
+        let candidate_ref = candidate_ref_for(&task);
+        git::update_ref_cas(&repo, &candidate_ref, &candidate, None).unwrap();
+
+        let directory = task_dir(&repo, &task).unwrap();
+        private_directory(&directory).unwrap();
+        let result = DelegationResult {
+            schema_version: verity_core::delegation::SCHEMA_VERSION,
+            task_id: task.as_str().into(),
+            mode: "unchecked".into(),
+            lifecycle: Lifecycle::Completed,
+            checking: CheckingOutcome::NotChecked,
+            reason: "unchecked complete".into(),
+            provider: "openai".into(),
+            model: "gpt-5".into(),
+            thinking: None,
+            worktree_path: Some(worktree.to_string_lossy().into_owned()),
+            base_commit: Some(base.as_str().into()),
+            candidate_commit: Some(candidate.as_str().into()),
+            checked_commit: None,
+            request_digest: "0".repeat(64),
+            checks: vec![],
+            evidence: vec![],
+            summary: String::new(),
+            elapsed_ms: 0,
+            tool_calls: 0,
+            claim_limits: vec![],
+            cleaned_up: false,
+            failure_kind: None,
+            phase: None,
+        };
+        atomic_write(&directory.join("result.json"), &result.to_json()).unwrap();
+
+        let intent_path = directory.join(CLEANUP_INTENT_FILE);
+        if write_intent {
+            let canonical_worktree =
+                checks::external_native_path(&worktree.canonicalize().unwrap());
+            let token = generate_cleanup_token(task.as_str(), candidate.as_str());
+            atomic_write(&worktree.join(CLEANUP_TOKEN_FILE), &token).unwrap();
+            write_cleanup_intent(
+                &intent_path,
+                candidate.as_str(),
+                &canonical_worktree,
+                &token,
+            )
+            .unwrap();
+        }
+
+        fs::remove_file(worktree.join(".git")).unwrap();
+        let admin_dir = git::git_common_dir(&repo)
+            .unwrap()
+            .join("worktrees")
+            .join(task.as_str());
+        if admin_dir.exists() {
+            fs::remove_dir_all(&admin_dir).unwrap();
+        }
+        fs::write(
+            worktree.join("remnant.txt"),
+            "locked-during-first-attempt\n",
+        )
+        .unwrap();
+
+        (temp, repo, worktree, intent_path, candidate, candidate_ref)
+    }
+
+    #[test]
+    fn cleanup_retries_after_partial_worktree_removal_with_matching_intent() {
+        for (label, task_name, leave_stale_git_file) in [
+            ("retry-ok", "partial-retry", false),
+            ("retry-stale-git", "partial-stale-git", true),
+        ] {
+            let (_temp, repo, worktree, intent_path, candidate, candidate_ref) =
+                setup_partial_removal_fixture(label, task_name, true);
+            if leave_stale_git_file {
+                fs::write(worktree.join(".git"), "gitdir: /nonexistent/stale\n").unwrap();
+            }
+
+            let cleaned = cleanup(&repo, task_name, candidate.as_str()).unwrap();
+            assert!(cleaned.cleaned_up, "{label}");
+            assert!(!worktree.exists(), "{label}");
+            assert!(!intent_path.exists(), "{label}");
+            assert_eq!(
+                git::read_ref(&repo, &candidate_ref).unwrap(),
+                None,
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn cleanup_partial_removal_retry_rejects_mismatched_candidate_ref_or_token() {
+        let (_temp, repo, worktree, intent_path, candidate, candidate_ref) =
+            setup_partial_removal_fixture("retry-mismatch", "partial-mismatch", true);
+
+        let other = git::read_ref(&repo, "HEAD").unwrap().unwrap();
+        assert_ne!(other, candidate);
+        git::update_ref_cas(&repo, &candidate_ref, &other, Some(&candidate)).unwrap();
+
+        let err = cleanup(&repo, "partial-mismatch", candidate.as_str()).unwrap_err();
+        assert!(
+            err.contains("cleanup candidate ref or worker HEAD changed"),
+            "{err}"
+        );
+        assert!(worktree.exists());
+        assert!(intent_path.exists());
+
+        for (label, task, with_intent, corrupt_token) in [
+            ("retry-bad-token", "partial-bad-token", true, true),
+            ("retry-no-intent", "partial-no-intent", false, false),
+        ] {
+            let (_t, r, wt, _intent, cand, _rref) =
+                setup_partial_removal_fixture(label, task, with_intent);
+            if corrupt_token {
+                fs::write(wt.join(CLEANUP_TOKEN_FILE), "wrong-token").unwrap();
+            }
+            assert!(cleanup(&r, task, cand.as_str()).is_err(), "{label}");
+            assert!(wt.exists(), "{label}");
+        }
+    }
+
+    #[test]
+    fn cancel_enforces_exact_case_and_load_reconciles_dead_running_tasks() {
+        let (_temp, repo, _worktree, _intent_path, candidate, _candidate_ref) =
+            setup_partial_removal_fixture("cancel-reconcile", "TaskCase", false);
+        let dir = task_dir(&repo, &TaskId::parse("TaskCase").unwrap()).unwrap();
+
+        let mut running = load_result(&repo, "TaskCase").unwrap();
+        running.lifecycle = Lifecycle::Running;
+        running.checking = CheckingOutcome::Pending;
+        atomic_write(&dir.join("result.json"), &running.to_json()).unwrap();
+        let active = ActiveTask::acquire_new(dir.join("active")).unwrap();
+
+        assert_eq!(
+            load_result(&repo, "TaskCase").unwrap().lifecycle,
+            Lifecycle::Running
+        );
+        assert!(cancel(&repo, "taskcase").is_err());
+        assert!(!dir.join("cancel-requested").exists());
+        cancel(&repo, "TaskCase").unwrap();
+        assert!(dir.join("cancel-requested").is_file());
+
+        drop(active);
+        let loaded = load_result(&repo, "TaskCase").unwrap();
+        assert_eq!(loaded.lifecycle, Lifecycle::Failed);
+        assert_eq!(loaded.checking, CheckingOutcome::Failed);
+        assert!(loaded.reason.contains("interrupted"), "{}", loaded.reason);
+        assert_eq!(loaded.candidate_commit.as_deref(), Some(candidate.as_str()));
+        let listed = list_results(&repo).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].lifecycle, Lifecycle::Failed);
+    }
+}
