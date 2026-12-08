@@ -12,6 +12,7 @@ pub mod kani_discover;
 pub mod kani_export;
 pub mod mcp;
 pub mod mcp_config;
+pub mod pi_wire;
 pub mod provider;
 pub mod sha256;
 pub mod types;
