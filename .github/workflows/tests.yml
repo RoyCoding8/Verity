@@ -1,0 +1,77 @@
+name: Tests and lints
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    name: Native harness (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Install pinned Pi for native delegation
+        run: npm install --global @earendil-works/pi-coding-agent@1.5.2
+
+      - name: Install pinned Python test runner
+        run: python -m pip install pytest==9.0.3
+
+      - name: Verify test reporter failures and stable identities
+        run: node --test crates/verity-runtime/tests/check-runners.test.mjs
+
+      - name: Check formatting
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Run workspace tests
+        run: cargo test --locked --workspace
+
+      - name: Build the native CLI
+        run: cargo build --locked -p verity-cli
+
+      - name: Verify dedicated worker tool boundaries
+        env:
+          VERITY_REQUIRE_PI: '1'
+        run: node --test crates/verity-runtime/tests/worker-policy.test.mjs
+
+      - name: Install pinned TLC
+        shell: bash
+        run: bash formal/tla/install-tool.sh "$RUNNER_TEMP/tla2tools.jar"
+
+      - name: Verify real Pi delegation against an offline provider
+        env:
+          VERITY_TLC_JAR: ${{ runner.temp }}/tla2tools.jar
+        run: node scripts/verify-delegation.mjs
+
+      - name: Qualify native TLC delegation
+        env:
+          VERITY_TLC_JAR: ${{ runner.temp }}/tla2tools.jar
+        run: cargo test --locked -p verity-runtime --test delegation_formal_live live_formal_tlc_checks_candidate_and_rejects_invalid_controls -- --exact --ignored --nocapture
