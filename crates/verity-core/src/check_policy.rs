@@ -1,5 +1,5 @@
-use crate::hygiene::tla_code;
 use crate::delegation::Obligation;
+use crate::hygiene::tla_code;
 use std::collections::BTreeSet;
 use std::fmt;
 

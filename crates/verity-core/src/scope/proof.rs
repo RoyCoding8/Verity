@@ -1,6 +1,6 @@
 use super::{ScopeError, ScopeViolationKind};
-use core::marker::PointeeSized;
 use crate::types::RelPath;
+use core::marker::PointeeSized;
 use vstd::prelude::*;
 use vstd::utf8::encode_utf8;
 
