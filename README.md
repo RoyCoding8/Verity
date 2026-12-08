@@ -4,7 +4,7 @@ Local-first CLI for delegating coding tasks to Pi agents. Each task runs in an i
 
 ## Status
 
-Early developement. Expect breaking changes. A desktop app is planned.
+Early development. Expect breaking changes. A desktop app is planned.
 
 ## Build
 
