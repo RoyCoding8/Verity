@@ -1386,3 +1386,555 @@ fn tree_array_elements(raw: &str) -> Option<Vec<&str>> {
     }
     Some(out)
 }
+
+pub fn parse_history_tree_raw(raw: &str) -> Vec<HistoryTreeNode> {
+    let trimmed = raw.trim().trim_start_matches('\u{feff}');
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if let Ok(val) = parse_json(trimmed) {
+        return parse_history_tree(&val);
+    }
+
+    let (root_array, leaf_id) = if trimmed.starts_with('[') {
+        (trimmed, None)
+    } else if trimmed.starts_with('{') {
+        let Some(fields) = tree_object_fields(trimmed) else {
+            return Vec::new();
+        };
+        let mut leaf = None;
+        let mut arr_slice = None;
+        for (key, _, val_slice) in fields {
+            match key.as_str() {
+                "leafId" | "leaf_id" | "activeLeafId" | "active_leaf_id" if leaf.is_none() => {
+                    leaf = serde_json::from_str::<String>(val_slice).ok();
+                }
+                "nodes" | "tree" | "entries"
+                    if arr_slice.is_none() && val_slice.trim_start().starts_with('[') =>
+                {
+                    arr_slice = Some(val_slice);
+                }
+                _ => {}
+            }
+        }
+        let Some(arr_slice) = arr_slice else {
+            return Vec::new();
+        };
+        (arr_slice, leaf)
+    } else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    let mut stack: Vec<(&str, usize)> = Vec::new();
+    if let Some(elems) = tree_array_elements(root_array) {
+        for elem in elems.into_iter().rev() {
+            stack.push((elem, 0));
+        }
+    }
+
+    while let Some((item_raw, depth)) = stack.pop() {
+        let Some(fields) = tree_object_fields(item_raw) else {
+            continue;
+        };
+        let mut children_raw: Option<&str> = None;
+        let mut shallow = String::with_capacity(item_raw.len().min(4096));
+        shallow.push('{');
+        let mut first = true;
+        for (key, key_raw, val_slice) in fields {
+            if key == "children" {
+                children_raw = Some(val_slice);
+                continue;
+            }
+            if !first {
+                shallow.push(',');
+            }
+            first = false;
+            shallow.push_str(key_raw);
+            shallow.push(':');
+            shallow.push_str(val_slice);
+        }
+        shallow.push('}');
+
+        let Ok(shallow_val) = parse_json(&shallow) else {
+            continue;
+        };
+        let node = build_history_tree_node(&shallow_val, depth, out.len() + 1);
+        let next_depth = node.depth + 1;
+        out.push(node);
+
+        if let Some(children_slice) = children_raw {
+            if let Some(children) = tree_array_elements(children_slice) {
+                for child in children.into_iter().rev() {
+                    stack.push((child, next_depth));
+                }
+            }
+        }
+    }
+
+    mark_active_branch(&mut out, leaf_id.as_deref());
+    out
+}
+
+pub(super) fn fork_candidate_items(val: &JsonValue) -> Option<&[JsonValue]> {
+    match val {
+        JsonValue::Array(items) => Some(items),
+        JsonValue::Object(_) => val
+            .get("messages")
+            .or_else(|| val.get("candidates"))
+            .or_else(|| val.get("entries"))
+            .and_then(JsonValue::as_array),
+        _ => None,
+    }
+}
+
+pub fn parse_fork_candidates(val: &JsonValue) -> Vec<ForkCandidate> {
+    fork_candidate_items(val)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|item| {
+            let entry_id = opt_str(item, &["entryId", "entry_id", "id"])?;
+            if entry_id.trim().is_empty() {
+                return None;
+            }
+            let role = match opt_str(item, &["role"]).as_deref() {
+                Some("assistant") => "assistant".to_string(),
+                _ => "user".to_string(),
+            };
+            Some(ForkCandidate {
+                entry_id,
+                role,
+                preview: opt_str(item, &["preview", "text", "content"]).unwrap_or_default(),
+                timestamp: opt_timestamp(item, &["timestamp", "createdAt", "created_at"])
+                    .unwrap_or_else(|| "now".to_string()),
+            })
+        })
+        .collect()
+}
+
+pub fn parse_model_option(
+    val: &JsonValue,
+    fallback_provider: &str,
+    fallback_model_id: &str,
+) -> ModelOption {
+    let obj = val.get("model").unwrap_or(val);
+    let provider = opt_str(obj, &["provider"]).unwrap_or_else(|| fallback_provider.to_string());
+    let model_id = opt_str(obj, &["modelId", "model_id", "id"])
+        .unwrap_or_else(|| fallback_model_id.to_string());
+    let label = opt_str(obj, &["label", "name"]).unwrap_or_else(|| model_id.clone());
+    ModelOption {
+        provider,
+        model_id,
+        label,
+    }
+}
+
+pub fn try_parse_model_option(val: &JsonValue) -> Option<ModelOption> {
+    let obj = val
+        .get("model")
+        .filter(|v| matches!(v, JsonValue::Object(_)))
+        .unwrap_or(val);
+    if !matches!(obj, JsonValue::Object(_)) {
+        return None;
+    }
+    let model_id = opt_str(obj, &["modelId", "model_id", "id"])?;
+    let provider = opt_str(obj, &["provider"]).unwrap_or_else(|| "default".to_string());
+    let label = opt_str(obj, &["label", "name"]).unwrap_or_else(|| model_id.clone());
+    Some(ModelOption {
+        provider,
+        model_id,
+        label,
+    })
+}
+
+pub fn parse_models_list(val: &JsonValue) -> Vec<ModelOption> {
+    let items = match val {
+        JsonValue::Array(arr) => arr,
+        JsonValue::Object(_) => match val.get("models").and_then(JsonValue::as_array) {
+            Some(arr) => arr,
+            None => return Vec::new(),
+        },
+        _ => return Vec::new(),
+    };
+
+    items.iter().filter_map(try_parse_model_option).collect()
+}
+
+pub fn parse_thinking_levels(val: &JsonValue) -> Vec<ThinkingLevel> {
+    let items = match val {
+        JsonValue::Array(arr) => arr,
+        JsonValue::Object(_) => match val
+            .get("levels")
+            .or_else(|| val.get("thinkingLevels"))
+            .or_else(|| val.get("thinking_levels"))
+            .and_then(JsonValue::as_array)
+        {
+            Some(arr) => arr,
+            None => return ThinkingLevel::all(),
+        },
+        _ => return ThinkingLevel::all(),
+    };
+
+    let parsed: Vec<ThinkingLevel> = items
+        .iter()
+        .filter_map(|v| v.as_str().and_then(ThinkingLevel::parse))
+        .collect();
+    if parsed.is_empty() {
+        ThinkingLevel::all()
+    } else {
+        parsed
+    }
+}
+
+pub fn parse_commands_list(val: &JsonValue) -> Vec<SlashOrSkillCommand> {
+    let items = match val {
+        JsonValue::Array(arr) => arr,
+        JsonValue::Object(_) => match val.get("commands").and_then(JsonValue::as_array) {
+            Some(arr) => arr,
+            None => return Vec::new(),
+        },
+        _ => return Vec::new(),
+    };
+
+    items
+        .iter()
+        .filter_map(|item| {
+            let name = opt_str(item, &["name"])?;
+            let trigger = match opt_str(item, &["trigger"]).as_deref() {
+                Some("$") => "$".to_string(),
+                _ => "/".to_string(),
+            };
+            let description = opt_str(item, &["description"]).unwrap_or_default();
+            let insert_text = opt_str(item, &["insertText", "insert_text"])
+                .unwrap_or_else(|| format!("{}{} ", trigger, name));
+            let source = opt_str(item, &["source"]);
+            let location = opt_str(item, &["location", "path"]).or_else(|| {
+                item.get("sourceInfo")
+                    .or_else(|| item.get("source_info"))
+                    .and_then(|info| opt_str(info, &["path", "location"]))
+            });
+            Some(SlashOrSkillCommand {
+                trigger,
+                name,
+                description,
+                insert_text,
+                source,
+                location,
+            })
+        })
+        .collect()
+}
+
+pub(super) fn rpc_response_to_serde_value(resp: &PiRpcResponse) -> serde_json::Value {
+    resp.data_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+        .unwrap_or(serde_json::Value::Null)
+}
+
+pub(super) fn normalize_session_stats_value(mut value: serde_json::Value) -> serde_json::Value {
+    let Some(obj) = value.as_object_mut() else {
+        return value;
+    };
+    let context_usage = obj
+        .get("contextUsage")
+        .or_else(|| obj.get("context_usage"))
+        .and_then(|v| v.as_object())
+        .cloned();
+    if let Some(cu) = context_usage {
+        let tokens = cu.get("tokens").cloned();
+        let window = cu
+            .get("contextWindow")
+            .or_else(|| cu.get("context_window"))
+            .cloned();
+        let percent = cu.get("percent").cloned();
+        let mut normalized_cu = serde_json::Map::new();
+        if let Some(ref t) = tokens {
+            normalized_cu.insert("tokens".to_string(), t.clone());
+        }
+        if let Some(ref w) = window {
+            normalized_cu.insert("contextWindow".to_string(), w.clone());
+        }
+        if let Some(ref p) = percent {
+            normalized_cu.insert("percent".to_string(), p.clone());
+        }
+        for (k, v) in &cu {
+            normalized_cu.entry(k.clone()).or_insert_with(|| v.clone());
+        }
+        obj.insert(
+            "contextUsage".to_string(),
+            serde_json::Value::Object(normalized_cu),
+        );
+        if let Some(t) = tokens {
+            obj.entry("contextTokens".to_string()).or_insert(t);
+        }
+        if let Some(w) = window {
+            obj.entry("contextWindow".to_string()).or_insert(w);
+        }
+        if let Some(p) = percent {
+            obj.entry("contextUsagePercent".to_string()).or_insert(p);
+        }
+    }
+    value
+}
+
+pub(super) fn validate_queue_mode(field: &str, mode: &str) -> Result<String, String> {
+    let trimmed = mode.trim();
+    match trimmed {
+        "all" | "one-at-a-time" => Ok(trimmed.to_string()),
+        other => Err(format!(
+            "{} must be 'all' or 'one-at-a-time' (got '{}')",
+            field, other
+        )),
+    }
+}
+
+pub(super) fn resolve_export_html_path(raw_path: &str, project_root: Option<&Path>) -> PathBuf {
+    let candidate = Path::new(raw_path.trim());
+    if candidate.is_relative() {
+        if let Some(root) = project_root {
+            return root.join(candidate);
+        }
+    }
+    candidate.to_path_buf()
+}
+
+fn read_allowed_export_html(raw_path: &str, project_root: Option<&Path>) -> Option<String> {
+    let resolved = resolve_export_html_path(raw_path, project_root);
+    let ext_ok = resolved
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm"));
+    if !ext_ok {
+        return None;
+    }
+    let meta = fs::symlink_metadata(&resolved).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let canonical = fs::canonicalize(&resolved).ok()?;
+    let mut allowed_roots = Vec::new();
+    if let Ok(tmp) = fs::canonicalize(env::temp_dir()) {
+        allowed_roots.push(tmp);
+    }
+    if let Some(root) = project_root {
+        if let Ok(canon_root) = fs::canonicalize(root) {
+            allowed_roots.push(canon_root);
+        }
+    }
+    if !allowed_roots.iter().any(|root| canonical.starts_with(root)) {
+        return None;
+    }
+    fs::read_to_string(&canonical).ok()
+}
+
+pub fn parse_export_html(
+    val: &JsonValue,
+    fallback_path: Option<&str>,
+    project_root: Option<&Path>,
+) -> ExportHtmlResult {
+    let raw_path = opt_str(val, &["path", "outputPath", "output_path"])
+        .or_else(|| fallback_path.map(ToString::to_string))
+        .unwrap_or_default();
+    let trimmed = raw_path.trim();
+    let path = if trimmed.is_empty() {
+        String::new()
+    } else {
+        resolve_export_html_path(trimmed, project_root)
+            .to_string_lossy()
+            .to_string()
+    };
+    let html = opt_str(val, &["html", "content"]).unwrap_or_else(|| {
+        if !path.is_empty() {
+            read_allowed_export_html(&path, project_root).unwrap_or_default()
+        } else {
+            String::new()
+        }
+    });
+    ExportHtmlResult { path, html }
+}
+
+pub(super) fn models_from_providers(providers: &[PublicProviderProfile]) -> Vec<ModelOption> {
+    let mut out = Vec::new();
+    for p in providers {
+        for m in &p.models {
+            out.push(ModelOption {
+                provider: p.id.clone(),
+                model_id: m.clone(),
+                label: m.clone(),
+            });
+        }
+    }
+    out
+}
+
+pub fn default_catalog_models() -> Vec<ModelOption> {
+    vec![
+        ModelOption {
+            provider: "anthropic".to_string(),
+            model_id: "claude-sonnet-5-5".to_string(),
+            label: "Claude Sonnet 5.5".to_string(),
+        },
+        ModelOption {
+            provider: "anthropic".to_string(),
+            model_id: "claude-opus-5".to_string(),
+            label: "Claude Opus 5".to_string(),
+        },
+        ModelOption {
+            provider: "openai".to_string(),
+            model_id: "gpt-6.1-sol".to_string(),
+            label: "GPT-6.1 Sol".to_string(),
+        },
+        ModelOption {
+            provider: "google".to_string(),
+            model_id: "gemini-2.5-pro".to_string(),
+            label: "Gemini 2.5 Pro".to_string(),
+        },
+    ]
+}
+
+pub fn parse_pi_agent_models(val: &JsonValue) -> Vec<ModelOption> {
+    let mut out = Vec::new();
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+
+    let mut push_unique = |provider: String, model_id: String, label: String| {
+        let p = provider.trim();
+        let m = model_id.trim();
+        if p.is_empty() || m.is_empty() {
+            return;
+        }
+        let key = (p.to_string(), m.to_string());
+        if seen.insert(key) {
+            let lbl = if label.trim().is_empty() {
+                m.to_string()
+            } else {
+                label.trim().to_string()
+            };
+            out.push(ModelOption {
+                provider: p.to_string(),
+                model_id: m.to_string(),
+                label: lbl,
+            });
+        }
+    };
+
+    if let Some(JsonValue::Object(providers)) = val.get("providers") {
+        for (provider_id, provider_cfg) in providers {
+            if let Some(models) = provider_cfg.get("models").and_then(JsonValue::as_array) {
+                for item in models {
+                    match item {
+                        JsonValue::String(id) => {
+                            push_unique(provider_id.clone(), id.clone(), id.clone());
+                        }
+                        JsonValue::Object(_) => {
+                            if let Some(model_id) = opt_str(item, &["id", "modelId", "model_id"]) {
+                                let provider = opt_str(item, &["provider"])
+                                    .unwrap_or_else(|| provider_id.clone());
+                                let label = opt_str(item, &["label", "name"])
+                                    .unwrap_or_else(|| model_id.clone());
+                                push_unique(provider, model_id, label);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    for model in parse_models_list(val) {
+        push_unique(model.provider, model.model_id, model.label);
+    }
+
+    out
+}
+
+pub fn load_pi_agent_models_from_path(path: &Path) -> Vec<ModelOption> {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(val) = parse_json(&raw) else {
+        return Vec::new();
+    };
+    parse_pi_agent_models(&val)
+}
+
+pub fn load_pi_agent_models() -> Vec<ModelOption> {
+    let models_path = env::var("PI_CODING_AGENT_DIR")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(|dir| PathBuf::from(dir).join("models.json"))
+        .or_else(|| {
+            env::var("HOME")
+                .ok()
+                .or_else(|| env::var("USERPROFILE").ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .map(|home| {
+                    PathBuf::from(home)
+                        .join(".pi")
+                        .join("agent")
+                        .join("models.json")
+                })
+        });
+
+    match models_path {
+        Some(path) => load_pi_agent_models_from_path(&path),
+        None => Vec::new(),
+    }
+}
+
+pub fn merge_models_with_fallback(
+    rpc_models: Vec<ModelOption>,
+    provider_models: Vec<ModelOption>,
+    agent_models: Vec<ModelOption>,
+) -> Vec<ModelOption> {
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    let mut merged = Vec::new();
+    for model in rpc_models
+        .into_iter()
+        .chain(provider_models)
+        .chain(agent_models)
+    {
+        let p = model.provider.trim();
+        let m = model.model_id.trim();
+        if p.is_empty() || m.is_empty() {
+            continue;
+        }
+        let key = (p.to_string(), m.to_string());
+        if seen.insert(key) {
+            merged.push(model);
+        }
+    }
+    if merged.is_empty() {
+        default_catalog_models()
+    } else {
+        merged
+    }
+}
+
+pub(super) fn resolve_model_label(provider: &str, model_id: &str) -> String {
+    default_catalog_models()
+        .into_iter()
+        .find(|m| m.provider == provider && m.model_id == model_id)
+        .map(|m| m.label)
+        .unwrap_or_else(|| model_id.to_string())
+}
+
+pub(super) fn fallback_model(models: &[ModelOption]) -> ModelOption {
+    models.first().cloned().unwrap_or_else(|| {
+        default_catalog_models()
+            .into_iter()
+            .next()
+            .expect("default catalog must not be empty")
+    })
+}
+
+pub(super) fn require_non_empty(field: &str, value: &str) -> Result<String, String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{} must not be empty", field));
+    }
+    Ok(trimmed.to_string())
+}
