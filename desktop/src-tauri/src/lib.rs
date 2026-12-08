@@ -7,4 +7,5 @@ pub mod pi_session;
 pub mod projects;
 pub mod providers;
 pub mod snapshots;
+pub mod ui_settings;
 pub mod verity_bridge;
