@@ -7889,4 +7889,1017 @@ printf '{"type":"response","id":"%s","command":"switch_session","success":true,"
         state.shutdown();
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn revert_turn_resolves_local_ids_via_fork_messages_and_never_sends_local_id_to_fork() {
+        let dir = unique_temp_dir("revert-local-ids");
+        let project_dir = dir.join("repo");
+        fs::create_dir_all(&project_dir).unwrap();
+        let store_path = dir.join("providers.json");
+
+        let config = FakePiHarness::new()
+            .preamble("FORK_COUNT=0")
+            .on(
+                "get_state",
+                r#"if [ "$FORK_COUNT" -eq 0 ]; then
+  printf '{"type":"response","id":"%s","command":"get_state","success":true,"data":{"id":"sess-live-1","name":"Live Session"}}\n' "$id"
+else
+  printf '{"type":"response","id":"%s","command":"get_state","success":true,"data":{"id":"sess-forked-%s","name":"Forked Real Session"}}\n' "$id" "$FORK_COUNT"
+fi"#,
+            )
+            .reply(
+                "get_fork_messages",
+                r#"{"messages":[{"entryId":"srv-u1","role":"user","preview":"First real prompt","timestamp":"t1"},{"entryId":"srv-u2","role":"user","preview":"Second real prompt","timestamp":"t2"}]}"#,
+            )
+            .on(
+                "get_messages",
+                r#"if [ "$FORK_COUNT" -eq 1 ]; then
+  printf '{"type":"response","id":"%s","command":"get_messages","success":true,"data":{"messages":[{"id":"srv-u1","role":"user","content":"First real prompt","timestamp":"t1"}]}}\n' "$id"
+else
+  printf '{"type":"response","id":"%s","command":"get_messages","success":true,"data":{"messages":[]}}\n' "$id"
+fi"#,
+            )
+            .on(
+                "fork",
+                r#"eid=$(printf '%s\n' "$line" | sed -n 's/.*"entryId":"\([^"]*\)".*/\1/p')
+case "$eid" in
+  local-*|stream-*|msg-*) printf '{"type":"response","id":"%s","command":"fork","success":false,"error":"Invalid entry ID for forking"}\n' "$id" ;;
+  srv-u2) FORK_COUNT=1; printf '{"type":"response","id":"%s","command":"fork","success":true,"data":{"text":"Second real prompt","cancelled":false}}\n' "$id" ;;
+  srv-u1) FORK_COUNT=2; printf '{"type":"response","id":"%s","command":"fork","success":true,"data":{"text":"First real prompt","cancelled":false}}\n' "$id" ;;
+  *) printf '{"type":"response","id":"%s","command":"fork","success":false,"error":"Unknown entry ID"}\n' "$id" ;;
+esac"#,
+            )
+            .build_config(project_dir.clone());
+
+        let state = PiAppState::with_config(project_dir.clone(), store_path, config);
+        let sink: EventSink = Arc::new(|_| {});
+
+        let rev2 = state
+            .revert_turn_with_sink(
+                Arc::clone(&sink),
+                "local-2".to_string(),
+                false,
+                Some(1),
+                Some("Second real prompt".to_string()),
+            )
+            .expect("local-2 must resolve to srv-u2 and succeed");
+        assert_eq!(rev2.session.id, "sess-forked-1");
+        assert_eq!(rev2.session.name, "Forked Real Session");
+        assert_eq!(rev2.messages.len(), 1);
+        assert_eq!(rev2.messages[0].id, "srv-u1");
+        assert_eq!(rev2.restored_prompt.as_deref(), Some("Second real prompt"));
+
+        let rev1 = state
+            .revert_turn_with_sink(
+                Arc::clone(&sink),
+                "local-1".to_string(),
+                false,
+                None,
+                Some("  First   real prompt  ".to_string()),
+            )
+            .expect("local-1 must resolve via prompt_text to srv-u1 and succeed");
+        assert_eq!(rev1.session.id, "sess-forked-2");
+        assert!(rev1.messages.is_empty());
+        assert_eq!(rev1.restored_prompt.as_deref(), Some("First real prompt"));
+
+        let err = state
+            .revert_turn_with_sink(
+                Arc::clone(&sink),
+                "local-999".to_string(),
+                false,
+                None,
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            err.contains("Unable to resolve entry ID"),
+            "unexpected error: {}",
+            err
+        );
+
+        state.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chained_revert_resolves_entry_identity_and_compensates_when_pi_fails() {
+        let env = crate::snapshots::tests::TestEnv::new("chained-revert-lineage", true);
+        let dir = env.root.clone();
+        let project_dir = env.project.clone();
+        let code_file = project_dir.join("app.rs");
+        fs::write(&code_file, "v0\n").unwrap();
+        let secret_file = project_dir.join("secret.env");
+        fs::write(&secret_file, "initial-secret\n").unwrap();
+
+        let store_path = dir.join("providers.json");
+        let config = FakePiHarness::new()
+            .preamble("CUR_ID=\"sess-root\"\nFORK_SEQ=0\nROOT_TURNS=0\nCHILD_TURNS=0\nCHILD_VISIBLE=0")
+            .on(
+                "get_state",
+                r#"printf '{"type":"response","id":"%s","command":"get_state","success":true,"data":{"id":"%s","name":"Live"}}\n' "$id" "$CUR_ID""#,
+            )
+            .reply("get_messages", r#"{"messages":[]}"#)
+            .reply("get_available_models", r#"{"models":[]}"#)
+            .reply("get_available_thinking_levels", r#"{"levels":["medium"]}"#)
+            .reply("get_commands", r#"{"commands":[]}"#)
+            .on(
+                "prompt",
+                r#"if printf '%s' "$line" | grep -q 'FAIL_THIS_PROMPT'; then
+  printf '{"type":"response","id":"%s","command":"prompt","success":false,"error":"prompt rejected"}\n' "$id"
+else
+  if [ "$CUR_ID" = "sess-root" ]; then ROOT_TURNS=$((ROOT_TURNS + 1)); else CHILD_TURNS=$((CHILD_TURNS + 1)); fi
+  printf '{"type":"response","id":"%s","command":"prompt","success":true}\n' "$id"
+  printf '{"type":"agent_end","summary":"done"}\n'
+fi"#,
+            )
+            .on(
+                "get_fork_messages",
+                r#"turns=''
+if [ "$ROOT_TURNS" -ge 1 ]; then turns='{"entryId":"u-1","role":"user","preview":"Turn one"}'; fi
+if [ "$CUR_ID" = "sess-root" ] && [ "$ROOT_TURNS" -ge 2 ]; then turns="$turns,{\"entryId\":\"u-2\",\"role\":\"user\",\"preview\":\"Turn two\"}"; fi
+if [ "$CUR_ID" = "sess-fork-1" ] && [ "$CHILD_VISIBLE" = 1 ]; then turns="$turns,{\"entryId\":\"u-child\",\"role\":\"user\",\"preview\":\"Turn one\"}"; fi
+printf '{"type":"response","id":"%s","command":"get_fork_messages","success":true,"data":{"messages":[%s]}}\n' "$id" "$turns"
+if [ "$CHILD_TURNS" -ge 1 ]; then CHILD_VISIBLE=1; fi"#,
+            )
+            .on(
+                "fork",
+                r#"eid=$(printf '%s\n' "$line" | sed -n 's/.*"entryId":"\([^"]*\)".*/\1/p')
+if [ -f ../reject-fork ]; then
+  cat app.rs > ../observed-during-fork
+  if [ -f ../conflict-during-fork ]; then printf 'changed during fork\n' > app.rs; fi
+  printf '{"type":"response","id":"%s","command":"fork","success":false,"error":"Pi rejected fork"}\n' "$id"
+  continue
+fi
+FORK_SEQ=$((FORK_SEQ + 1)); CUR_ID="sess-fork-$FORK_SEQ"
+if [ "$eid" = "u-2" ]; then
+  printf '{"type":"response","id":"%s","command":"fork","success":true,"data":{"text":"Turn two","cancelled":false}}\n' "$id"
+else
+  printf '{"type":"response","id":"%s","command":"fork","success":true,"data":{"text":"Turn one","cancelled":false}}\n' "$id"
+fi"#,
+            )
+            .build_config(project_dir.clone());
+
+        let state = PiAppState::with_config(project_dir.clone(), store_path, config);
+        let (sink, settled_rx) = settled_sink();
+
+        let boot = state.bootstrap_with_sink(Arc::clone(&sink)).unwrap();
+        assert_eq!(boot.active_session_id, "sess-root");
+
+        crate::snapshots::record_turn_checkpoint(
+            &project_dir,
+            "sess-foreign".into(),
+            "u-1".into(),
+            Some(0),
+            "Turn one".into(),
+            "1111111111111111111111111111111111111111".into(),
+        )
+        .unwrap();
+        crate::snapshots::record_turn_checkpoint(
+            &project_dir,
+            "default-session".into(),
+            "u-1".into(),
+            Some(0),
+            "Turn one".into(),
+            "2222222222222222222222222222222222222222".into(),
+        )
+        .unwrap();
+
+        assert!(state
+            .prompt_with_sink(
+                Arc::clone(&sink),
+                "FAIL_THIS_PROMPT".to_string(),
+                vec![],
+                boot.active_project_id.clone(),
+                "sess-root".to_string(),
+            )
+            .is_err());
+        let checkpoints = load_checkpoint_store(&project_dir).unwrap().checkpoints;
+        assert_eq!(checkpoints.len(), 2);
+        assert_eq!(checkpoints[0].session_id, "sess-foreign");
+        assert_eq!(checkpoints[1].session_id, "default-session");
+
+        state
+            .prompt_with_sink(
+                Arc::clone(&sink),
+                "Turn one".to_string(),
+                vec![],
+                boot.active_project_id.clone(),
+                "sess-root".to_string(),
+            )
+            .unwrap();
+        settled_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        let checkpoints = load_checkpoint_store(&project_dir).unwrap().checkpoints;
+        assert_eq!(checkpoints.len(), 3);
+        assert_eq!(checkpoints[2].session_id, "sess-root");
+        assert_eq!(checkpoints[2].entry_id, "u-1");
+
+        fs::write(&code_file, "v1\n").unwrap();
+        state
+            .prompt_with_sink(
+                Arc::clone(&sink),
+                "Turn two".to_string(),
+                vec![],
+                boot.active_project_id.clone(),
+                "sess-root".to_string(),
+            )
+            .unwrap();
+        settled_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        let checkpoints = load_checkpoint_store(&project_dir).unwrap().checkpoints;
+        assert_eq!(checkpoints.len(), 4);
+        assert_eq!(checkpoints[3].session_id, "sess-root");
+        assert_eq!(checkpoints[3].entry_id, "u-2");
+
+        fs::write(&code_file, "v2\n").unwrap();
+        fs::write(dir.join("reject-fork"), "").unwrap();
+        let err = state
+            .revert_turn_with_sink(Arc::clone(&sink), "u-2".to_string(), true, None, None)
+            .unwrap_err();
+        assert!(err.contains("Pi rejected fork"), "{err}");
+        assert_eq!(
+            fs::read_to_string(dir.join("observed-during-fork")).unwrap(),
+            "v1\n"
+        );
+        assert_eq!(fs::read_to_string(&code_file).unwrap(), "v2\n");
+        assert!(state.redo_revert_with_sink().is_err());
+
+        fs::write(dir.join("conflict-during-fork"), "").unwrap();
+        let err = state
+            .revert_turn_with_sink(Arc::clone(&sink), "u-2".to_string(), true, None, None)
+            .unwrap_err();
+        assert!(
+            err.contains("Pi rejected fork") && err.contains("stale redo"),
+            "{err}"
+        );
+        assert_eq!(
+            fs::read_to_string(&code_file).unwrap(),
+            "changed during fork\n"
+        );
+        assert!(state.redo_revert_with_sink().is_err());
+        fs::remove_file(dir.join("reject-fork")).unwrap();
+        fs::remove_file(dir.join("conflict-during-fork")).unwrap();
+        fs::write(&code_file, "v2\n").unwrap();
+        let rev_t2 = state
+            .revert_turn_with_sink(Arc::clone(&sink), "u-2".to_string(), true, None, None)
+            .unwrap();
+        assert!(rev_t2.code_reverted);
+        assert_eq!(rev_t2.session.id, "sess-fork-1");
+        assert_eq!(fs::read_to_string(&code_file).unwrap(), "v1\n");
+
+        fs::write(project_dir.join(".gitignore"), "secret.env\n").unwrap();
+        fs::write(&secret_file, "edited-secret\n").unwrap();
+        let err = state
+            .revert_turn_with_sink(Arc::clone(&sink), "u-1".to_string(), true, None, None)
+            .unwrap_err();
+        assert!(err.contains("preflight collision"), "unexpected err: {err}");
+        assert_eq!(
+            state.inner.active_session_id.lock().unwrap().as_deref(),
+            Some("sess-fork-1")
+        );
+        assert_eq!(fs::read_to_string(&secret_file).unwrap(), "edited-secret\n");
+        assert_eq!(fs::read_to_string(&code_file).unwrap(), "v1\n");
+
+        fs::remove_file(project_dir.join(".gitignore")).unwrap();
+        fs::write(&code_file, "child-before\n").unwrap();
+        state
+            .prompt_with_sink(
+                Arc::clone(&sink),
+                "Turn one".to_string(),
+                vec![],
+                boot.active_project_id.clone(),
+                "sess-fork-1".to_string(),
+            )
+            .unwrap();
+        settled_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        fs::write(&code_file, "child-after\n").unwrap();
+
+        let ambiguous = state
+            .revert_turn_with_sink(
+                Arc::clone(&sink),
+                "local-1".to_string(),
+                true,
+                None,
+                Some("Turn one".to_string()),
+            )
+            .unwrap_err();
+        assert!(ambiguous.contains("Unable to resolve entry ID"));
+        assert_eq!(fs::read_to_string(&code_file).unwrap(), "child-after\n");
+
+        let project_store = crate::snapshots::load_checkpoint_store(&project_dir).unwrap();
+        let mut legacy = project_store.clone();
+        for (index, checkpoint) in legacy.checkpoints.iter_mut().enumerate() {
+            if matches!(checkpoint.entry_id.as_str(), "u-1" | "u-child") {
+                checkpoint.entry_id = format!("turn-{}", index + 1);
+                checkpoint.turn_index = Some(0);
+            }
+        }
+        crate::snapshots::save_checkpoint_store(&project_dir, &legacy).unwrap();
+        let err = state
+            .revert_turn_with_sink(Arc::clone(&sink), "u-1".to_string(), true, None, None)
+            .unwrap_err();
+        assert!(err.contains("older code snapshot"));
+        assert_eq!(fs::read_to_string(&code_file).unwrap(), "child-after\n");
+
+        crate::snapshots::save_checkpoint_store(&project_dir, &project_store).unwrap();
+        let rev_t1 = state
+            .revert_turn_with_sink(Arc::clone(&sink), "u-1".to_string(), true, None, None)
+            .unwrap();
+        assert!(rev_t1.code_reverted);
+        assert_eq!(rev_t1.session.id, "sess-fork-2");
+        assert_eq!(fs::read_to_string(&code_file).unwrap(), "v0\n");
+
+        state.shutdown();
+    }
+
+    #[test]
+    fn redo_revert_rejects_while_supervisor_is_streaming() {
+        let dir = unique_temp_dir("redo-revert-streaming");
+        let store_path = dir.join("providers.json");
+        let config = FakePiHarness::new()
+            .preamble(r#"CUR_ID="s-stream""#)
+            .on(
+                "get_state",
+                r#"printf '{"type":"response","id":"%s","command":"get_state","success":true,"data":{"sessionId":"%s"}}\n' "$id" "$CUR_ID""#,
+            )
+            .reply("get_messages", r#"{"messages":[]}"#)
+            .on(
+                "new_session",
+                r#"CUR_ID="s-new"
+printf '{"type":"response","id":"%s","command":"new_session","success":true,"data":{"cancelled":false}}\n' "$id""#,
+            )
+            .build_config(dir.clone());
+        let state = PiAppState::with_config(dir.clone(), store_path, config);
+        let sink: EventSink = Arc::new(|_| {});
+        let sup = state
+            .ensure_supervisor_with_sink(Arc::clone(&sink))
+            .unwrap();
+        sup.rpc(PiRpcCommand::Prompt {
+            message: "still streaming".into(),
+            images: vec![],
+        })
+        .unwrap();
+        assert!(!sup.activity().is_idle());
+
+        let err = state.redo_revert_with_sink().unwrap_err();
+        assert!(err.contains("Wait for the active chat to finish"), "{err}");
+
+        let switched = state
+            .new_session_with_sink(sink, None, None)
+            .expect("creating a new chat while streaming must succeed")
+            .expect("new session should be confirmed");
+        assert_eq!(switched.session.id, "s-new");
+        assert!(sup.is_alive(), "background streaming chat must stay alive");
+
+        state.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delete_session_refuses_unregistered_project_local_session_file() {
+        let dir = unique_temp_dir("del-unreg");
+        let registered_proj = dir.join("registered");
+        let unregistered_proj = dir.join("unregistered");
+        let unreg_sessions = unregistered_proj.join(".pi").join("sessions");
+        fs::create_dir_all(&registered_proj).unwrap();
+        fs::create_dir_all(&unreg_sessions).unwrap();
+        let victim_file = unreg_sessions.join("victim.jsonl");
+        fs::write(&victim_file, "{}\n").unwrap();
+
+        let store_path = dir.join("providers.json");
+        let victim_escaped = victim_file.to_string_lossy().replace('\\', "/");
+        let config = FakePiHarness::new()
+            .preamble(format!("cur_id=\"victim-sess\"\ncur_file=\"{victim_escaped}\""))
+            .on(
+                "get_state",
+                r#"printf '{"type":"response","id":"%s","command":"get_state","success":true,"data":{"sessionId":"%s","sessionFile":"%s","sessionName":"Test"}}\n' "$id" "$cur_id" "$cur_file""#,
+            )
+            .on(
+                "new_session",
+                "cur_id=\"fresh-sess\"; cur_file=\"\"\nprintf '{\"type\":\"response\",\"id\":\"%s\",\"command\":\"new_session\",\"success\":true,\"data\":{\"cancelled\":false}}\\n' \"$id\"",
+            )
+            .build_config(registered_proj.clone());
+
+        let state = PiAppState::with_config(registered_proj.clone(), store_path, config);
+        let sink: EventSink = Arc::new(|_| {});
+        let err = state
+            .delete_session_with_sink(sink, "victim-sess".to_string())
+            .unwrap_err();
+        assert!(
+            err.contains("refusing to delete file outside Pi sessions directory"),
+            "{err}"
+        );
+        assert!(
+            victim_file.exists(),
+            "unregistered project session file must not be deleted"
+        );
+
+        state.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn provider_reload_while_connected_recycles_transparently_without_wedging() {
+        let dir = unique_temp_dir("provider-reload");
+        let store_path = dir.join("providers.json");
+        let providers_dump = dir.join("providers_env.log");
+        let session_file = dir.join("s-1.jsonl");
+        fs::write(
+            &session_file,
+            "{\"type\":\"session\",\"id\":\"s-1\",\"timestamp\":\"2026-01-01T00:00:00Z\"}\n",
+        )
+        .unwrap();
+        let session_file_str = session_file.to_string_lossy().replace('\\', "/");
+
+        let config = FakePiHarness::new()
+            .preamble(format!(
+                "printf '%s\\n' \"$VERITY_DESKTOP_PROVIDERS\" >> \"{}\"\nif [ \"$VERITY_DESKTOP_PROVIDERS\" = \"[]\" ]; then CUR_ID=\"s-1\"; CUR_PATH=\"{}\"; else CUR_ID=\"s-2\"; CUR_PATH=\"\"; fi",
+                providers_dump.display(),
+                session_file_str
+            ))
+            .on(
+                "get_state",
+                r#"printf '{"type":"response","id":"%s","command":"get_state","success":true,"data":{"sessionId":"%s","sessionName":"Main","sessionPath":"%s"}}\n' "$id" "$CUR_ID" "$CUR_PATH""#,
+            )
+            .on(
+                "switch_session",
+                r#"CUR_PATH=$(printf '%s\n' "$line" | sed -n 's/.*"sessionPath":"\([^"]*\)".*/\1/p')
+case "$CUR_PATH" in *s-1.jsonl) CUR_ID="s-1" ;; esac
+printf '{"type":"response","id":"%s","command":"switch_session","success":true,"data":{"cancelled":false}}\n' "$id""#,
+            )
+            .reply("get_messages", r#"{"messages":[]}"#)
+            .reply("get_session_stats", r#"{"ok":true}"#)
+            .reply("prompt", r#"{"disposition":"started"}"#)
+            .build_config(dir.clone());
+
+        let state = PiAppState::with_config(dir.clone(), store_path.clone(), config);
+        let (tx, _rx) = mpsc::channel();
+        state.stream().emit = Some(Arc::new(move |event| {
+            let _ = tx.send(event);
+        }));
+
+        let bootstrap = connect_workspace(&state).unwrap();
+        assert!(matches!(state.stream().phase, WorkspacePhase::Connected));
+        let sup1 = state.live_supervisor().expect("initial live supervisor");
+
+        save_provider(
+            &store_path,
+            provider_input(
+                "custom-p1",
+                "Custom P1",
+                "openai-completions",
+                "https://api.example.com/v1",
+                &["model-x"],
+                Some("sk-secret"),
+            ),
+        );
+
+        state.notify_providers_changed();
+        assert!(!state.has_live_supervisor());
+
+        let stats = state
+            .workspace_request(1, |sink| state.get_session_stats_with_sink(sink))
+            .expect("provider reload while connected must not wedge desktop");
+        assert_eq!(stats["ok"], true);
+        assert!(matches!(state.stream().phase, WorkspacePhase::Connected));
+        let sup2 = state
+            .live_supervisor()
+            .expect("replacement live supervisor");
+        assert!(!Arc::ptr_eq(&sup1, &sup2));
+        state
+            .workspace_request(1, |sink| {
+                state.prompt_with_sink(
+                    sink,
+                    "hello after reload".to_string(),
+                    Vec::new(),
+                    bootstrap.active_project_id.clone(),
+                    "s-1".to_string(),
+                )
+            })
+            .expect("prompt targeting s-1 must succeed on the replacement child");
+
+        let lines: Vec<String> = fs::read_to_string(&providers_dump)
+            .unwrap()
+            .lines()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0], "[]");
+        assert!(lines[1].contains("custom-p1"));
+        assert!(lines[1].contains("model-x"));
+        assert!(!lines[1].contains("sk-secret"));
+
+        state.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn answer_workspace_dialog_does_not_deadlock_while_supervisor_transition_locked() {
+        let dir = unique_temp_dir("dialog-lock");
+        let store_path = dir.join("providers.json");
+
+        let config = FakePiHarness::new()
+            .reply("get_state", r#"{"sessionId":"s-dlg","sessionName":"Dlg"}"#)
+            .reply("get_messages", r#"{"messages":[]}"#)
+            .on(
+                "get_session_stats",
+                r#"printf '{"type":"extension_ui_request","id":"dlg-drain","method":"confirm","title":"Cancel?"}\n'
+      printf '{"type":"response","id":"%s","command":"get_session_stats","success":true,"data":{}}\n' "$id""#,
+            )
+            .on("extension_ui_response", ":")
+            .build_config(dir.clone());
+
+        let state = PiAppState::with_config(dir.clone(), store_path, config);
+        let (dlg_tx, dlg_rx) = mpsc::channel();
+        state.stream().emit = Some(Arc::new(move |event| {
+            if event["kind"] == "pi" && event["payload"]["type"] == "extension_ui_request" {
+                if let Some(id) = event["payload"]["id"].as_str() {
+                    let _ = dlg_tx.send(id.to_string());
+                }
+            }
+        }));
+
+        connect_workspace(&state).unwrap();
+        state
+            .workspace_request(1, |sink| state.get_session_stats_with_sink(sink))
+            .unwrap();
+        let dialog_id = dlg_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("expected routed extension_ui_request");
+
+        let _hold = state.inner.supervisor_transition.lock().unwrap();
+        let worker_state = state.clone();
+        let (done_tx, done_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let res =
+                worker_state.answer_workspace_dialog(1, dialog_id, ExtensionUiAnswer::Cancelled);
+            let _ = done_tx.send(res);
+        });
+        let answer_res = done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("answer_workspace_dialog deadlocked on supervisor_transition");
+        assert!(answer_res.is_ok(), "{answer_res:?}");
+        drop(_hold);
+
+        state.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn capture_snapshot_failure_does_not_block_sending_prompt() {
+        let dir = unique_temp_dir("snapshot-fail");
+        let proj = dir.join("project");
+        fs::create_dir_all(&proj).unwrap();
+        let store_path = dir.join("providers.json");
+
+        let shadow = crate::snapshots::shadow_git_dir_for_project(&proj);
+        fs::create_dir_all(&shadow).unwrap();
+        fs::write(shadow.join("objects"), "not a directory").unwrap();
+        assert!(
+            capture_snapshot(&proj).is_err(),
+            "test precondition: capture_snapshot must fail"
+        );
+
+        let config = FakePiHarness::new()
+            .reply(
+                "get_state",
+                r#"{"sessionId":"s-snap","sessionName":"Snap"}"#,
+            )
+            .reply("prompt", "{}")
+            .build_config(proj.clone());
+
+        let state = PiAppState::with_config(proj.clone(), store_path, config);
+        let project_id = project_from_path(&proj).id;
+        let sink: EventSink = Arc::new(|_| {});
+
+        state
+            .prompt_with_sink(
+                sink,
+                "hello despite snapshot error".to_string(),
+                vec![],
+                project_id,
+                "s-snap".to_string(),
+            )
+            .expect("routine capture_snapshot failure must not block sending prompts");
+
+        state.shutdown();
+        let _ = fs::remove_dir_all(&shadow);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn next_untitled_session_name_is_deterministic_and_preserves_existing_titles() {
+        let cases: &[(&[&str], &str)] = &[
+            (&[], "Untitled"),
+            (&["Fix auth", "Release notes"], "Untitled"),
+            (&["Untitled"], "Untitled 2"),
+            (&["untitled", "UNTITLED 2"], "Untitled 3"),
+            (&["  Untitled  ", "Untitled 3"], "Untitled 2"),
+            (&["Untitled", "Untitled 2", "Untitled 3"], "Untitled 4"),
+        ];
+        for (existing, expected) in cases {
+            let names: Vec<String> = existing.iter().map(|s| (*s).to_string()).collect();
+            assert_eq!(
+                next_untitled_session_name(&names),
+                *expected,
+                "existing={existing:?}"
+            );
+        }
+
+        let existing = vec![
+            PiSessionSummary {
+                id: "s-named".to_string(),
+                project_id: "proj-1".to_string(),
+                name: "Existing Title".to_string(),
+                path: "/tmp/s-named.jsonl".to_string(),
+                updated_at: "2026-12-03T00:00:00Z".to_string(),
+                message_count: 2,
+                parent_session_id: None,
+                archived: false,
+            },
+            PiSessionSummary {
+                id: "s-untitled".to_string(),
+                project_id: "proj-1".to_string(),
+                name: "Untitled".to_string(),
+                path: "/tmp/s-untitled.jsonl".to_string(),
+                updated_at: "2026-12-03T00:00:00Z".to_string(),
+                message_count: 0,
+                parent_session_id: None,
+                archived: false,
+            },
+        ];
+        assert_eq!(
+            resolve_fallback_session_name(&existing, "proj-1", "s-named", "/tmp/s-named.jsonl"),
+            "Existing Title"
+        );
+        assert_eq!(
+            resolve_fallback_session_name(&existing, "proj-1", "s-brand-new", ""),
+            "Untitled 2"
+        );
+    }
+
+    #[test]
+    fn concurrent_switch_and_new_session_succeed_while_streaming_and_tag_session_id() {
+        let dir = unique_temp_dir("concurrent-stream-switch");
+        let sessions_dir = dir.join(".pi").join("sessions");
+        fs::create_dir_all(&sessions_dir).unwrap();
+        let canon = fs::canonicalize(&dir).unwrap();
+        let s1_path = write_session_file(
+            &sessions_dir,
+            "s1.jsonl",
+            "s-1",
+            "First Chat",
+            "2026-12-03T00:00:00Z",
+            &canon,
+        );
+        let s1_escaped = s1_path.to_string_lossy().replace('\\', "/");
+
+        let config = FakePiHarness::new()
+            .preamble(format!("CUR_ID=\"s-1\"\nCUR_PATH=\"{s1_escaped}\""))
+            .on(
+                "get_state",
+                r#"printf '{"type":"response","id":"%s","command":"get_state","success":true,"data":{"sessionId":"%s","sessionPath":"%s"}}\n' "$id" "$CUR_ID" "$CUR_PATH""#,
+            )
+            .reply("get_messages", r#"{"messages":[]}"#)
+            .on(
+                "new_session",
+                r#"CUR_ID="s-2"; CUR_PATH=""
+printf '{"type":"response","id":"%s","command":"new_session","success":true,"data":{"cancelled":false}}\n' "$id""#,
+            )
+            .on(
+                "prompt",
+                r#"printf '{"type":"response","id":"%s","command":"prompt","success":true,"data":{"disposition":"started"}}\n' "$id"
+printf '{"type":"agent_start"}\n'"#,
+            )
+            .build_config(canon.clone());
+
+        let state = PiAppState::with_config(canon.clone(), dir.join("providers.json"), config);
+        let (tx, rx) = mpsc::channel();
+        state.stream().emit = Some(Arc::new(move |event| {
+            let _ = tx.send(event);
+        }));
+
+        let boot = connect_workspace(&state).unwrap();
+        assert_eq!(boot.active_session_id, "s-1");
+        assert_eq!(
+            boot.sessions.iter().find(|s| s.id == "s-1").unwrap().name,
+            "First Chat"
+        );
+        let sup_s1 = state.live_supervisor().expect("s-1 supervisor live");
+
+        state
+            .workspace_request(1, |sink| {
+                state.prompt_with_sink(
+                    sink,
+                    "long task".to_string(),
+                    vec![],
+                    boot.active_project_id.clone(),
+                    "s-1".to_string(),
+                )
+            })
+            .unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let mut saw_tagged_pi_event = false;
+        while std::time::Instant::now() < deadline {
+            if let Ok(ev) = rx.recv_timeout(Duration::from_millis(50)) {
+                if ev["kind"] == "pi" && ev["sessionId"] == "s-1" {
+                    assert_eq!(ev["payload"]["sessionId"], "s-1");
+                    saw_tagged_pi_event = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            saw_tagged_pi_event,
+            "expected pi event tagged with sessionId"
+        );
+        assert!(!sup_s1.activity().is_idle());
+
+        let created = state
+            .workspace_switch(
+                1,
+                |sink| state.new_session_with_sink(sink, None, None),
+                |result| result.as_ref().map(|_| None),
+            )
+            .expect("new session while streaming must not block")
+            .expect("new session confirmed");
+        assert_eq!(created.session.id, "s-2");
+        assert_eq!(created.session.name, "Untitled");
+        assert!(sup_s1.is_alive(), "s-1 must keep running in background");
+        assert!(!sup_s1.activity().is_idle());
+
+        let resumed = state
+            .workspace_switch(
+                2,
+                |sink| {
+                    state.switch_session_with_sink(
+                        sink,
+                        boot.active_project_id.clone(),
+                        "s-1".to_string(),
+                    )
+                },
+                |result| result.as_ref().map(|_| None),
+            )
+            .expect("switching back to streaming chat must succeed")
+            .expect("s-1 confirmed");
+        assert_eq!(resumed.session.id, "s-1");
+        let current = state.live_supervisor().expect("resumed supervisor");
+        assert!(
+            Arc::ptr_eq(&sup_s1, &current),
+            "must reuse pooled s-1 child"
+        );
+
+        state.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn safe_delete_evicts_only_target_session_handle_without_blocking_active_stream() {
+        let dir = unique_temp_dir("safe-delete-multichat");
+        let sessions_dir = dir.join(".pi").join("sessions");
+        fs::create_dir_all(&sessions_dir).unwrap();
+        let canon = fs::canonicalize(&dir).unwrap();
+        let proj_id = project_from_path(&canon).id;
+
+        let active_path = write_session_file(
+            &sessions_dir,
+            "active.jsonl",
+            "s-active",
+            "Active Chat",
+            "2026-12-03T00:00:00Z",
+            &canon,
+        );
+        let bg_path = write_session_file(
+            &sessions_dir,
+            "bg.jsonl",
+            "s-bg",
+            "Background Chat",
+            "2026-12-03T00:00:00Z",
+            &canon,
+        );
+        let bg_escaped = bg_path.to_string_lossy().replace('\\', "/");
+
+        let config = FakePiHarness::new()
+            .preamble(format!("CUR_ID=\"s-bg\"\nCUR_PATH=\"{bg_escaped}\""))
+            .on(
+                "get_state",
+                r#"printf '{"type":"response","id":"%s","command":"get_state","success":true,"data":{"sessionId":"%s","sessionPath":"%s"}}\n' "$id" "$CUR_ID" "$CUR_PATH""#,
+            )
+            .reply("get_messages", r#"{"messages":[]}"#)
+            .on(
+                "switch_session",
+                r#"CUR_PATH=$(printf '%s\n' "$line" | sed -n 's/.*"sessionPath":"\([^"]*\)".*/\1/p')
+case "$CUR_PATH" in *active.jsonl) CUR_ID="s-active" ;; *bg.jsonl) CUR_ID="s-bg" ;; *) CUR_ID="s-other" ;; esac
+printf '{"type":"response","id":"%s","command":"switch_session","success":true,"data":{"cancelled":false}}\n' "$id""#,
+            )
+            .build_config(canon.clone());
+
+        let state = PiAppState::with_config(canon.clone(), dir.join("providers.json"), config);
+        let sink: EventSink = Arc::new(|_| {});
+
+        let boot_bg = state.bootstrap_with_sink(Arc::clone(&sink)).unwrap();
+        assert_eq!(boot_bg.active_session_id, "s-bg");
+        let sup_bg = state.live_supervisor().expect("s-bg live");
+
+        let switched = state
+            .switch_session_with_sink(Arc::clone(&sink), proj_id.clone(), "s-active".to_string())
+            .unwrap()
+            .unwrap();
+        assert_eq!(switched.session.id, "s-active");
+        let sup_active = state.live_supervisor().expect("s-active live");
+        assert!(!Arc::ptr_eq(&sup_bg, &sup_active));
+
+        sup_active
+            .rpc(PiRpcCommand::Prompt {
+                message: "streaming".into(),
+                images: vec![],
+            })
+            .unwrap();
+        assert!(!sup_active.activity().is_idle());
+
+        let after_bg_delete = state
+            .delete_session_with_sink(Arc::clone(&sink), "s-bg".to_string())
+            .expect("deleting non-active session while active streams must succeed");
+        assert!(!bg_path.exists(), "bg.jsonl must be removed");
+        assert_eq!(sup_bg.shutdown_status(), ShutdownState::Stopped);
+        assert!(sup_active.is_alive() && !sup_active.activity().is_idle());
+        assert_eq!(after_bg_delete.active_session_id, "s-active");
+
+        let after_active_delete = state
+            .delete_session_with_sink(sink, "s-active".to_string())
+            .expect("deleting streaming active session must close handle and unlink");
+        assert!(!active_path.exists(), "active.jsonl must be removed");
+        assert_eq!(sup_active.shutdown_status(), ShutdownState::Stopped);
+        assert!(
+            after_active_delete
+                .sessions
+                .iter()
+                .any(|s| s.id == after_active_delete.active_session_id && s.name == "Untitled"),
+            "fresh replacement session should use Untitled fallback"
+        );
+
+        state.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn workspace_stream_attaches_session_id_for_active_and_background_sessions() {
+        let emitted: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let emitted_clone = Arc::clone(&emitted);
+        let mut stream = WorkspaceStream {
+            emit: Some(Arc::new(move |val| {
+                emitted_clone.lock().unwrap().push(val);
+            })),
+            generation: 2,
+            phase: WorkspacePhase::Connected,
+            active_source: Some(1),
+            ..WorkspaceStream::default()
+        };
+        stream.bind_source_session(1, "sess-active");
+        stream.bind_source_session(2, "sess-bg");
+
+        stream.forward(
+            1,
+            PiUiEvent::AgentStart {
+                raw_json: r#"{"type":"agent_start"}"#.to_string(),
+            },
+        );
+        stream.forward(
+            2,
+            PiUiEvent::AgentStart {
+                raw_json: r#"{"type":"agent_start"}"#.to_string(),
+            },
+        );
+
+        let events = emitted.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        for (ev, expected_sid) in events.iter().zip(["sess-active", "sess-bg"]) {
+            assert_eq!(ev["kind"], "pi");
+            assert_eq!(ev["sessionId"], expected_sid);
+            assert_eq!(ev["payload"]["sessionId"], expected_sid);
+        }
+    }
+
+    #[test]
+    fn bootstrap_or_reconnect_respawns_after_process_exited_with_zero_expected_generation() {
+        let dir = unique_temp_dir("reconnect_respawn");
+        fs::create_dir_all(&dir).unwrap();
+        let canon = fs::canonicalize(&dir).unwrap();
+
+        let config = FakePiHarness::new()
+            .reply(
+                "get_state",
+                r#"{"sessionId":"s-reconnected","sessionName":"Main"}"#,
+            )
+            .reply("get_messages", r#"{"messages":[]}"#)
+            .reply("get_available_models", r#"{"models":[]}"#)
+            .reply("get_available_thinking_levels", r#"{"levels":["medium"]}"#)
+            .reply("get_commands", r#"{"commands":[]}"#)
+            .build_config(canon.clone());
+
+        let state = PiAppState::with_config(canon.clone(), dir.join("providers.json"), config);
+        let emitted: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let emitted_clone = Arc::clone(&emitted);
+        let emitter: WorkspaceEmitter = Arc::new(move |val| {
+            emitted_clone.lock().unwrap().push(val);
+        });
+
+        state
+            .bootstrap_or_reconnect(Arc::clone(&emitter), 0)
+            .expect("initial bootstrap");
+        assert!(matches!(state.stream().phase, WorkspacePhase::Connected));
+        let gen1 = state.stream().generation;
+        assert!(gen1 > 0);
+
+        let active_src = state.stream().active_source.expect("active source");
+        state.live_supervisor().expect("live supervisor").shutdown();
+        state.stream().forward(
+            active_src,
+            PiUiEvent::ProcessExited {
+                exit_code: Some(1),
+                stderr_tail: None,
+            },
+        );
+        assert!(matches!(state.stream().phase, WorkspacePhase::Disconnected));
+        assert!(state.stream().active_source.is_none());
+
+        state
+            .bootstrap_or_reconnect(emitter, 0)
+            .expect("reconnect after ProcessExited must succeed");
+        assert!(matches!(state.stream().phase, WorkspacePhase::Connected));
+        assert!(state.stream().active_source.is_some());
+        assert!(state.stream().generation > gen1);
+
+        state.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_path_spec_parsing_and_classification_enforces_safety_boundary() {
+        let home = Path::new("/Users/tester");
+        let valid_cases = [
+            (
+                "file:///C:/Users/tester/My%20Repo/mod.rs#L42",
+                "C:/Users/tester/My Repo/mod.rs",
+            ),
+            ("file://localhost/tmp/report.md", "/tmp/report.md"),
+            (
+                "C:%5CUsers%5Ctester%5Cfoo.rs:12:4",
+                "C:\\Users\\tester\\foo.rs",
+            ),
+            (
+                "crates/verity-core/src/url.rs:355",
+                "crates/verity-core/src/url.rs",
+            ),
+            ("README.md:10", "README.md"),
+            ("~/docs/plan.md", "/Users/tester/docs/plan.md"),
+        ];
+        for (raw, expected) in valid_cases {
+            let parsed = parse_local_path_spec(raw, Some(home))
+                .unwrap_or_else(|e| panic!("expected {raw} to parse, got {e}"));
+            assert_eq!(parsed, PathBuf::from(expected), "case: {raw}");
+        }
+
+        for rejected in [
+            "",
+            "file://evil.example/share/a.txt",
+            "\\\\evil.example\\share\\a.txt",
+            "//evil.example/share/a.txt",
+            "javascript:alert(1)",
+            "ms-msdt:/id",
+            "foo%00bar.txt",
+        ] {
+            assert!(
+                parse_local_path_spec(rejected, Some(home)).is_err(),
+                "expected rejection for {rejected}"
+            );
+        }
+
+        let dir = crate::fs_util::unique_temp_dir("local-open-test");
+        let md = dir.join("notes.md");
+        let js = dir.join("script.js");
+        let exe = dir.join("tool.exe");
+        fs::write(&md, "# ok").unwrap();
+        fs::write(&js, "console.log(1)").unwrap();
+        fs::write(&exe, "bin").unwrap();
+
+        assert!(matches!(
+            resolve_local_open_target(".", Some(dir.to_str().unwrap())).unwrap(),
+            LocalOpenAction::OpenDirectory(_)
+        ));
+        assert!(matches!(
+            resolve_local_open_target("notes.md:1", Some(dir.to_str().unwrap())).unwrap(),
+            LocalOpenAction::OpenFile(_)
+        ));
+        assert!(matches!(
+            resolve_local_open_target("script.js", Some(dir.to_str().unwrap())).unwrap(),
+            LocalOpenAction::RevealInExplorer(_)
+        ));
+        assert!(matches!(
+            resolve_local_open_target("tool.exe", Some(dir.to_str().unwrap())).unwrap(),
+            LocalOpenAction::RevealInExplorer(_)
+        ));
+        assert!(resolve_local_open_target("missing.md", Some(dir.to_str().unwrap())).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
