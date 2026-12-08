@@ -5146,3 +5146,1395 @@ pub async fn pi_discard_interrupted_restore(
     })
     .await
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fs_util::unique_temp_dir;
+    use crate::pi_session::FakePiHarness;
+    use crate::providers::ProviderProfileInput;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    fn missing_pi_config(cwd: PathBuf) -> PiSessionConfig {
+        PiSessionConfig {
+            program: "/nonexistent/verity-missing-pi-binary".to_string(),
+            args: vec![],
+            cwd,
+            env: Vec::new(),
+            command_timeout: Duration::from_secs(1),
+            no_session: false,
+        }
+    }
+
+    fn retained_delegation_repo(path: &Path) {
+        fs::create_dir_all(path).unwrap();
+        assert!(Command::new("git")
+            .args(["init", "-q"])
+            .arg(path)
+            .status()
+            .unwrap()
+            .success());
+        let directory = path.join(".git/verity-delegations/fixture");
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(directory.join("active"), "unknown controller identity").unwrap();
+        let result = serde_json::json!({
+            "schema_version": 1, "task_id": "fixture", "mode": "audit", "lifecycle": "completed",
+            "checking": "not_checked", "reason": "fixture", "provider": "p", "model": "m",
+            "thinking": "high", "worktree_path": null, "base_commit": null, "candidate_commit": null,
+            "checked_commit": null, "request_digest": "digest", "checks": [], "evidence": [],
+            "summary": "fixture", "elapsed_ms": 0, "tool_calls": 0, "claim_limits": [], "cleaned_up": false,
+        }).to_string();
+        verity_core::delegation::DelegationResult::from_json(&result).unwrap();
+        fs::write(directory.join("result.json"), result).unwrap();
+    }
+
+    fn retained_owner_config(root: &Path, trigger: &str) -> PiSessionConfig {
+        PiSessionConfig {
+            program: "node".to_string(),
+            args: vec!["-e".to_string(), r#"
+const fs = require("node:fs");
+fs.appendFileSync(process.env.SPAWN_LOG, process.cwd() + "\n");
+const send = (event) => process.stdout.write(JSON.stringify(event) + "\n");
+require("node:readline").createInterface({ input: process.stdin }).on("line", (line) => {
+  const request = JSON.parse(line);
+  if (request.type === process.env.DELEGATE_ON) {
+    send({type:"tool_execution_start", toolCallId:"tc", toolName:"verity_delegate", args:{repo_path:".", task_id:"fixture"}});
+    send({type:"tool_execution_end", toolCallId:"tc", toolName:"verity_delegate", isError:true});
+    send({type:"agent_end"});
+  }
+  send({type:"response", id:request.id, command:request.type, success:true,
+    data:request.type === "new_session" ? {cancelled:true} : {sessionId:"original", sessionFile:"session.jsonl", messages:[]}});
+});
+"#.to_string()],
+            cwd: root.to_path_buf(),
+            env: vec![
+                ("SPAWN_LOG".to_string(), root.join("spawns.log").to_string_lossy().into_owned()),
+                ("DELEGATE_ON".to_string(), trigger.to_string()),
+            ],
+            command_timeout: Duration::from_secs(5),
+            no_session: false,
+        }
+    }
+
+    fn wait_for_drain(supervisor: &PiSessionSupervisor) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while supervisor.shutdown_status() != ShutdownState::Draining {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "shutdown did not start draining"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn noop_sink() -> EventSink {
+        Arc::new(|_| {})
+    }
+
+    fn settled_sink() -> (EventSink, mpsc::Receiver<()>) {
+        let (tx, rx) = mpsc::channel();
+        let sink: EventSink = Arc::new(move |ev| {
+            if matches!(ev, PiUiEvent::AgentSettled { .. }) {
+                let _ = tx.send(());
+            }
+        });
+        (sink, rx)
+    }
+
+    fn node_config(cwd: PathBuf, script: &str) -> PiSessionConfig {
+        let mut config = PiSessionConfig::default_pi(cwd);
+        config.program = "node".to_string();
+        config.args = vec!["-e".to_string(), script.to_string()];
+        config
+    }
+
+    fn provider_input(
+        id: &str,
+        name: &str,
+        api: &str,
+        base_url: &str,
+        models: &[&str],
+        api_key: Option<&str>,
+    ) -> ProviderProfileInput {
+        ProviderProfileInput {
+            id: id.to_string(),
+            name: name.to_string(),
+            api: api.to_string(),
+            base_url: base_url.to_string(),
+            sign_in_url: None,
+            models: models.iter().map(|m| (*m).to_string()).collect(),
+            api_key: api_key.map(str::to_string),
+        }
+    }
+
+    fn save_provider(store_path: &Path, input: ProviderProfileInput) {
+        let mut store = ProviderStore::default();
+        store.upsert(input).unwrap();
+        store.save_atomic(store_path).unwrap();
+    }
+
+    fn write_session_file(
+        sessions_dir: &Path,
+        filename: &str,
+        id: &str,
+        name: &str,
+        ts: &str,
+        cwd: &Path,
+    ) -> PathBuf {
+        let path = sessions_dir.join(filename);
+        fs::write(
+            &path,
+            format!(
+                r#"{{"type":"session","id":"{id}","name":"{name}","timestamp":"{ts}","cwd":{}}}"#,
+                verity_core::json::escape_json_string(&cwd.to_string_lossy())
+            ),
+        )
+        .unwrap();
+        path
+    }
+
+    fn connect_workspace(state: &PiAppState) -> Result<PiBootstrapData, String> {
+        state.workspace_switch(
+            0,
+            |sink| state.bootstrap_with_sink(sink),
+            |data| Some(Some(data.clone())),
+        )
+    }
+
+    #[test]
+    fn incomplete_shutdown_retains_owner_and_rejects_replacement_until_retry() {
+        let root = unique_temp_dir("retained-shutdown-owner");
+        retained_delegation_repo(&root);
+        let state = PiAppState::with_config(
+            root.clone(),
+            root.join("providers.json"),
+            retained_owner_config(&root, "prompt"),
+        );
+        let weak = Arc::downgrade(&state.inner);
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&events);
+        let sink: EventSink = Arc::new(move |event| {
+            if matches!(event, PiUiEvent::Error { .. }) {
+                if let Some(inner) = weak.upgrade() {
+                    let state = PiAppState { inner };
+                    assert_eq!(
+                        state.project_path(),
+                        fs::canonicalize(&state.inner.default_cwd).unwrap()
+                    );
+                    assert!(state.has_live_supervisor());
+                    assert!(state.ensure_supervisor_with_sink(Arc::new(|_| {})).is_err());
+                }
+            }
+            recorded.lock().unwrap().push(event);
+        });
+        let supervisor = state
+            .ensure_supervisor_with_sink(Arc::clone(&sink))
+            .unwrap();
+        supervisor
+            .rpc(PiRpcCommand::Prompt {
+                message: "delegate".into(),
+                images: vec![],
+            })
+            .unwrap();
+        let saved_projects = fs::read(&state.inner.projects_store_path).unwrap();
+        events.lock().unwrap().clear();
+        let shutting_down = state.clone();
+        let shutdown = std::thread::spawn(move || shutting_down.shutdown());
+        wait_for_drain(&supervisor);
+        assert!(state.has_live_supervisor());
+        assert!(state
+            .ensure_supervisor_with_sink(Arc::clone(&sink))
+            .is_err());
+        assert!(state
+            .switch_project_with_sink(Arc::clone(&sink), root.to_string_lossy().into_owned())
+            .is_err());
+        assert!(state
+            .add_project_with_sink(Arc::clone(&sink), root.to_string_lossy().into_owned())
+            .is_err());
+        assert!(state
+            .remove_project_with_sink(Arc::clone(&sink), root.to_string_lossy().into_owned())
+            .is_err());
+        assert!(state
+            .new_session_with_sink(Arc::clone(&sink), None, None)
+            .is_err());
+        state.notify_providers_changed();
+        assert!(!shutdown.join().unwrap());
+        assert!(state.has_live_supervisor());
+        assert_eq!(
+            fs::read(&state.inner.projects_store_path).unwrap(),
+            saved_projects
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("spawns.log"))
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+        assert!(!events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|event| matches!(event, PiUiEvent::AgentSettled { .. })));
+
+        fs::remove_file(root.join(".git/verity-delegations/fixture/active")).unwrap();
+        let replacement = state.ensure_supervisor_with_sink(sink).unwrap();
+        replacement.rpc(PiRpcCommand::GetState).unwrap();
+        assert!(!Arc::ptr_eq(&supervisor, &replacement));
+        assert!(supervisor.shutdown_status() == ShutdownState::Stopped);
+        assert_eq!(
+            fs::read_to_string(root.join("spawns.log"))
+                .unwrap()
+                .lines()
+                .count(),
+            2
+        );
+        assert!(state.shutdown());
+        assert!(state.shutdown());
+        assert!(!state.has_live_supervisor());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cancelled_staging_retains_draining_candidate_without_committing_project() {
+        let root = unique_temp_dir("retained-staged-owner");
+        let other = root.join("other");
+        retained_delegation_repo(&root);
+        retained_delegation_repo(&other);
+        let state = PiAppState::with_config(
+            root.clone(),
+            root.join("providers.json"),
+            retained_owner_config(&root, "new_session"),
+        );
+        let sink: EventSink = Arc::new(|_| {});
+        state
+            .add_project_with_sink(Arc::clone(&sink), other.to_string_lossy().into_owned())
+            .unwrap();
+        state
+            .switch_project_with_sink(Arc::clone(&sink), root.to_string_lossy().into_owned())
+            .unwrap();
+        let original = state
+            .ensure_supervisor_with_sink(Arc::clone(&sink))
+            .unwrap();
+        original.rpc(PiRpcCommand::GetState).unwrap();
+        let initial_spawns = fs::read_to_string(root.join("spawns.log"))
+            .unwrap()
+            .lines()
+            .count();
+        let saved_projects = fs::read(&state.inner.projects_store_path).unwrap();
+        let saved_session = state.inner.active_session_id.lock().unwrap().clone();
+        let project = state
+            .snapshot_projects()
+            .0
+            .into_iter()
+            .find(|project| project.id == project_from_path(&other).id)
+            .unwrap();
+        let changing = state.clone();
+        let change_sink = Arc::clone(&sink);
+        let change = std::thread::spawn(move || {
+            changing.new_session_with_sink(change_sink, Some(project.id), None)
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let candidate = loop {
+            if let Some(candidate) = state.inner.pending_supervisor.lock().unwrap().clone() {
+                break candidate;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "candidate did not start"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        wait_for_drain(&candidate);
+        assert!(state.has_live_supervisor());
+        assert!(state
+            .ensure_supervisor_with_sink(Arc::clone(&sink))
+            .is_err());
+        assert!(state.abort_retry_with_sink(Arc::clone(&sink)).is_err());
+        assert!(change.join().unwrap().is_err());
+        assert!(candidate.shutdown_status() == ShutdownState::Draining);
+        assert_eq!(state.project_path(), fs::canonicalize(&root).unwrap());
+        assert_eq!(
+            fs::read(&state.inner.projects_store_path).unwrap(),
+            saved_projects
+        );
+        assert_eq!(
+            *state.inner.active_session_id.lock().unwrap(),
+            saved_session
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("spawns.log"))
+                .unwrap()
+                .lines()
+                .count(),
+            initial_spawns + 1
+        );
+        fs::remove_file(other.join(".git/verity-delegations/fixture/active")).unwrap();
+        let retained = state.ensure_supervisor_with_sink(sink).unwrap();
+        assert!(Arc::ptr_eq(&original, &retained));
+        assert!(candidate.shutdown_status() == ShutdownState::Stopped);
+        assert_eq!(
+            fs::read_to_string(root.join("spawns.log"))
+                .unwrap()
+                .lines()
+                .count(),
+            initial_spawns + 1
+        );
+        assert!(state.shutdown());
+        assert!(state.shutdown());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn restore_model_pi_recovery_gate() {
+        use crate::snapshots::tests::{
+            interrupt_restore, print_restore_trace, RestoreObservation, TestEnv,
+        };
+
+        let script = r#"
+const fs = require("node:fs");
+const read = (name) => fs.readFileSync(name, "utf8");
+const log = (event) => fs.appendFileSync("../pi-access",
+  JSON.stringify([event, [read("a.txt"), read("z.txt")], read("sibling.txt"), "Parent", false]) + "\n");
+log("Reopened");
+require("node:readline").createInterface({ input: process.stdin }).on("line", (line) => {
+  const { type, id } = JSON.parse(line);
+  log(({ prompt: "Prompt", bash: "Bash" })[type] || type);
+  console.log(JSON.stringify({ type: "response", id, command: type, success: true,
+    data: type === "get_state" ? { id: "Parent", name: "Parent" } : { messages: [] } }));
+});
+"#;
+        for (command, refused) in ["Reopened", "Prompt", "Bash", "Switch"]
+            .into_iter()
+            .flat_map(|command| [(command, false), (command, true)])
+        {
+            let env = TestEnv::new("restore-pi-access", true);
+            env.write("a.txt", "Checkpoint");
+            env.write("z.txt", "Checkpoint");
+            env.write("sibling.txt", "Before");
+            let checkpoint = env.capture();
+            env.write("a.txt", "Before");
+            env.write("z.txt", "Before");
+            let initial = if command == "Switch" {
+                let other = env.root.join("other");
+                fs::create_dir(&other).unwrap();
+                for file in ["a.txt", "z.txt", "sibling.txt"] {
+                    fs::copy(env.project.join(file), other.join(file)).unwrap();
+                }
+                other
+            } else {
+                env.project.clone()
+            };
+            let mut config = PiSessionConfig::default_pi(initial.clone());
+            config.program = "node".into();
+            config.args = vec!["-e".into(), script.into()];
+            let state = PiAppState::with_config(initial, env.root.join("providers.json"), config);
+            state.stream().emit = Some(Arc::new(|_| {}));
+            let connect = |state: &PiAppState| {
+                state.workspace_switch(
+                    0,
+                    |sink| state.bootstrap_with_sink(sink),
+                    |data| Some(Some(data.clone())),
+                )
+            };
+            let log = env.root.join("pi-access");
+            if command != "Reopened" {
+                assert_eq!(connect(&state).unwrap().active_session_id, "Parent");
+                fs::remove_file(&log).unwrap();
+            }
+            let read = |name| fs::read_to_string(env.project.join(name)).unwrap();
+            let stopped = || {
+                RestoreObservation(
+                    "Crash".into(),
+                    [read("a.txt"), read("z.txt")],
+                    read("sibling.txt"),
+                    "Parent".into(),
+                    false,
+                )
+            };
+            interrupt_restore(&env, "revert", &checkpoint, "after", 0);
+            assert_eq!(stopped().1, ["Checkpoint", "Before"]);
+            let mut trace = vec![stopped()];
+            if command == "Reopened" && !refused {
+                interrupt_restore(&env, "reopen", "", "before", 0);
+                trace.push(stopped());
+                interrupt_restore(&env, "reopen", "", "after", 0);
+                trace.push(stopped());
+            }
+            if refused {
+                env.write("z.txt", "Edited");
+            }
+            let result = match command {
+                "Reopened" => connect(&state).map(|_| ()),
+                "Prompt" => state.workspace_request(1, |sink| {
+                    state.prompt_with_sink(
+                        sink,
+                        "test prompt".into(),
+                        vec![],
+                        state.snapshot_projects().1.id,
+                        "Parent".into(),
+                    )
+                }),
+                "Bash" => state
+                    .workspace_request(1, |sink| {
+                        state.bash_with_sink(sink, "test command".into(), false)
+                    })
+                    .map(|_| ()),
+                "Switch" => state
+                    .workspace_switch(
+                        1,
+                        |sink| {
+                            state.add_project_with_sink(
+                                sink,
+                                env.project.to_string_lossy().into_owned(),
+                            )
+                        },
+                        |data| Some(Some(data.clone())),
+                    )
+                    .map(|_| ()),
+                _ => unreachable!(),
+            };
+            if refused {
+                let error = result.unwrap_err();
+                assert!(
+                    error.contains("conflicts with changes"),
+                    "{command}: {error}"
+                );
+                assert!(!log.exists(), "{command}: {:?}", fs::read_to_string(&log));
+                assert_eq!(read("z.txt"), "Edited");
+                if command == "Reopened" {
+                    assert!(!state.has_live_supervisor());
+                    trace.push(RestoreObservation(
+                        "Refused".into(),
+                        [read("a.txt"), read("z.txt")],
+                        read("sibling.txt"),
+                        "Parent".into(),
+                        false,
+                    ));
+                    print_restore_trace("refused_startup", &trace);
+                } else if command == "Switch" {
+                    assert_eq!(state.project_path().file_name().unwrap(), "other");
+                }
+            } else {
+                result.unwrap();
+                let access: Vec<RestoreObservation> = fs::read_to_string(&log)
+                    .unwrap()
+                    .lines()
+                    .map(|line| serde_json::from_str(line).unwrap())
+                    .collect();
+                assert!(access
+                    .iter()
+                    .all(|step| step.1 == ["Checkpoint", "Checkpoint"]));
+                let event = if command == "Switch" {
+                    "Reopened"
+                } else {
+                    command
+                };
+                trace.push(access.into_iter().find(|step| step.0 == event).unwrap());
+                if command != "Switch" {
+                    let case = match command {
+                        "Reopened" => "interrupted_apply",
+                        "Prompt" => "interrupted_prompt",
+                        "Bash" => "interrupted_bash",
+                        _ => unreachable!(),
+                    };
+                    print_restore_trace(case, &trace);
+                }
+            }
+            assert!(state.shutdown());
+        }
+    }
+
+    #[test]
+    fn restore_model_pi_boundaries() {
+        use crate::snapshots::checkpoints_path_for_project;
+        use crate::snapshots::tests::{
+            observe_restore, print_restore_trace, with_checkpoint_write_blocked,
+            RestoreObservation, TestEnv,
+        };
+
+        let script = r#"
+const fs = require("node:fs");
+const lines = require("node:readline").createInterface({ input: process.stdin });
+const [scenario, checkpoints] = process.argv.slice(1);
+let session = "Parent";
+function observe(event) {
+  const read = (name) => fs.readFileSync(name, "utf8").trim();
+  const redo = JSON.parse(read(checkpoints)).lastRedo !== null;
+  const state = [event, [read("a.txt"), read("z.txt")], read("sibling.txt"), session, redo];
+  fs.appendFileSync("../pi-restore-trace.jsonl", JSON.stringify(state) + "\n");
+}
+lines.on("line", (line) => {
+  const input = JSON.parse(line);
+  const reply = { type: "response", id: input.id, command: input.type, success: true };
+  switch (input.type) {
+    case "get_state":
+      reply.data = { id: session, name: session };
+      break;
+    case "get_messages":
+      reply.data = { messages: [] };
+      break;
+    case "get_fork_messages":
+      reply.data = { messages: [
+        { entryId: "first", role: "user", preview: "First" },
+        { entryId: "second", role: "user", preview: "Second" },
+      ] };
+      break;
+    case "fork":
+      observe("PiFork");
+      if (scenario === "compensation_stale") {
+        fs.writeFileSync("a.txt", "Edited\n");
+        observe("EditedPath");
+      }
+      if (scenario === "fallback" || scenario.startsWith("compensation")) {
+        reply.success = false;
+        reply.error = "Test Pi rejected fork";
+        if (scenario !== "fallback") observe("PiRejected");
+      } else {
+        session = "Child";
+        observe("PiAccepted");
+        reply.data = { id: session, name: session, messages: [] };
+      }
+      break;
+    case "new_session":
+      observe("PiNewSession");
+      session = "Child";
+      observe("PiAccepted");
+      reply.data = { id: session, name: session };
+      break;
+  }
+  console.log(JSON.stringify(reply));
+});
+"#;
+
+        for scenario in [
+            "fallback",
+            "compensation",
+            "compensation_stale",
+            "save_failure",
+            "clear_failure",
+        ] {
+            let env = TestEnv::new(scenario, true);
+            env.write("a.txt", "Checkpoint\n");
+            env.write("z.txt", "Checkpoint\n");
+            env.write("sibling.txt", "Before\n");
+            let target = env.capture();
+            let entry = if scenario == "fallback" {
+                "first"
+            } else {
+                "second"
+            };
+            record_turn_checkpoint(
+                &env.project,
+                "Parent".into(),
+                entry.into(),
+                None,
+                String::new(),
+                target.clone(),
+            )
+            .unwrap();
+            env.write("a.txt", "Before\n");
+            env.write("z.txt", "Before\n");
+            let before = env.capture();
+
+            let mut config = PiSessionConfig::default_pi(env.project.clone());
+            config.program = "node".into();
+            config.args = vec![
+                "-e".into(),
+                script.into(),
+                scenario.into(),
+                checkpoints_path_for_project(&env.project)
+                    .to_string_lossy()
+                    .into_owned(),
+            ];
+            let state = PiAppState::with_config(
+                env.project.clone(),
+                env.root.join("providers.json"),
+                config,
+            );
+            let sink: EventSink = Arc::new(|_| {});
+            let boot = state.bootstrap_with_sink(Arc::clone(&sink)).unwrap();
+            assert_eq!(boot.active_session_id, "Parent");
+            let revert =
+                || state.revert_turn_with_sink(Arc::clone(&sink), entry.into(), true, None, None);
+            let result = if scenario == "save_failure" {
+                with_checkpoint_write_blocked(&env.project, revert)
+            } else {
+                revert()
+            };
+            let mut trace: Vec<RestoreObservation> =
+                fs::read_to_string(env.root.join("pi-restore-trace.jsonl"))
+                    .unwrap()
+                    .lines()
+                    .map(|line| serde_json::from_str(line).unwrap())
+                    .collect();
+            let active_session = || {
+                state
+                    .inner
+                    .active_session_id
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .unwrap()
+            };
+            let mut observe =
+                |event| trace.push(observe_restore(&env.project, event, &active_session()));
+
+            if scenario.starts_with("compensation") {
+                let err = result.unwrap_err();
+                assert!(err.contains("Test Pi rejected fork"), "{err}");
+                let stale = scenario == "compensation_stale";
+                assert_eq!(err.contains("stale redo"), stale, "{err}");
+                let a_expected = if stale { "Edited\n" } else { "Before\n" };
+                assert_eq!(
+                    fs::read_to_string(env.project.join("a.txt")).unwrap(),
+                    a_expected
+                );
+                assert_eq!(
+                    fs::read_to_string(env.project.join("z.txt")).unwrap(),
+                    if stale { "Checkpoint\n" } else { "Before\n" }
+                );
+                assert!(load_checkpoint_store(&env.project)
+                    .unwrap()
+                    .last_redo
+                    .is_none());
+                observe(if stale {
+                    "CompensationStale"
+                } else {
+                    "Compensated"
+                });
+            } else {
+                let reverted = result.unwrap();
+                assert_eq!(reverted.session.id, "Child");
+                assert!(reverted.code_reverted);
+                assert_eq!(reverted.reverted_files, ["a.txt", "z.txt"]);
+                assert_eq!(env.capture(), target);
+                if scenario == "save_failure" {
+                    assert!(!reverted.can_redo);
+                    assert!(reverted
+                        .code_revert_note
+                        .unwrap()
+                        .contains("failed to write temp checkpoints file"));
+                    assert!(load_checkpoint_store(&env.project)
+                        .unwrap()
+                        .last_redo
+                        .is_none());
+                    observe("RedoSaveFailed");
+                } else {
+                    assert!(reverted.can_redo);
+                    let persisted = load_checkpoint_store(&env.project)
+                        .unwrap()
+                        .last_redo
+                        .unwrap();
+                    assert_eq!(persisted.session_id.as_deref(), Some("Child"));
+                    assert_eq!(persisted.target_tree_oid.as_deref(), Some(target.as_str()));
+                    assert_eq!(persisted.redo_tree_oid, before);
+                    assert_eq!(persisted.files, ["a.txt", "z.txt"]);
+                    observe("RedoSaved");
+                    if scenario == "clear_failure" {
+                        let err = redo_last_revert(&env.project, Some("Parent")).unwrap_err();
+                        assert!(
+                            err.contains("active session does not match revert owner"),
+                            "{err}"
+                        );
+                        observe("RedoWrongOwner");
+                        env.write("sibling.txt", "Edited\n");
+                        observe("EditedSibling");
+                        let err = with_checkpoint_write_blocked(&env.project, || {
+                            state.redo_revert_with_sink()
+                        })
+                        .unwrap_err();
+                        assert!(
+                            err.contains("failed to write temp checkpoints file"),
+                            "{err}"
+                        );
+                        assert_eq!(
+                            load_checkpoint_store(&env.project)
+                                .unwrap()
+                                .last_redo
+                                .as_ref(),
+                            Some(&persisted)
+                        );
+                        observe("RedoClearFailed");
+                        assert!(state
+                            .redo_revert_with_sink()
+                            .unwrap_err()
+                            .contains("stale redo"));
+                        observe("RedoStale");
+                    } else {
+                        assert_eq!(
+                            state.redo_revert_with_sink().unwrap().restored_files,
+                            ["a.txt", "z.txt"]
+                        );
+                        assert_eq!(env.capture(), before);
+                        assert!(load_checkpoint_store(&env.project)
+                            .unwrap()
+                            .last_redo
+                            .is_none());
+                        observe("RedoCleared");
+                        assert!(state
+                            .redo_revert_with_sink()
+                            .unwrap_err()
+                            .contains("No revert operation"));
+                        observe("RedoUnavailable");
+                    }
+                }
+            }
+            state.shutdown();
+            print_restore_trace(scenario, &trace);
+        }
+    }
+
+    #[test]
+    fn failed_same_project_switch_preserves_the_original_pi_child() {
+        let root = unique_temp_dir("same-project-switch");
+        let history = root.join(".pi").join("sessions");
+        fs::create_dir_all(&history).unwrap();
+        fs::write(
+            history.join("saved.jsonl"),
+            serde_json::json!({
+                "type": "session", "id": "saved", "cwd": &root,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let script = r#"
+const lines = require("node:readline").createInterface({ input: process.stdin });
+let active = "original";
+lines.on("line", (line) => {
+  const req = JSON.parse(line);
+  let data;
+  if (req.type === "switch_session") active = "unexpected";
+  if (req.type === "get_state") data = { sessionId: active };
+  if (req.type === "get_messages") data = { messages: [{ role: "user", content: active }] };
+  console.log(JSON.stringify({ type: "response", id: req.id, command: req.type, success: true, data }));
+});
+"#;
+        let state = PiAppState::with_config(
+            root.clone(),
+            root.join("providers.json"),
+            node_config(root.clone(), script),
+        );
+        let sink = noop_sink();
+        let previous = state.bootstrap_with_sink(Arc::clone(&sink)).unwrap();
+        let result = state.switch_session_with_sink(
+            Arc::clone(&sink),
+            previous.active_project_id,
+            "saved".into(),
+        );
+        assert_eq!(result.unwrap_err(), "Pi did not open the selected chat.");
+        let active = state.bootstrap_with_sink(sink).unwrap();
+        assert_eq!(active.active_session_id, "original");
+        assert_eq!(active.messages[0].content, "original");
+        assert!(state.shutdown());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn fork_clone_and_revert_reject_unconfirmed_replacement_and_missing_transcript() {
+        let root = unique_temp_dir("unconfirmed-replacement");
+        let script = r#"
+const lines = require("node:readline").createInterface({ input: process.stdin });
+let branch;
+lines.on("line", (line) => {
+  const req = JSON.parse(line);
+  let data;
+  if (req.type === "fork" || req.type === "clone") {
+    branch = req.type;
+    if (branch === "fork") data = { id: "unconfirmed" };
+  }
+  if (req.type === "get_state" && branch !== "fork") data = { sessionId: branch ?? "original" };
+  if (req.type === "get_messages") data = branch ? {} : { messages: [] };
+  if (req.type === "get_fork_messages") data = { messages: [{ entryId: "first", role: "user", text: "Original" }] };
+  console.log(JSON.stringify({ type: "response", id: req.id, command: req.type, success: true, data }));
+});
+"#;
+        let state = PiAppState::with_config(
+            root.clone(),
+            root.join("providers.json"),
+            node_config(root.clone(), script),
+        );
+        let sink = noop_sink();
+        assert_eq!(
+            state
+                .fork_with_sink(Arc::clone(&sink), "first".into())
+                .unwrap_err(),
+            "Pi did not return its active session."
+        );
+        assert!(state.shutdown());
+        assert_eq!(
+            state.clone_with_sink(Arc::clone(&sink), None).unwrap_err(),
+            "Pi did not return its active transcript."
+        );
+        assert!(state.shutdown());
+        assert_eq!(
+            state
+                .revert_turn_with_sink(sink, "first".into(), false, None, None)
+                .unwrap_err(),
+            "Pi did not return its active session."
+        );
+        assert!(state.shutdown());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn restarted_pi_cannot_revert_or_redo_using_the_previous_session_identity() {
+        use crate::snapshots::tests::TestEnv;
+
+        let env = TestEnv::new("restarted-restore-owner", true);
+        env.write("a.txt", "Before\n");
+        let before = env.capture();
+        env.write("a.txt", "Checkpoint\n");
+        let target = env.capture();
+        save_last_redo(
+            &env.project,
+            before,
+            vec!["a.txt".into()],
+            target,
+            "previous",
+        )
+        .unwrap();
+        fs::write(env.root.join("pi-session"), "previous").unwrap();
+
+        let script = r#"
+const fs = require("node:fs");
+const lines = require("node:readline").createInterface({ input: process.stdin });
+const sessionId = fs.readFileSync("../pi-session", "utf8");
+lines.on("line", line => {
+  const req = JSON.parse(line);
+  let data;
+  if (req.type === "get_state") data = { sessionId };
+  if (req.type === "get_messages") data = { messages: [] };
+  if (req.type === "fork" || req.type === "new_session") fs.writeFileSync("../unexpected", req.type);
+  console.log(JSON.stringify({ type: "response", id: req.id, command: req.type, success: true, data }));
+});
+"#;
+        let state = PiAppState::with_config(
+            env.project.clone(),
+            env.root.join("providers.json"),
+            node_config(env.project.clone(), script),
+        );
+        let sink = noop_sink();
+        let confirmed = state.bootstrap_with_sink(Arc::clone(&sink)).unwrap();
+        assert_eq!(confirmed.active_session_id, "previous");
+        state.stream().confirmed = Some(confirmed);
+        assert!(state.shutdown());
+        fs::write(env.root.join("pi-session"), "replacement").unwrap();
+        state
+            .ensure_supervisor_with_sink(Arc::clone(&sink))
+            .unwrap();
+
+        let redo = state.redo_revert_with_sink().unwrap_err();
+        assert!(redo.contains("Pi changed sessions"), "{redo}");
+        assert_eq!(
+            fs::read_to_string(env.project.join("a.txt")).unwrap(),
+            "Checkpoint\n"
+        );
+        let revert = state
+            .revert_turn_with_sink(sink, "turn".into(), true, None, None)
+            .unwrap_err();
+        assert!(revert.contains("Pi changed sessions"), "{revert}");
+        assert!(!env.root.join("unexpected").exists());
+        assert_eq!(
+            fs::read_to_string(env.project.join("a.txt")).unwrap(),
+            "Checkpoint\n"
+        );
+        assert!(load_checkpoint_store(&env.project)
+            .unwrap()
+            .last_redo
+            .is_some());
+        assert!(state.shutdown());
+    }
+
+    #[test]
+    fn workspace_stream_routes_early_dialog_and_fences_bash_after_promotion() {
+        let root = unique_temp_dir("workspace-stream");
+        let alpha = root.join("alpha");
+        let beta = root.join("beta");
+        fs::create_dir(&alpha).unwrap();
+        fs::create_dir(&beta).unwrap();
+        let script = r#"
+const fs = require("node:fs");
+const { basename } = require("node:path");
+const lines = require("node:readline").createInterface({ input: process.stdin });
+const project = basename(process.cwd());
+let active = project;
+let pending;
+let transcripts = 0;
+const transcript = () => ({ messages: [{ role: "user", content: active }] });
+const confirm = (id, title) => console.log(JSON.stringify({ type: "extension_ui_request", id, method: "confirm", title }));
+function reply(input, data) {
+  console.log(JSON.stringify({ type: "response", id: input.id, command: input.type, success: true, data }));
+}
+lines.on("line", (line) => {
+  const input = JSON.parse(line);
+  switch (input.type) {
+    case "get_state": return reply(input, { sessionId: active });
+    case "get_messages":
+      if (active.endsWith("-new") && ++transcripts === 2) {
+        pending = input;
+        return confirm("promoted", "Finish " + project + "?");
+      }
+      return reply(input, transcript());
+    case "new_session":
+      if (input.parentSession === "cancel") return reply(input, { cancelled: true });
+      pending = input;
+      return confirm("approval", "Open " + project + "?");
+    case "extension_ui_response":
+      if (input.id === "promoted") {
+        fs.writeFileSync("promoted.json", line);
+        confirm("expires", "Close at promotion");
+        return reply(pending, transcript());
+      }
+      if (input.id === "expires") return fs.writeFileSync("cancelled.json", line);
+      fs.writeFileSync("answer.json", line);
+      active = project + "-new";
+      reply(pending, {});
+      return console.log(JSON.stringify({ type: "extension_ui_request", id: "after",
+        method: "setTitle", title: "Ready " + project }));
+    case "bash":
+      fs.appendFileSync("bash.txt", input.command + ":" + input.excludeFromContext + "\n");
+      return reply(input, { output: project, exitCode: 0 });
+    default: return reply(input);
+  }
+});
+"#;
+        let state = PiAppState::with_config(
+            alpha.clone(),
+            root.join("providers.json"),
+            node_config(alpha.clone(), script),
+        );
+        state
+            .update_projects(|registry| {
+                registry.add_project(&beta)?;
+                registry.set_active_project(&alpha)?;
+                Ok(false)
+            })
+            .unwrap();
+        let beta_id = project_from_path(&beta).id;
+        let (tx, rx) = mpsc::channel();
+        state.stream().emit = Some(Arc::new(move |event| {
+            let _ = tx.send(event);
+        }));
+        connect_workspace(&state).unwrap();
+        let take = || rx.recv_timeout(Duration::from_secs(8)).unwrap();
+        assert_eq!(take()["payload"]["phase"], "switching");
+        let connected = take();
+        assert_eq!(connected["generation"], "1");
+        assert_eq!(connected["payload"]["data"]["activeSessionId"], "alpha");
+
+        let cancelled = state
+            .workspace_switch(
+                1,
+                |sink| {
+                    state.new_session_with_sink(sink, Some(beta_id.clone()), Some("cancel".into()))
+                },
+                |result| result.as_ref().map(|_| None),
+            )
+            .unwrap();
+        assert!(cancelled.is_none());
+        assert_eq!(take()["payload"]["phase"], "switching");
+        let recovered = take();
+        assert_eq!(recovered["generation"], "1");
+        assert_eq!(recovered["payload"]["data"]["activeSessionId"], "alpha");
+
+        let worker_state = state.clone();
+        let switching = std::thread::spawn(move || {
+            worker_state.workspace_switch(
+                1,
+                |sink| worker_state.new_session_with_sink(sink, Some(beta_id), None),
+                |result| result.as_ref().map(|_| None),
+            )
+        });
+        assert_eq!(take()["payload"]["phase"], "switching");
+        let early = take();
+        assert_eq!(early["generation"], "1");
+        assert_eq!(early["payload"]["title"], "Open beta?");
+        let dialog = early["payload"]["id"].as_str().unwrap().to_string();
+        state
+            .answer_workspace_dialog(1, dialog.clone(), ExtensionUiAnswer::Confirmed(true))
+            .unwrap();
+        let promoted = take();
+        assert_eq!(promoted["generation"], "1");
+        assert_eq!(promoted["attempt"], early["attempt"]);
+        assert_eq!(promoted["payload"]["title"], "Finish beta?");
+        let promoted_id = promoted["payload"]["id"].as_str().unwrap().to_string();
+        state
+            .answer_workspace_dialog(1, promoted_id, ExtensionUiAnswer::Confirmed(true))
+            .unwrap();
+        let expires = take();
+        assert_eq!(expires["payload"]["title"], "Close at promotion");
+        let next = take();
+        assert_eq!(next["generation"], "2");
+        assert_eq!(next["payload"]["data"]["activeSessionId"], "beta-new");
+        let effect = take();
+        assert_eq!(effect["generation"], "2");
+        assert_eq!(effect["payload"]["title"], "Ready beta");
+        switching.join().unwrap().unwrap();
+        assert!(state
+            .answer_workspace_dialog(2, dialog, ExtensionUiAnswer::Cancelled)
+            .is_err());
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(
+                &fs::read_to_string(beta.join("answer.json")).unwrap()
+            )
+            .unwrap()["confirmed"],
+            true
+        );
+        assert!(!alpha.join("answer.json").exists());
+
+        assert_eq!(
+            state
+                .workspace_request(1, |sink| state.bash_with_sink(sink, "stale".into(), false))
+                .unwrap_err(),
+            "StaleGeneration"
+        );
+        assert_eq!(
+            state
+                .workspace_request(2, |sink| state.bash_with_sink(sink, "current".into(), true))
+                .unwrap()["output"],
+            "beta"
+        );
+        assert_eq!(
+            fs::read_to_string(beta.join("bash.txt")).unwrap(),
+            "current:true\n"
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(
+                &fs::read_to_string(beta.join("cancelled.json")).unwrap()
+            )
+            .unwrap()["cancelled"],
+            true
+        );
+        assert!(beta.join("promoted.json").is_file());
+        assert!(state.shutdown());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn session_wire_replies_commit_only_confirmed_workspace_and_prompt_target() {
+        let root = unique_temp_dir("session-wire");
+        let alpha = root.join("alpha");
+        let beta = root.join("beta");
+        fs::create_dir(&alpha).unwrap();
+        fs::create_dir(&beta).unwrap();
+        let histories = beta.join(".pi").join("sessions");
+        fs::create_dir_all(&histories).unwrap();
+        for id in ["saved", "cancel"] {
+            fs::write(
+                histories.join(format!("{id}.jsonl")),
+                serde_json::json!({
+                    "type": "session", "id": id, "cwd": &beta
+                })
+                .to_string(),
+            )
+            .unwrap();
+        }
+        let script = r#"
+const { basename } = require("node:path");
+const fs = require("node:fs");
+const lines = require("node:readline").createInterface({ input: process.stdin });
+const project = basename(process.cwd());
+let session = "initial-" + project;
+let serial = 0;
+let name = session;
+let file;
+lines.on("line", (line) => {
+  const input = JSON.parse(line);
+  let data;
+  switch (input.type) {
+    case "get_state":
+      data = { sessionId: session, sessionName: name, sessionFile: file ?? project + "/" + session + ".jsonl" };
+      break;
+    case "get_messages":
+      data = { messages: [{ role: "user", content: project + ":" + session }] };
+      break;
+    case "switch_session":
+      const selected = basename(input.sessionPath, ".jsonl");
+      data = { cancelled: selected === "cancel" };
+      if (!data.cancelled) {
+        session = selected;
+        file = input.sessionPath;
+        name = fs.readFileSync(file, "utf8").trim().split("\n")
+          .map((line) => JSON.parse(line)).at(-1).name ?? session;
+      }
+      break;
+    case "new_session":
+      data = { cancelled: input.parentSession === "cancel" };
+      if (!data.cancelled) {
+        session = "new-" + project + "-" + (++serial);
+        name = session;
+        file = undefined;
+      }
+      break;
+    case "set_session_name":
+      name = input.name;
+      if (file) fs.appendFileSync(file, "\n" + JSON.stringify({ type: "session_info", name }) + "\n");
+      break;
+    case "prompt":
+      if (input.message !== project + ":" + session) {
+        console.log(JSON.stringify({ type: "response", id: input.id, command: input.type,
+          success: false, error: "misrouted prompt" }));
+        return;
+      }
+  }
+  console.log(JSON.stringify({ type: "response", id: input.id, command: input.type,
+    success: true, data }));
+});
+"#;
+        let state = PiAppState::with_config(
+            alpha.clone(),
+            root.join("providers.json"),
+            node_config(alpha.clone(), script),
+        );
+        let sink = noop_sink();
+        let added = state
+            .add_project_with_sink(Arc::clone(&sink), beta.to_string_lossy().into_owned())
+            .unwrap();
+        let beta_id = added.active_project_id;
+        let initial = state
+            .switch_project_with_sink(Arc::clone(&sink), alpha.to_string_lossy().into_owned())
+            .unwrap();
+        let alpha_id = initial.active_project_id;
+        let initial_id = initial.active_session_id;
+
+        let cancelled = state
+            .switch_session_with_sink(Arc::clone(&sink), beta_id.clone(), "cancel".to_string())
+            .unwrap();
+        assert!(cancelled.is_none());
+        assert_eq!(
+            state.project_path(),
+            crate::projects::normalize_project_path(&alpha)
+        );
+        assert_eq!(
+            state
+                .bootstrap_with_sink(Arc::clone(&sink))
+                .unwrap()
+                .active_session_id,
+            initial_id
+        );
+
+        let renamed = state
+            .set_session_name_with_sink(
+                Arc::clone(&sink),
+                beta_id.clone(),
+                "saved".to_string(),
+                "Saved title".to_string(),
+            )
+            .unwrap();
+        assert_eq!(renamed.name, "Saved title");
+        let still_active = state.bootstrap_with_sink(Arc::clone(&sink)).unwrap();
+        assert_eq!(still_active.active_project_id, alpha_id);
+        assert_eq!(still_active.active_session_id, initial_id);
+        assert!(state
+            .set_session_name_with_sink(
+                Arc::clone(&sink),
+                beta_id.clone(),
+                "cancel".to_string(),
+                "Wrong title".to_string(),
+            )
+            .is_err());
+
+        let selected = state
+            .switch_session_with_sink(Arc::clone(&sink), beta_id.clone(), "saved".to_string())
+            .unwrap()
+            .unwrap();
+        assert_eq!(selected.session.id, "saved");
+        assert_eq!(selected.session.name, "Saved title");
+        assert_eq!(selected.session.project_id, beta_id);
+        assert_eq!(selected.messages[0].content, "beta:saved");
+        assert_eq!(
+            state.project_path(),
+            crate::projects::normalize_project_path(&beta)
+        );
+        assert_eq!(
+            ProjectRegistry::load(&root.join("projects.json"))
+                .unwrap()
+                .active_project()
+                .unwrap()
+                .id,
+            beta_id
+        );
+        assert!(state
+            .prompt_with_sink(
+                Arc::clone(&sink),
+                "beta:saved".to_string(),
+                vec![],
+                alpha_id,
+                initial_id,
+            )
+            .is_err());
+
+        let deletion =
+            state.delete_session_with_sink(Arc::clone(&sink), selected.session.id.clone());
+        assert_eq!(
+            deletion.unwrap_err(),
+            "Pi cancelled leaving the active chat."
+        );
+        assert!(histories.join("saved.jsonl").exists());
+
+        let cancelled = state
+            .new_session_with_sink(
+                Arc::clone(&sink),
+                Some(beta_id.clone()),
+                Some("cancel".to_string()),
+            )
+            .unwrap();
+        assert!(cancelled.is_none());
+        assert_eq!(
+            state
+                .bootstrap_with_sink(Arc::clone(&sink))
+                .unwrap()
+                .active_session_id,
+            selected.session.id
+        );
+        fs::remove_file(histories.join("cancel.jsonl")).unwrap();
+        let replacement = state
+            .delete_session_with_sink(Arc::clone(&sink), selected.session.id)
+            .unwrap();
+        assert_eq!(replacement.active_session_id, "new-beta-1");
+        assert!(!histories.join("saved.jsonl").exists());
+
+        let mut last = replacement.sessions[0].clone();
+        for expected in ["new-beta-2", "new-beta-3"] {
+            let result = state
+                .new_session_with_sink(Arc::clone(&sink), Some(beta_id.clone()), None)
+                .unwrap()
+                .unwrap();
+            assert_eq!(result.session.id, expected);
+            assert_ne!(result.session.path, last.path);
+            last = result.session;
+        }
+        state
+            .prompt_with_sink(
+                Arc::clone(&sink),
+                "beta:new-beta-3".to_string(),
+                vec![],
+                beta_id,
+                last.id,
+            )
+            .unwrap();
+        state.shutdown();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn builds_launch_env_and_default_pi_config_with_extension_and_secrets() {
+        let mut store = ProviderStore::default();
+        store
+            .upsert(provider_input(
+                "anthropic-main",
+                "Anthropic",
+                "anthropic-messages",
+                "https://api.anthropic.com/v1",
+                &["claude-sonnet-5-5"],
+                Some("sk-secret-token"),
+            ))
+            .unwrap();
+
+        let env_pairs = build_pi_launch_env(&store, Some(Path::new("/usr/local/bin/verity")));
+        assert!(env_pairs
+            .iter()
+            .any(|(k, v)| k == "VERITY_DESKTOP_PROVIDERS" && !v.contains("sk-secret-token")));
+        assert!(env_pairs.contains(&(
+            "VERITY_DESKTOP_KEY_ANTHROPIC_MAIN".to_string(),
+            "sk-secret-token".to_string()
+        )));
+        assert!(env_pairs.contains(&(
+            "VERITY_MCP_BIN".to_string(),
+            "/usr/local/bin/verity".to_string()
+        )));
+        assert!(env_pairs.contains(&("VERITY_MCP_ARGS".to_string(), "mcp".to_string())));
+
+        let ext = PathBuf::from("/Users/alice/.verity/extensions/verity-providers.js");
+        let with_ext = build_default_pi_config(PathBuf::from("/tmp/repo"), Some(&ext));
+        assert!(!with_ext.no_session);
+        assert_eq!(
+            with_ext.args,
+            vec![
+                "--mode",
+                "rpc",
+                "--extension",
+                "/Users/alice/.verity/extensions/verity-providers.js",
+            ]
+        );
+        let without_ext = build_default_pi_config(PathBuf::from("/tmp/repo"), None);
+        assert!(!without_ext.no_session);
+        assert_eq!(without_ext.args, vec!["--mode", "rpc"]);
+    }
+
+    #[test]
+    fn cli_resolver_honors_overrides_sibling_and_path_precedence() {
+        let root = env::temp_dir();
+        let explicit = root.join("custom-verity");
+        let missing = root.join("missing-verity");
+        let desktop = root.join("app").join("verity-desktop");
+        let relative = Path::new("repo/verity");
+        for (input, expected) in [
+            (explicit.as_path(), Ok(Some(explicit.clone()))),
+            (
+                missing.as_path(),
+                Err(VerityBinError::MissingOverride(missing.clone())),
+            ),
+            (
+                relative,
+                Err(VerityBinError::RelativeOverride(relative.to_path_buf())),
+            ),
+        ] {
+            let result = resolve_verity_mcp_bin_from(
+                Some(input.as_os_str()),
+                Some(&desktop),
+                [root.clone()],
+                |path| path != missing,
+            );
+            assert_eq!(result, expected);
+            if let Err(error) = result {
+                assert!(error.to_string().contains(&input.display().to_string()));
+            }
+        }
+
+        let name = if cfg!(windows) {
+            "verity.exe"
+        } else {
+            "verity"
+        };
+        let sibling = desktop.parent().unwrap().join(name);
+        let path_bin = root.join("bin").join(name);
+        let paths = [
+            PathBuf::new(),
+            PathBuf::from("opened-repo"),
+            root.join("bin"),
+        ];
+        for explicit in [None, Some(std::ffi::OsStr::new("  "))] {
+            assert_eq!(
+                resolve_verity_mcp_bin_from(explicit, Some(&desktop), paths.clone(), |_| true),
+                Ok(Some(sibling.clone()))
+            );
+            assert_eq!(
+                resolve_verity_mcp_bin_from(explicit, Some(&desktop), paths.clone(), |path| path
+                    == path_bin),
+                Ok(Some(path_bin.clone()))
+            );
+            assert_eq!(
+                resolve_verity_mcp_bin_from(explicit, None, paths.clone(), |path| !path
+                    .is_absolute()),
+                Ok(None)
+            );
+        }
+
+        let real_root = unique_temp_dir("cli-sibling");
+        let real_sibling = real_root.join(name);
+        fs::write(&real_sibling, b"sidecar fixture").unwrap();
+        assert_eq!(
+            resolve_verity_mcp_bin_from(
+                None,
+                Some(&real_root.join("verity-desktop")),
+                [],
+                Path::is_file
+            ),
+            Ok(Some(real_sibling))
+        );
+        fs::remove_dir_all(real_root).unwrap();
+    }
+}
