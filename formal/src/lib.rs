@@ -15,3 +15,7 @@ mod json_laws;
 mod provider_laws;
 #[cfg(kani)]
 mod runtime_core_laws;
+#[cfg(kani)]
+mod types_laws;
+#[cfg(kani)]
+mod verdict_gate;
