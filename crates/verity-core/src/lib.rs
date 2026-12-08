@@ -3,6 +3,7 @@ pub mod background;
 #[cfg(not(verus_only))]
 pub mod check_policy;
 pub mod delegation;
+pub mod extension_ui_core;
 pub mod hygiene;
 pub mod sha256;
 pub mod types;
