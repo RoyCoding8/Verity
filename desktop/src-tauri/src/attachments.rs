@@ -108,3 +108,50 @@ pub fn validate_pending_attachments(images: &[PendingAttachment]) -> Result<(), 
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_base64_and_magic_bytes_table() {
+        let valid = [
+            ("a.png", "image/png", "iVBORw0KGgo=", 8, ImageMimeType::Png),
+            ("a.jpg", "image/jpeg", "/9j/AA==", 4, ImageMimeType::Jpeg),
+            ("a.gif", "image/gif", "R0lGODlh", 6, ImageMimeType::Gif),
+            (
+                "a.webp",
+                "image/webp",
+                "UklGRgAAAABXRUJQ",
+                12,
+                ImageMimeType::Webp,
+            ),
+        ];
+        for (name, mime, b64, size, expected) in valid {
+            let att = PendingAttachment {
+                filename: name.to_string(),
+                mime_type: mime.to_string(),
+                base64_data: b64.to_string(),
+                size_bytes: size,
+            };
+            assert_eq!(att.validate(), Ok(expected), "{name}");
+        }
+
+        let invalid = [
+            ("bad-b64.png", "image/png", "iVBORw0K!go=", 8),
+            ("bad-pad.png", "image/png", "iVBORw0KGgp=", 8),
+            ("wrong-magic.png", "image/png", "/9j/AAAAAAAA", 9),
+            ("wrong-magic.webp", "image/webp", "UklGRgAAAABBVkkg", 12),
+            ("size-mismatch.jpg", "image/jpeg", "/9j/", 2),
+        ];
+        for (name, mime, b64, size) in invalid {
+            let att = PendingAttachment {
+                filename: name.to_string(),
+                mime_type: mime.to_string(),
+                base64_data: b64.to_string(),
+                size_bytes: size,
+            };
+            assert!(att.validate().is_err(), "{name} should fail validation");
+        }
+    }
+}
