@@ -553,3 +553,191 @@ pub fn request_schema() -> serde_json::Value {
             writable("formal",("contract",json!({"type":"object","additionalProperties":false,"required":["identity","checks"],"properties":{"identity":text,"checks":{"type":"array","minItems":1,"items":formal}}})),false),
             writable("unchecked",("exception_reason",text.clone()),false)]}}})
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base_execution() -> Execution {
+        Execution {
+            provider: "openai".into(),
+            model: "gpt-5".into(),
+            thinking: None,
+            timeout_secs: 60,
+            max_tool_calls: 10,
+        }
+    }
+
+    fn formal_request(targets: Vec<&str>, artifacts: Vec<&str>) -> DelegationRequest {
+        DelegationRequest {
+            repo_path: "/repo".into(),
+            task_id: "task-1".into(),
+            retry_of: None,
+            goal: "verify".into(),
+            execution: base_execution(),
+            mode: DelegationMode::Formal {
+                base_ref: "HEAD".into(),
+                write_scope: vec!["src".into()],
+                forbidden: vec![],
+                contract: FormalContract {
+                    identity: "contract-1".into(),
+                    checks: vec![FormalCheck {
+                        id: "check-1".into(),
+                        adapter: FormalAdapter::Kani,
+                        project_dir: ".".into(),
+                        targets: targets.into_iter().map(String::from).collect(),
+                        obligations: vec![Obligation {
+                            name: "prove_ok".into(),
+                            statement: "holds".into(),
+                        }],
+                        artifacts: artifacts
+                            .into_iter()
+                            .map(|path| ContractArtifact {
+                                path: path.into(),
+                                content: "fn main() {}".into(),
+                            })
+                            .collect(),
+                        scope: ClaimScope::Code,
+                        assumptions: vec![],
+                        bounds: vec![],
+                        allowed_axioms: vec![],
+                    }],
+                },
+            },
+        }
+    }
+
+    #[test]
+    fn normalizes_trailing_slashes_for_artifact_duplicates_and_binding() {
+        let dup_artifact = formal_request(vec!["foo"], vec!["foo", "foo/"]);
+        assert_eq!(
+            dup_artifact.validate(),
+            Err("duplicate contract artifact".into())
+        );
+
+        let dup_formal_target = formal_request(vec!["foo", "foo/"], vec!["foo"]);
+        assert_eq!(dup_formal_target.validate(), Err("duplicate target".into()));
+
+        let bound_target_slash = formal_request(vec!["foo/"], vec!["foo"]);
+        assert!(bound_target_slash.validate().is_ok());
+
+        let bound_artifact_slash = formal_request(vec!["foo"], vec!["foo/"]);
+        assert!(bound_artifact_slash.validate().is_ok());
+
+        let dup_tested_target = DelegationRequest {
+            repo_path: "/repo".into(),
+            task_id: "task-2".into(),
+            retry_of: None,
+            goal: "test".into(),
+            execution: base_execution(),
+            mode: DelegationMode::Tested {
+                base_ref: "HEAD".into(),
+                write_scope: vec!["src".into()],
+                forbidden: vec![],
+                acceptance: "passes".into(),
+                checks: vec![TestCheck {
+                    id: "check-1".into(),
+                    language: Language::Python,
+                    adapter: TestAdapter::Pytest,
+                    project_dir: ".".into(),
+                    targets: vec!["foo".into(), "foo/".into()],
+                    protected_paths: vec![],
+                }],
+            },
+        };
+        assert_eq!(dup_tested_target.validate(), Err("duplicate target".into()));
+
+        for bad_name in ["::.", "...", "'''", ":"] {
+            let mut req = formal_request(vec!["foo"], vec!["foo"]);
+            if let DelegationMode::Formal {
+                ref mut contract, ..
+            } = req.mode
+            {
+                contract.checks[0].obligations[0].name = bad_name.into();
+            }
+            assert_eq!(req.validate(), Err("invalid obligation name".into()));
+        }
+
+        let schema = request_schema();
+        let formal_targets = &schema["properties"]["mode"]["oneOf"][2]["properties"]["contract"]
+            ["properties"]["checks"]["items"]["properties"]["targets"];
+        assert_eq!(formal_targets["uniqueItems"], serde_json::json!(true));
+    }
+
+    #[test]
+    fn formal_validation_rejects_assumptions_bounds_tlc_misconfig_and_lean_hygiene() {
+        let mut with_assumptions = formal_request(vec!["foo"], vec!["foo"]);
+        if let DelegationMode::Formal {
+            ref mut contract, ..
+        } = with_assumptions.mode
+        {
+            contract.checks[0].assumptions.push("trusted".into());
+        }
+        assert!(with_assumptions
+            .validate()
+            .unwrap_err()
+            .contains("assumptions"));
+
+        let mut with_bounds = formal_request(vec!["foo"], vec!["foo"]);
+        if let DelegationMode::Formal {
+            ref mut contract, ..
+        } = with_bounds.mode
+        {
+            contract.checks[0].bounds.push("unwind=4".into());
+        }
+        assert!(with_bounds.validate().unwrap_err().contains("bounds"));
+
+        for (scope, targets, expected) in [
+            (ClaimScope::Code, vec!["M.tla", "M.cfg"], "model scope only"),
+            (
+                ClaimScope::Model,
+                vec!["M.tla"],
+                "one .tla model and one .cfg",
+            ),
+            (
+                ClaimScope::Model,
+                vec!["M.tla", "M.txt"],
+                "one .tla model and one .cfg",
+            ),
+        ] {
+            let mut tlc = formal_request(targets.clone(), targets);
+            if let DelegationMode::Formal {
+                ref mut contract, ..
+            } = tlc.mode
+            {
+                contract.checks[0].adapter = FormalAdapter::Tlc;
+                contract.checks[0].scope = scope;
+            }
+            assert!(
+                tlc.validate().unwrap_err().contains(expected),
+                "expected {expected}"
+            );
+        }
+
+        for (content, expected) in [
+            (
+                "theorem t : True := by sorry
+",
+                "hygiene",
+            ),
+            (
+                "#print axioms Nat.add_comm
+",
+                "elaborator/syntax hooks",
+            ),
+        ] {
+            let mut lean = formal_request(vec!["Spec.lean"], vec!["Spec.lean"]);
+            if let DelegationMode::Formal {
+                ref mut contract, ..
+            } = lean.mode
+            {
+                contract.checks[0].adapter = FormalAdapter::Lean;
+                contract.checks[0].artifacts[0].content = content.into();
+            }
+            assert!(
+                lean.validate().unwrap_err().contains(expected),
+                "expected {expected} for {content}"
+            );
+        }
+    }
+}
