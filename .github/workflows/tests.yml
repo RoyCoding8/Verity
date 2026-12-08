@@ -75,3 +75,26 @@ jobs:
         env:
           VERITY_TLC_JAR: ${{ runner.temp }}/tla2tools.jar
         run: cargo test --locked -p verity-runtime --test delegation_formal_live live_formal_tlc_checks_candidate_and_rejects_invalid_controls -- --exact --ignored --nocapture
+
+  frontend:
+    name: Desktop UI typecheck and build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Install UI dependencies
+        working-directory: desktop/ui
+        run: npm ci
+
+      - name: Typecheck and build UI
+        working-directory: desktop/ui
+        run: npm run build
+
+      - name: Run frontend state and rendering tests
+        working-directory: desktop/ui
+        run: node --test src/verify/piStore.laws.mjs src/verify/verificationViews.test.mjs src/verify/delegation.test.mjs src/verify/projectSwitch.test.mjs
