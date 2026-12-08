@@ -15,6 +15,7 @@ pub mod mcp_config;
 pub mod pi_wire;
 pub mod provider;
 pub mod restore_policy;
+pub mod scope;
 pub mod sha256;
 pub mod types;
 pub mod url;
@@ -59,6 +60,7 @@ pub use restore_policy::{
     classify_restore_entry, select_checkpoint_index, CheckpointCandidate, CheckpointMatch,
     RestoreDiffStatus, RestoreEntryAction,
 };
+pub use scope::{check_scope, check_scope_core, within_str, ScopeError, ScopeViolationKind};
 pub use types::{sha256_bytes, CommitOid, RelPath, SpecDigest, TaskId, TypeError, VerifierKind};
 pub use verdict::{
     can_approve_gate_core, classify_kani_core, classify_kani_report, CheckKind, CheckStatus,
