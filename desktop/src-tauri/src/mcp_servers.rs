@@ -527,3 +527,164 @@ pub async fn delete_mcp_server(
     })
     .await
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fs_util::unique_temp_dir;
+
+    #[test]
+    fn roundtrips_stdio_and_http_servers_preserving_unknown_fields_and_0600() {
+        let dir = unique_temp_dir("mcp-servers");
+        let path = dir.join("mcp.json");
+        fs::write(
+            &path,
+            r#"{
+  "$schema": "https://pi.dev/schemas/mcp.schema.json",
+  "autoEnableCodemode": false,
+  "mcpServers": {
+    "docs": {
+      "url": "https://docs.example.com/mcp",
+      "oauth": { "clientName": "Verity" },
+      "toolExposure": { "search": "direct" }
+    }
+  }
+}"#,
+        )
+        .unwrap();
+
+        let listed = list_mcp_servers_at(&path, McpScope::User).unwrap();
+        assert_eq!(listed.servers.len(), 1);
+        assert_eq!(listed.servers[0].name, "docs");
+        assert_eq!(listed.servers[0].transport, McpTransport::Http);
+        assert!(listed.servers[0].enabled);
+
+        let mut env = BTreeMap::new();
+        env.insert("API_TOKEN".to_string(), "${MY_TOKEN}".to_string());
+        let saved = upsert_mcp_server_at(
+            &path,
+            McpScope::User,
+            McpServerInput {
+                name: "filesystem".to_string(),
+                transport: McpTransport::Stdio,
+                enabled: true,
+                command: Some("npx".to_string()),
+                args: vec![
+                    "-y".to_string(),
+                    "@modelcontextprotocol/server-filesystem".to_string(),
+                    ".".to_string(),
+                ],
+                cwd: Some("~/projects".to_string()),
+                url: None,
+                env,
+                headers: BTreeMap::new(),
+                description: Some("Local file access".to_string()),
+                timeout: Some(30),
+                exposure: Some("direct".to_string()),
+            },
+        )
+        .unwrap();
+        assert_eq!(saved.transport, McpTransport::Stdio);
+        assert_eq!(saved.exposure.as_deref(), Some("direct"));
+        assert_eq!(saved.timeout, Some(30));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let toggled = set_mcp_server_enabled_at(&path, McpScope::User, "docs", false).unwrap();
+        assert!(!toggled.enabled);
+
+        let raw: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(raw["$schema"], "https://pi.dev/schemas/mcp.schema.json");
+        assert_eq!(raw["autoEnableCodemode"], false);
+        assert_eq!(raw["mcpServers"]["docs"]["oauth"]["clientName"], "Verity");
+        assert_eq!(
+            raw["mcpServers"]["docs"]["toolExposure"]["search"],
+            "direct"
+        );
+        assert_eq!(raw["mcpServers"]["docs"]["enabled"], false);
+
+        assert!(delete_mcp_server_at(&path, "filesystem").unwrap());
+        assert!(!delete_mcp_server_at(&path, "filesystem").unwrap());
+
+        let after = list_mcp_servers_at(&path, McpScope::User).unwrap();
+        assert_eq!(after.servers.len(), 1);
+        assert_eq!(after.servers[0].name, "docs");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_hyphen_underscore_collisions_and_insecure_urls() {
+        let dir = unique_temp_dir("mcp-collisions");
+        let path = dir.join("mcp.json");
+
+        upsert_mcp_server_at(
+            &path,
+            McpScope::User,
+            McpServerInput {
+                name: "my-tools".to_string(),
+                transport: McpTransport::Stdio,
+                enabled: true,
+                command: Some("uvx".to_string()),
+                args: vec!["tools-mcp".to_string()],
+                cwd: None,
+                url: None,
+                env: BTreeMap::new(),
+                headers: BTreeMap::new(),
+                description: None,
+                timeout: None,
+                exposure: None,
+            },
+        )
+        .unwrap();
+
+        let err = upsert_mcp_server_at(
+            &path,
+            McpScope::User,
+            McpServerInput {
+                name: "my_tools".to_string(),
+                transport: McpTransport::Stdio,
+                enabled: true,
+                command: Some("uvx".to_string()),
+                args: vec![],
+                cwd: None,
+                url: None,
+                env: BTreeMap::new(),
+                headers: BTreeMap::new(),
+                description: None,
+                timeout: None,
+                exposure: None,
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("collides"), "{err}");
+
+        let url_err = upsert_mcp_server_at(
+            &path,
+            McpScope::User,
+            McpServerInput {
+                name: "remote".to_string(),
+                transport: McpTransport::Http,
+                enabled: true,
+                command: None,
+                args: vec![],
+                cwd: None,
+                url: Some("http://example.com/mcp".to_string()),
+                env: BTreeMap::new(),
+                headers: BTreeMap::new(),
+                description: None,
+                timeout: None,
+                exposure: None,
+            },
+        )
+        .unwrap_err();
+        assert!(url_err.contains("https://"), "{url_err}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
