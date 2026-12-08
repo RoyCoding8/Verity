@@ -1,4 +1,5 @@
 pub mod checks;
+pub mod delegation;
 pub mod git;
 pub mod handoff;
 pub mod orchestrator;
