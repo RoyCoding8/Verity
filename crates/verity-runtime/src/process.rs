@@ -739,3 +739,156 @@ fn run_with_stdin<W: Write + Send + 'static>(
         stderr.map_err(|e| e.to_string())?,
     ))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clean_environment_preserves_host_discovery_without_overrides_or_secrets() {
+        use std::collections::BTreeMap;
+        use std::ffi::OsString;
+
+        let host = BTreeMap::from([
+            ("PATH", "host-bin"),
+            ("TEMP", "host-temp"),
+            ("CARGO_HOME", "host-cargo"),
+            ("RUSTUP_HOME", "host-rustup"),
+            ("ELAN_HOME", "host-elan"),
+            ("LAKE_HOME", "host-lake"),
+            ("LEAN_PATH", "host-lean-path"),
+            ("ProgramFiles", "host-programs"),
+            ("ProgramFiles(x86)", "host-programs-x86"),
+            ("ProgramData", "host-program-data"),
+            ("ALLUSERSPROFILE", "host-all-users"),
+            ("OPENAI_API_KEY", "secret"),
+            ("ANTHROPIC_API_KEY", "secret"),
+            ("GITHUB_TOKEN", "secret"),
+            ("NODE_OPTIONS", "--require=untrusted"),
+            ("PYTHONPATH", "untrusted"),
+            ("RUSTFLAGS", "-Clinker=untrusted"),
+            ("CARGO_ENCODED_RUSTFLAGS", "-Clinker=untrusted"),
+            ("RUSTC_WRAPPER", "untrusted"),
+            ("RUSTC_WORKSPACE_WRAPPER", "untrusted"),
+            ("CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER", "untrusted"),
+            ("LIB", "untrusted"),
+            ("INCLUDE", "untrusted"),
+            ("VSINSTALLDIR", "untrusted"),
+            ("VCINSTALLDIR", "untrusted"),
+        ]);
+        let mut command = Command::new("not-spawned");
+        command.envs(host.iter());
+        clean_environment_from(&mut command, |key| host.get(key).map(OsString::from));
+        let selected: BTreeMap<_, _> = command
+            .get_envs()
+            .map(|(key, value)| (key.to_str().unwrap(), value.unwrap().to_str().unwrap()))
+            .collect();
+        let mut expected = BTreeMap::from([
+            ("PATH", "host-bin"),
+            ("TEMP", "host-temp"),
+            ("CARGO_HOME", "host-cargo"),
+            ("RUSTUP_HOME", "host-rustup"),
+            ("ELAN_HOME", "host-elan"),
+            ("LAKE_HOME", "host-lake"),
+            ("LEAN_PATH", "host-lean-path"),
+            ("CI", "1"),
+            ("NO_COLOR", "1"),
+            ("TERM", "dumb"),
+        ]);
+        if cfg!(windows) {
+            expected.insert("ProgramFiles", "host-programs");
+            expected.insert("ProgramFiles(x86)", "host-programs-x86");
+            expected.insert("ProgramData", "host-program-data");
+            expected.insert("ALLUSERSPROFILE", "host-all-users");
+        }
+        assert_eq!(selected, expected);
+
+        clean_environment_from(&mut command, |_| None);
+        let selected: BTreeMap<_, _> = command
+            .get_envs()
+            .map(|(key, value)| (key.to_str().unwrap(), value.unwrap().to_str().unwrap()))
+            .collect();
+        assert_eq!(
+            selected,
+            BTreeMap::from([("CI", "1"), ("NO_COLOR", "1"), ("TERM", "dumb")])
+        );
+    }
+
+    #[test]
+    fn deadline_spends_one_budget_across_phases_and_cancellation_has_precedence() {
+        let cancelled = AtomicBool::new(false);
+        let deadline = Deadline::new(
+            Instant::now() - Duration::from_secs(7),
+            Duration::from_secs(10),
+        );
+        let baseline_remaining = deadline.remaining(&cancelled).unwrap();
+        let worker_remaining = deadline.remaining(&cancelled).unwrap();
+        let check_remaining = deadline.remaining(&cancelled).unwrap();
+        assert!(baseline_remaining <= Duration::from_secs(3));
+        assert!(worker_remaining <= baseline_remaining);
+        assert!(check_remaining <= worker_remaining);
+        let expired = Deadline::new(
+            Instant::now() - Duration::from_secs(11),
+            Duration::from_secs(10),
+        );
+        assert!(expired
+            .remaining(&cancelled)
+            .unwrap_err()
+            .contains("wall-clock timeout"));
+        cancelled.store(true, Ordering::Relaxed);
+        assert_eq!(expired.remaining(&cancelled).unwrap_err(), "cancelled");
+    }
+
+    #[test]
+    fn cancelled_or_expired_capture_does_not_spawn_a_checker() {
+        let evidence = Path::new("this-directory-must-not-be-created/checker");
+        let mut command = Command::new("this-program-must-not-run");
+        let cancelled = AtomicBool::new(true);
+        assert_eq!(
+            capture(&mut command, evidence, Duration::from_secs(1), &cancelled)
+                .err()
+                .unwrap(),
+            "cancelled"
+        );
+        cancelled.store(false, Ordering::Relaxed);
+        assert!(capture(&mut command, evidence, Duration::ZERO, &cancelled)
+            .err()
+            .unwrap()
+            .contains("wall-clock timeout"));
+    }
+
+    #[test]
+    fn drain_enforces_byte_limit_during_streaming() {
+        struct InfiniteZeros;
+        impl Read for InfiniteZeros {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                buf.fill(b'x');
+                Ok(buf.len())
+            }
+        }
+        let exceeded = Arc::new(AtomicBool::new(false));
+        let handle = drain(InfiniteZeros, Vec::new(), 64 * 1024, exceeded.clone()).unwrap();
+        let err = handle.join().unwrap().unwrap_err();
+        assert!(exceeded.load(Ordering::Relaxed));
+        assert!(err.to_string().contains("16 MiB"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn process_tree_drop_reaps_killed_child_without_zombie() {
+        let mut cmd = Command::new("sleep");
+        cmd.arg("30");
+        let tree = ProcessTree::spawn(&mut cmd).unwrap();
+        let pid = tree.child.id() as i32;
+        drop(tree);
+        unsafe extern "C" {
+            fn kill(pid: i32, signal: i32) -> i32;
+        }
+        let rc = unsafe { kill(pid, 0) };
+        assert_ne!(
+            rc, 0,
+            "dropped ProcessTree child {pid} is still alive or unreaped"
+        );
+        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(3));
+    }
+}
