@@ -1,0 +1,19 @@
+{
+  "name": "verity-desktop",
+  "version": "0.3.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "description": "Tauri v2 desktop wrapper and bundler for Verity",
+  "scripts": {
+    "ui:deps": "node scripts/ensure-ui-deps.mjs",
+    "dev": "npm run ui:deps && npm --prefix ui run dev",
+    "build": "npm run ui:deps && npm --prefix ui run build",
+    "sidecar:prepare": "node scripts/prepare-sidecar.mjs",
+    "tauri": "tauri",
+    "tauri:dev": "tauri dev",
+    "tauri:build": "tauri build"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.2.0"
+  }
+}
