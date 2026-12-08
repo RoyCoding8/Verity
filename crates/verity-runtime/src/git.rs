@@ -11,6 +11,9 @@ use verity_core::{CommitOid, RelPath, TaskId};
 
 pub use verity_core::git_parse::MergeOutcome;
 
+#[cfg(test)]
+mod approval_trace;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GitError {
     CommandFailed {
