@@ -7,6 +7,7 @@ pub mod extension_ui_core;
 pub mod git_parse;
 pub mod hygiene;
 pub mod json;
+pub mod mcp;
 pub mod sha256;
 pub mod types;
 pub mod verdict;
@@ -24,6 +25,10 @@ pub use git_parse::{
     decide_merge_action, is_regular_git_mode, normalize_branch_ref, parse_cat_file_batch,
     parse_merge_tree_z, parse_porcelain_v2_branch, parse_raw_diff_z, GitPorcelainSummary,
     MergeAction, MergeOutcome,
+};
+pub use mcp::{
+    is_valid_jsonrpc_number_id, parse_mcp_envelope, validate_jsonrpc_id, McpEnvelope,
+    McpEnvelopeError,
 };
 pub use types::{sha256_bytes, CommitOid, RelPath, SpecDigest, TaskId, TypeError, VerifierKind};
 pub use verdict::{

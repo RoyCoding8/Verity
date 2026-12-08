@@ -506,3 +506,201 @@ pub fn to_json_string(val: &JsonValue) -> String {
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_utf16_surrogate_pair_emojis_and_bmp_escapes() {
+        let rocket = parse_json(r#""\uD83D\uDE80""#).unwrap();
+        assert_eq!(rocket.as_str(), Some("🚀"));
+
+        let mixed = parse_json(r#""ship \uD83D\uDE80 + \u00e9 + \uD83C\uDF89""#).unwrap();
+        assert_eq!(mixed.as_str(), Some("ship 🚀 + é + 🎉"));
+
+        assert_eq!(decode_utf16_surrogate_pair(0xD83D, 0xDE80), Some('🚀'));
+        assert_eq!(
+            decode_utf16_surrogate_pair(0xD800, 0xDC00),
+            Some('\u{10000}')
+        );
+        assert_eq!(
+            decode_utf16_surrogate_pair(0xDBFF, 0xDFFF),
+            Some('\u{10FFFF}')
+        );
+    }
+
+    #[test]
+    fn rejects_lone_and_malformed_surrogates() {
+        assert!(parse_json(r#""\uD83D""#).is_err());
+        assert!(parse_json(r#""\uD83Dabc""#).is_err());
+        assert!(parse_json(r#""\uD83D\n""#).is_err());
+        assert!(parse_json(r#""\uD83D\u0041""#).is_err());
+        assert!(parse_json(r#""\uD83D\uD83D""#).is_err());
+        assert!(parse_json(r#""\uDE80""#).is_err());
+        assert!(parse_json(r#""\uDE80\uD83D""#).is_err());
+        assert!(parse_json(r#""\uD83D\uDE8""#).is_err());
+    }
+
+    #[test]
+    fn rejects_unescaped_control_characters_in_strings() {
+        assert!(parse_json("\"hello\nworld\"").is_err());
+        assert!(parse_json("\"hello\tworld\"").is_err());
+        assert!(parse_json("\"hello\rworld\"").is_err());
+        assert!(parse_json("\"hello\u{0000}world\"").is_err());
+        assert!(parse_json("\"hello\u{001f}world\"").is_err());
+
+        let escaped = parse_json(r#""hello\n\t\r\u0000\u001f\/world""#).unwrap();
+        assert_eq!(escaped.as_str(), Some("hello\n\t\r\u{0000}\u{001f}/world"));
+    }
+
+    #[test]
+    fn enforces_rfc8259_number_grammar() {
+        for valid in [
+            "0", "-0", "42", "-42", "0.5", "-0.5", "1.2e-6", "1.2e-06", "1E+10", "0e0",
+        ] {
+            assert!(
+                validate_json_number_bytes(valid.as_bytes()),
+                "expected valid: {valid}"
+            );
+            assert!(parse_json(valid).is_ok(), "expected parse ok: {valid}");
+        }
+
+        for invalid in [
+            "01", "-01", "00", "1.", ".5", "1.e2", "1e", "1e+", "1e-", "-", "+1", "1.2.3", "1e2e3",
+        ] {
+            assert!(
+                !validate_json_number_bytes(invalid.as_bytes()),
+                "expected invalid: {invalid}"
+            );
+            assert!(
+                parse_json(invalid).is_err(),
+                "expected parse err: {invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn enforces_max_nesting_depth_without_stack_overflow() {
+        let exact_arr = format!(
+            "{}1{}",
+            "[".repeat(MAX_JSON_DEPTH),
+            "]".repeat(MAX_JSON_DEPTH)
+        );
+        assert!(parse_json(&exact_arr).is_ok());
+
+        let deep_arr = format!(
+            "{}1{}",
+            "[".repeat(MAX_JSON_DEPTH + 1),
+            "]".repeat(MAX_JSON_DEPTH + 1)
+        );
+        let err = parse_json(&deep_arr).unwrap_err();
+        assert!(err.message.contains("depth"));
+
+        let exact_obj = format!(
+            "{}1{}",
+            "{\"a\":".repeat(MAX_JSON_DEPTH),
+            "}".repeat(MAX_JSON_DEPTH)
+        );
+        assert!(parse_json(&exact_obj).is_ok());
+
+        let deep_obj = format!(
+            "{}1{}",
+            "{\"a\":".repeat(MAX_JSON_DEPTH + 1),
+            "}".repeat(MAX_JSON_DEPTH + 1)
+        );
+        assert!(parse_json(&deep_obj).is_err());
+
+        let very_deep_arr = format!("{}1{}", "[".repeat(4096), "]".repeat(4096));
+        assert!(parse_json(&very_deep_arr).is_err());
+    }
+
+    #[test]
+    fn serializes_nonfinite_numbers_as_null_and_deep_values_iteratively() {
+        assert_eq!(to_json_string(&JsonValue::Number(f64::NAN)), "null");
+        assert_eq!(to_json_string(&JsonValue::Number(f64::INFINITY)), "null");
+        assert_eq!(
+            to_json_string(&JsonValue::Number(f64::NEG_INFINITY)),
+            "null"
+        );
+        assert_eq!(to_json_string(&JsonValue::Number(-0.0)), "0");
+        for (value, expected) in [
+            (
+                JsonValue::String("\"\\\n\r\t\u{001f}é".into()),
+                r#""\"\\\n\r\t\u001fé""#,
+            ),
+            (JsonValue::Number(12.5), "12.5"),
+            (
+                JsonValue::Array(vec![JsonValue::Bool(true), JsonValue::Null]),
+                "[true,null]",
+            ),
+        ] {
+            let serialized = to_json_string(&value);
+            assert_eq!(serialized, expected);
+            assert_eq!(parse_json(&serialized).unwrap(), value);
+        }
+
+        let arr = JsonValue::Array(vec![
+            JsonValue::Number(1.0),
+            JsonValue::Number(f64::NAN),
+            JsonValue::Number(f64::INFINITY),
+            JsonValue::Number(2.5),
+        ]);
+        let serialized = to_json_string(&arr);
+        assert_eq!(serialized, "[1,null,null,2.5]");
+        assert_eq!(
+            parse_json(&serialized).unwrap(),
+            JsonValue::Array(vec![
+                JsonValue::Number(1.0),
+                JsonValue::Null,
+                JsonValue::Null,
+                JsonValue::Number(2.5),
+            ])
+        );
+
+        let mut nested = JsonValue::Number(42.0);
+        for _ in 0..256 {
+            let mut map = BTreeMap::new();
+            map.insert("k".to_string(), nested);
+            nested = JsonValue::Object(map);
+        }
+        let deep_out = to_json_string(&nested);
+        assert!(deep_out.starts_with("{\"k\":"));
+        assert!(deep_out.ends_with(&format!("42{}", "}".repeat(256))));
+    }
+
+    #[test]
+    fn parses_real_openrouter_and_pi_jsonl_payload() {
+        let payload = r#"{"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"Deploying \uD83D\uDE80 to https:\/\/openrouter.ai\/api\/v1","partial":{"role":"assistant","provider":"openrouter","model":"anthropic\/claude-sonnet-5-5","usage":{"input":1240,"output":85,"cost":{"input":1.2e-06,"output":0.000425,"total":4.262e-4}}}}}"#;
+
+        let val = parse_json(payload).unwrap();
+        assert_eq!(
+            val.get("type").and_then(JsonValue::as_str),
+            Some("message_update")
+        );
+
+        let evt = val.get("assistantMessageEvent").unwrap();
+        assert_eq!(
+            evt.get("type").and_then(JsonValue::as_str),
+            Some("text_delta")
+        );
+        assert_eq!(
+            evt.get("delta").and_then(JsonValue::as_str),
+            Some("Deploying 🚀 to https://openrouter.ai/api/v1")
+        );
+
+        let cost = evt
+            .get("partial")
+            .and_then(|p| p.get("usage"))
+            .and_then(|u| u.get("cost"))
+            .unwrap();
+        match cost.get("input") {
+            Some(JsonValue::Number(n)) => assert!((n - 1.2e-6).abs() < 1e-12),
+            other => panic!("expected numeric input cost, got {other:?}"),
+        }
+        match cost.get("total") {
+            Some(JsonValue::Number(n)) => assert!((n - 4.262e-4).abs() < 1e-12),
+            other => panic!("expected numeric total cost, got {other:?}"),
+        }
+    }
+}
