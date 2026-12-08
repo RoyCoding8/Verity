@@ -444,3 +444,175 @@ mod json_codec {
 
 #[cfg(not(verus_only))]
 pub use json_codec::{handoff_to_json, parse_handoff_json};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_oid(ch: char) -> CommitOid {
+        CommitOid::parse(&ch.to_string().repeat(40)).expect("valid oid")
+    }
+
+    fn sample_verdict() -> CheckerVerdict {
+        CheckerVerdict {
+            status: VerdictStatus::Pass,
+            reason: "all checks passed".into(),
+            checks_passed: 3,
+            probes_satisfied: 2,
+        }
+    }
+
+    #[test]
+    fn extract_spec_only_filters_kani_and_strips_lean_proof_bodies() {
+        let rust_files = vec![(
+            RelPath::parse("src/lib.rs").unwrap(),
+            "fn private() {}\npub fn ok(x: u8) -> u8 {\n    assert!(x <= 10);\n    kani::cover!(x == 0);\n    x\n}\n".into(),
+        )];
+        let rust_spec = extract_spec_only(VerifierKind::RustKani, &rust_files);
+        assert!(rust_spec.contains("// src/lib.rs"));
+        assert!(rust_spec.contains("2: pub fn ok(x: u8) -> u8 {"));
+        assert!(rust_spec.contains("3: assert!(x <= 10);"));
+        assert!(rust_spec.contains("4: kani::cover!(x == 0);"));
+        assert!(!rust_spec.contains("private"));
+
+        let lean_files = vec![(
+            RelPath::parse("Spec.lean").unwrap(),
+            "theorem add_comm (a b : Nat) : a + b = b + a := by omega\n-- comment\n".into(),
+        )];
+        let lean_spec = extract_spec_only(VerifierKind::Lean4Comparator, &lean_files);
+        assert_eq!(
+            lean_spec,
+            "// Spec.lean\n1: theorem add_comm (a b : Nat) : a + b = b + a"
+        );
+    }
+
+    #[test]
+    fn handoff_json_round_trips_and_detects_tampering() {
+        let files = vec![(
+            RelPath::parse("src/lib.rs").unwrap(),
+            "pub fn ok() { assert!(true); }\n".into(),
+        )];
+        let handoff = build_spec_handoff(
+            sample_oid('b'),
+            &files,
+            VerifierKind::RustKani,
+            sample_verdict(),
+            Some("plain summary".into()),
+        );
+        let record = PersistedHandoff {
+            task_id: TaskId::parse("task-1").unwrap(),
+            base_commit: sample_oid('a'),
+            verifier: VerifierKind::RustKani,
+            handoff,
+        };
+        let encoded = handoff_to_json(&record);
+        let decoded = parse_handoff_json(&encoded).expect("round-trip succeeds");
+        assert_eq!(decoded, record);
+
+        let tampered_spec = encoded.replace("assert!(true);", "assert!(false);");
+        assert!(parse_handoff_json(&tampered_spec).is_err());
+
+        let tampered_checks = encoded.replace("\"checks_passed\":3", "\"checks_passed\":4");
+        assert!(parse_handoff_json(&tampered_checks).is_err());
+
+        let tampered_clean = encoded.replace("\"clean\":true", "\"clean\":false");
+        assert!(parse_handoff_json(&tampered_clean).is_err());
+
+        for (from, to) in [
+            ("\"task-1\"", "\"task-9\""),
+            (
+                &format!("\"base_commit\":\"{}\"", "a".repeat(40)),
+                &format!("\"base_commit\":\"{}\"", "c".repeat(40)),
+            ),
+            (
+                "\"changed_paths\":[\"src/lib.rs\"]",
+                "\"changed_paths\":[\"src/other.rs\"]",
+            ),
+            ("\"all checks passed\"", "\"tampered reason\""),
+            ("\"plain summary\"", "\"tampered summary\""),
+        ] {
+            let tampered = encoded.replacen(from, to, 1);
+            assert_ne!(tampered, encoded, "replacement {from} -> {to} must apply");
+            assert!(
+                parse_handoff_json(&tampered).is_err(),
+                "expected tamper rejection for {from} -> {to}"
+            );
+        }
+
+        let dirty_files = vec![(
+            RelPath::parse("src/cheat.rs").unwrap(),
+            "pub fn f() { kani::assume(false); }\n".into(),
+        )];
+        let dirty = PersistedHandoff {
+            task_id: TaskId::parse("task-dirty").unwrap(),
+            base_commit: sample_oid('a'),
+            verifier: VerifierKind::RustKani,
+            handoff: build_spec_handoff(
+                sample_oid('b'),
+                &dirty_files,
+                VerifierKind::RustKani,
+                sample_verdict(),
+                None,
+            ),
+        };
+        let dirty_json = handoff_to_json(&dirty);
+        let tampered_violation = dirty_json.replacen("unreviewed-kani-assume", "harmless-rule", 1);
+        assert_ne!(tampered_violation, dirty_json);
+        assert!(parse_handoff_json(&tampered_violation).is_err());
+    }
+
+    #[test]
+    fn parse_handoff_json_rejects_non_integer_and_out_of_range_counts() {
+        let files = vec![(
+            RelPath::parse("src/lib.rs").unwrap(),
+            "pub fn ok() { assert!(true); }\n".into(),
+        )];
+        let handoff = build_spec_handoff(
+            sample_oid('b'),
+            &files,
+            VerifierKind::RustKani,
+            sample_verdict(),
+            None,
+        );
+        let record = PersistedHandoff {
+            task_id: TaskId::parse("task-2").unwrap(),
+            base_commit: sample_oid('a'),
+            verifier: VerifierKind::RustKani,
+            handoff,
+        };
+        let encoded = handoff_to_json(&record);
+
+        for bad in ["1.5", "-1", "9007199254740992", "1e20"] {
+            let mutated =
+                encoded.replace("\"checks_passed\":3", &format!("\"checks_passed\":{bad}"));
+            assert!(
+                parse_handoff_json(&mutated).is_err(),
+                "expected rejection for checks_passed={bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn can_approve_with_digest_enforces_digest_hygiene_and_verdict() {
+        let files = vec![(
+            RelPath::parse("src/lib.rs").unwrap(),
+            "pub fn ok() { assert!(true); }\n".into(),
+        )];
+        let handoff = build_spec_handoff(
+            sample_oid('b'),
+            &files,
+            VerifierKind::RustKani,
+            sample_verdict(),
+            None,
+        );
+        assert_eq!(
+            can_approve_with_digest(&handoff, &handoff.spec_digest),
+            Ok(())
+        );
+        let wrong = SpecDigest::of_spec("other");
+        assert_eq!(
+            can_approve_with_digest(&handoff, &wrong),
+            Err(HandoffApprovalError::DigestMismatch)
+        );
+    }
+}
