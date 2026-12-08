@@ -1368,3 +1368,1592 @@ impl FakePiHarness {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    fn mock_sh_in(script: &str, cwd: PathBuf) -> PiSessionConfig {
+        PiSessionConfig {
+            program: "sh".to_string(),
+            args: vec!["-c".to_string(), script.to_string()],
+            cwd,
+            env: Vec::new(),
+            command_timeout: Duration::from_secs(5),
+            no_session: false,
+        }
+    }
+
+    fn mock_sh_config(script: &str) -> PiSessionConfig {
+        mock_sh_in(script, std::env::temp_dir())
+    }
+
+    fn noop_reload() -> ReloadHook {
+        Arc::new(|| {})
+    }
+
+    fn prompt_cmd(message: &str) -> PiRpcCommand {
+        PiRpcCommand::Prompt {
+            message: message.into(),
+            images: vec![],
+        }
+    }
+
+    fn event_channel_sink() -> (EventSink, mpsc::Receiver<PiUiEvent>) {
+        let (tx, rx) = mpsc::channel();
+        let sink: EventSink = Arc::new(move |ev| {
+            let _ = tx.send(ev);
+        });
+        (sink, rx)
+    }
+
+    fn wait_for_event(
+        rx: &mpsc::Receiver<PiUiEvent>,
+        timeout: Duration,
+        pred: impl Fn(&PiUiEvent) -> bool,
+        label: &str,
+    ) -> PiUiEvent {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(!remaining.is_zero(), "timed out waiting for {label}");
+            let ev = rx
+                .recv_timeout(remaining)
+                .unwrap_or_else(|_| panic!("timed out waiting for {label}"));
+            if pred(&ev) {
+                return ev;
+            }
+        }
+    }
+
+    #[test]
+    fn serializes_all_33_rpc_commands_with_exact_wire_types() {
+        let img = PendingAttachment {
+            filename: "a.png".to_string(),
+            mime_type: "image/png".to_string(),
+            base64_data: "YWJj".to_string(),
+            size_bytes: 3,
+        };
+        let ext_resp = ExtensionUiResponse {
+            id: DialogId::parse("dlg-1").unwrap(),
+            answer: ExtensionUiAnswer::Confirmed(true),
+        };
+
+        let all_cmds: Vec<(PiRpcCommand, &str)> = vec![
+            (PiRpcCommand::GetState, "get_state"),
+            (PiRpcCommand::GetMessages, "get_messages"),
+            (PiRpcCommand::GetSessionStats, "get_session_stats"),
+            (PiRpcCommand::GetAvailableModels, "get_available_models"),
+            (
+                PiRpcCommand::SetModel {
+                    provider: "anthropic".to_string(),
+                    model_id: "claude-sonnet-5-5".to_string(),
+                },
+                "set_model",
+            ),
+            (
+                PiRpcCommand::GetAvailableThinkingLevels,
+                "get_available_thinking_levels",
+            ),
+            (
+                PiRpcCommand::SetThinkingLevel {
+                    level: "high".to_string(),
+                },
+                "set_thinking_level",
+            ),
+            (PiRpcCommand::GetCommands, "get_commands"),
+            (
+                PiRpcCommand::NewSession {
+                    parent_session: None,
+                },
+                "new_session",
+            ),
+            (
+                PiRpcCommand::SwitchSession {
+                    session_path: "/tmp/s.jsonl".to_string(),
+                },
+                "switch_session",
+            ),
+            (
+                PiRpcCommand::SetSessionName {
+                    name: "Sprint".to_string(),
+                },
+                "set_session_name",
+            ),
+            (PiRpcCommand::GetTree, "get_tree"),
+            (PiRpcCommand::GetForkMessages, "get_fork_messages"),
+            (
+                PiRpcCommand::Fork {
+                    entry_id: "e1".to_string(),
+                },
+                "fork",
+            ),
+            (
+                PiRpcCommand::Clone {
+                    entry_id: Some("e1".to_string()),
+                },
+                "clone",
+            ),
+            (
+                PiRpcCommand::ExportHtml {
+                    output_path: Some("/tmp/out.html".to_string()),
+                },
+                "export_html",
+            ),
+            (
+                PiRpcCommand::Prompt {
+                    message: "hi".to_string(),
+                    images: vec![img],
+                },
+                "prompt",
+            ),
+            (
+                PiRpcCommand::Compact {
+                    custom_instructions: Some("brief".to_string()),
+                },
+                "compact",
+            ),
+            (
+                PiRpcCommand::Steer {
+                    message: "pivot".to_string(),
+                    images: vec![],
+                },
+                "steer",
+            ),
+            (
+                PiRpcCommand::FollowUp {
+                    message: "next".to_string(),
+                    images: vec![],
+                },
+                "follow_up",
+            ),
+            (PiRpcCommand::ClearQueue, "clear_queue"),
+            (PiRpcCommand::Abort, "abort"),
+            (PiRpcCommand::AbortRetry, "abort_retry"),
+            (
+                PiRpcCommand::ExtensionUiResponse(ext_resp),
+                "extension_ui_response",
+            ),
+            (
+                PiRpcCommand::Bash {
+                    command: "ls -la".to_string(),
+                    exclude_from_context: false,
+                },
+                "bash",
+            ),
+            (PiRpcCommand::AbortBash, "abort_bash"),
+            (
+                PiRpcCommand::SetAutoCompaction { enabled: true },
+                "set_auto_compaction",
+            ),
+            (
+                PiRpcCommand::SetAutoRetry { enabled: false },
+                "set_auto_retry",
+            ),
+            (
+                PiRpcCommand::SetSteeringMode {
+                    mode: "one-at-a-time".to_string(),
+                },
+                "set_steering_mode",
+            ),
+            (
+                PiRpcCommand::SetFollowUpMode {
+                    mode: "all".to_string(),
+                },
+                "set_follow_up_mode",
+            ),
+            (PiRpcCommand::CycleModel, "cycle_model"),
+            (PiRpcCommand::CycleThinkingLevel, "cycle_thinking_level"),
+            (
+                PiRpcCommand::GetLastAssistantText,
+                "get_last_assistant_text",
+            ),
+        ];
+
+        assert_eq!(all_cmds.len(), 33);
+        let req_id = RequestId::parse("req-42").unwrap();
+        for (cmd, expected_type) in all_cmds {
+            assert_eq!(cmd.command_type(), expected_type);
+            let parsed = parse_json(&cmd.to_jsonl(&req_id)).expect("valid jsonl");
+            assert_eq!(
+                parsed.get("type").and_then(JsonValue::as_str),
+                Some(expected_type)
+            );
+            if expected_type != "extension_ui_response" {
+                assert_eq!(parsed.get("id").and_then(JsonValue::as_str), Some("req-42"));
+            }
+        }
+
+        let bash_json = parse_json(
+            &PiRpcCommand::Bash {
+                command: "echo hi".to_string(),
+                exclude_from_context: true,
+            }
+            .to_jsonl(&req_id),
+        )
+        .unwrap();
+        assert_eq!(
+            bash_json.get("command").and_then(JsonValue::as_str),
+            Some("echo hi")
+        );
+        assert_eq!(
+            bash_json
+                .get("excludeFromContext")
+                .and_then(JsonValue::as_bool),
+            Some(true)
+        );
+        let compact_json =
+            parse_json(&PiRpcCommand::SetAutoCompaction { enabled: true }.to_jsonl(&req_id))
+                .unwrap();
+        assert_eq!(
+            compact_json.get("enabled").and_then(JsonValue::as_bool),
+            Some(true)
+        );
+        let steer_mode_json = parse_json(
+            &PiRpcCommand::SetSteeringMode {
+                mode: "one-at-a-time".to_string(),
+            }
+            .to_jsonl(&req_id),
+        )
+        .unwrap();
+        assert_eq!(
+            steer_mode_json.get("mode").and_then(JsonValue::as_str),
+            Some("one-at-a-time")
+        );
+    }
+
+    #[test]
+    fn parses_all_24_ui_events_and_extension_ui_effects() {
+        let cases = [
+            (
+                r#"{"type":"agent_settled","summary":"done"}"#,
+                "agent_settled",
+            ),
+            (
+                r#"{"type":"message_start","messageId":"m1","role":"assistant"}"#,
+                "message_start",
+            ),
+            (
+                r#"{"type":"message_update","messageId":"m1","delta":"hel"}"#,
+                "message_update",
+            ),
+            (
+                r#"{"type":"message_end","messageId":"m1","stopReason":"end_turn"}"#,
+                "message_end",
+            ),
+            (
+                r#"{"type":"tool_execution_start","toolCallId":"t1","toolName":"read"}"#,
+                "tool_execution_start",
+            ),
+            (
+                r#"{"type":"tool_execution_end","toolCallId":"t1","toolName":"read","isError":false}"#,
+                "tool_execution_end",
+            ),
+            (
+                r#"{"type":"queue_update","pendingCount":2}"#,
+                "queue_update",
+            ),
+            (
+                r#"{"type":"auto_retry_start","attempt":1,"maxAttempts":3,"delayMs":500,"errorMessage":"rate limited"}"#,
+                "auto_retry_start",
+            ),
+            (
+                r#"{"type":"auto_retry_end","attempt":1,"success":false,"finalError":"quota exceeded"}"#,
+                "auto_retry_end",
+            ),
+            (
+                r#"{"type":"extension_ui_request","id":"ui-1","method":"confirm","title":"Sure?"}"#,
+                "extension_ui_request",
+            ),
+            (
+                r#"{"type":"tool_execution_update","toolCallId":"tc1","toolName":"bash","partialResult":"line 1"}"#,
+                "tool_execution_update",
+            ),
+            (
+                r#"{"type":"compaction_start","reason":"threshold"}"#,
+                "compaction_start",
+            ),
+            (
+                r#"{"type":"compaction_end","result":"summarized","aborted":false,"willRetry":false}"#,
+                "compaction_end",
+            ),
+            (
+                r#"{"type":"bash_execution_update","command":"cargo test","output":"ok","isError":false}"#,
+                "bash_execution_update",
+            ),
+            (
+                r#"{"type":"session_info_changed","name":"Sprint 4","sessionId":"s-42"}"#,
+                "session_info_changed",
+            ),
+            (
+                r#"{"type":"thinking_level_changed","level":"high"}"#,
+                "thinking_level_changed",
+            ),
+            (r#"{"type":"turn_start"}"#, "turn_start"),
+            (r#"{"type":"turn_end"}"#, "turn_end"),
+            (r#"{"type":"agent_start"}"#, "agent_start"),
+            (
+                r#"{"type":"extension_ui_request","id":"fx-1","method":"notify","message":"Done","notifyType":"info"}"#,
+                "extension_ui_effect",
+            ),
+            (
+                r#"{"type":"extension_ui_request","id":"fx-2","method":"setStatus","statusKey":"branch","statusText":"main"}"#,
+                "extension_ui_effect",
+            ),
+            (
+                r#"{"type":"extension_ui_request","id":"fx-3","method":"setWidget","widgetKey":"ci","widgetLines":["green"]}"#,
+                "extension_ui_effect",
+            ),
+            (
+                r#"{"type":"extension_ui_request","id":"fx-4","method":"setTitle","title":"Verity"}"#,
+                "extension_ui_effect",
+            ),
+            (
+                r#"{"type":"extension_ui_request","id":"fx-5","method":"set_editor_text","text":"/help"}"#,
+                "extension_ui_effect",
+            ),
+        ];
+
+        assert_eq!(cases.len(), 24);
+        for (raw, expected_tag) in cases {
+            let val = parse_json(raw).unwrap();
+            let ev = parse_pi_ui_event(&val, raw).expect("must parse known ui event");
+            let serialized = serde_json::to_value(&ev).expect("must serialize PiUiEvent");
+            assert_eq!(
+                serialized.get("type").and_then(|v| v.as_str()),
+                Some(expected_tag),
+                "unexpected serialized tag for {}",
+                raw
+            );
+        }
+    }
+
+    #[test]
+    fn parses_error_events_and_rejects_missing_success_in_rpc_response() {
+        for (raw, expected_msg) in [
+            (
+                r#"{"type":"error","error":"provider auth failed"}"#,
+                "provider auth failed",
+            ),
+            (
+                r#"{"type":"extension_error","message":"extension crashed"}"#,
+                "extension crashed",
+            ),
+        ] {
+            assert_eq!(
+                parse_pi_ui_event(&parse_json(raw).unwrap(), raw).unwrap(),
+                PiUiEvent::Error {
+                    message: expected_msg.to_string(),
+                    raw_json: raw.to_string(),
+                }
+            );
+        }
+
+        let missing_success =
+            parse_json(r#"{"type":"response","id":"req-1","error":"bad params"}"#).unwrap();
+        let resp = parse_rpc_response(&missing_success).unwrap();
+        assert!(!resp.success);
+        assert_eq!(resp.error.as_deref(), Some("bad params"));
+
+        let empty_resp = parse_json(r#"{"type":"response","id":"req-2"}"#).unwrap();
+        assert!(!parse_rpc_response(&empty_resp).unwrap().success);
+
+        let idless_raw = r#"{"type":"response","success":false,"error":"invalid json line"}"#;
+        let idless_val = parse_json(idless_raw).unwrap();
+        assert!(parse_rpc_response(&idless_val).is_none());
+        assert_eq!(
+            parse_idless_response_error(&idless_val, idless_raw),
+            Some(PiUiEvent::Error {
+                message: "invalid json line".to_string(),
+                raw_json: idless_raw.to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn mock_sh_prompt_streaming_steer_followup_deferred_reload_and_clean_shutdown() {
+        let cfg = FakePiHarness::new()
+            .reply("get_state", r#"{"model":"mock"}"#)
+            .on(
+                "prompt",
+                concat!(
+                    r#"printf '{"type":"response","id":"%s","command":"prompt","success":true}\n' "$id""#,
+                    "\n",
+                    r#"printf '{"type":"message_start","messageId":"m1","role":"assistant"}\n'"#,
+                    "\n",
+                    r#"printf '{"type":"message_update","messageId":"m1","delta":"hello "}\n'"#,
+                    "\n",
+                    r#"printf '{"type":"tool_execution_start","toolCallId":"tc1","toolName":"read"}\n'"#,
+                    "\n",
+                    r#"printf '{"type":"tool_execution_end","toolCallId":"tc1","toolName":"read","isError":false}\n'"#,
+                ),
+            )
+            .on(
+                "steer",
+                concat!(
+                    r#"printf '{"type":"response","id":"%s","command":"steer","success":true}\n' "$id""#,
+                    "\n",
+                    r#"printf '{"type":"queue_update","pendingCount":1}\n'"#,
+                ),
+            )
+            .on(
+                "follow_up",
+                concat!(
+                    r#"printf '{"type":"response","id":"%s","command":"follow_up","success":true}\n' "$id""#,
+                    "\n",
+                    r#"printf '{"type":"queue_update","pendingCount":2}\n'"#,
+                    "\n",
+                    r#"printf '{"type":"message_update","messageId":"m1","delta":"world"}\n'"#,
+                    "\n",
+                    r#"printf '{"type":"message_end","messageId":"m1","stopReason":"end_turn"}\n'"#,
+                    "\n",
+                    r#"printf '{"type":"agent_settled","summary":"hello world"}\n'"#,
+                ),
+            )
+            .build_config(std::env::temp_dir());
+
+        let events: Arc<Mutex<Vec<PiUiEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let (settled_tx, settled_rx) = mpsc::channel();
+        let events_clone = Arc::clone(&events);
+        let sink: EventSink = Arc::new(move |ev| {
+            let is_settled = matches!(ev, PiUiEvent::AgentSettled { .. });
+            events_clone.lock().unwrap().push(ev);
+            if is_settled {
+                let _ = settled_tx.send(());
+            }
+        });
+
+        let reloads = Arc::new(AtomicUsize::new(0));
+        let reloads_clone = Arc::clone(&reloads);
+        let reload_hook: ReloadHook = Arc::new(move || {
+            reloads_clone.fetch_add(1, Ordering::SeqCst);
+        });
+
+        let sup = PiSessionSupervisor::spawn(cfg, sink, reload_hook).expect("spawn mock pi");
+
+        assert_eq!(
+            sup.request_provider_reload().unwrap(),
+            ReloadDisposition::ExecutedImmediately
+        );
+        assert_eq!(reloads.load(Ordering::SeqCst), 1);
+
+        assert_eq!(
+            sup.rpc(PiRpcCommand::Steer {
+                message: "too early".into(),
+                images: vec![]
+            }),
+            Err(PiSessionError::Session(SessionError::NotStreaming))
+        );
+
+        let state = sup.rpc(PiRpcCommand::GetState).expect("get_state");
+        assert!(state.success);
+        assert_eq!(state.command.as_deref(), Some("get_state"));
+
+        assert!(sup.rpc(prompt_cmd("say hi")).expect("prompt").success);
+        assert!(sup.activity().is_streaming());
+
+        assert_eq!(
+            sup.rpc(prompt_cmd("overlap")),
+            Err(PiSessionError::Session(SessionError::NotIdle))
+        );
+
+        assert_eq!(
+            sup.request_provider_reload().unwrap(),
+            ReloadDisposition::DeferredUntilSettled
+        );
+        assert_eq!(reloads.load(Ordering::SeqCst), 1);
+        assert!(sup.activity().reload_deferred());
+
+        let steer_resp = sup
+            .rpc(PiRpcCommand::Steer {
+                message: "focus".into(),
+                images: vec![],
+            })
+            .expect("steer");
+        assert!(steer_resp.success);
+        assert_eq!(sup.activity().pending_queue(), 1);
+
+        let fu_resp = sup
+            .rpc(PiRpcCommand::FollowUp {
+                message: "finish".into(),
+                images: vec![],
+            })
+            .expect("follow_up");
+        assert!(fu_resp.success);
+
+        settled_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("should receive agent_settled");
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while reloads.load(Ordering::SeqCst) < 2 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(reloads.load(Ordering::SeqCst), 2);
+        assert_eq!(sup.activity(), SessionActivity::Idle);
+
+        let recorded = events.lock().unwrap();
+        assert!(recorded
+            .iter()
+            .any(|e| matches!(e, PiUiEvent::MessageStart { .. })));
+        assert!(recorded.iter().any(
+            |e| matches!(e, PiUiEvent::MessageUpdate { delta: Some(d), .. } if d == "hello ")
+        ));
+        assert!(recorded
+            .iter()
+            .any(|e| matches!(e, PiUiEvent::ToolExecutionStart { .. })));
+        assert!(recorded
+            .iter()
+            .any(|e| matches!(e, PiUiEvent::ToolExecutionEnd { .. })));
+        assert!(recorded
+            .iter()
+            .any(|e| matches!(e, PiUiEvent::QueueUpdate { .. })));
+        assert!(recorded
+            .iter()
+            .any(|e| matches!(e, PiUiEvent::MessageEnd { .. })));
+        assert!(recorded
+            .iter()
+            .any(|e| matches!(e, PiUiEvent::AgentSettled { .. })));
+        drop(recorded);
+
+        sup.shutdown();
+        sup.shutdown();
+        assert_eq!(
+            sup.rpc(PiRpcCommand::GetState),
+            Err(PiSessionError::AlreadyShutdown)
+        );
+    }
+
+    #[test]
+    fn unexpected_child_exit_captures_stderr_resets_activity_and_emits_process_exited() {
+        let cfg = FakePiHarness::new()
+            .on(
+                "prompt",
+                concat!(
+                    r#"printf '{"type":"response","id":"%s","command":"prompt","success":true}\n' "$id""#,
+                    "\n",
+                    r#"printf 'fatal provider crash\n' >&2"#,
+                    "\n",
+                    "exit 42",
+                ),
+            )
+            .build_config(std::env::temp_dir());
+
+        let (sink, rx) = event_channel_sink();
+        let sup = PiSessionSupervisor::spawn(cfg, sink, noop_reload()).expect("spawn mock pi");
+        sup.rpc(prompt_cmd("boom")).expect("prompt");
+        let PiUiEvent::ProcessExited { stderr_tail, .. } = wait_for_event(
+            &rx,
+            Duration::from_secs(3),
+            |ev| matches!(ev, PiUiEvent::ProcessExited { .. }),
+            "ProcessExited on unexpected EOF",
+        ) else {
+            unreachable!()
+        };
+        assert_eq!(sup.activity(), SessionActivity::Idle);
+        assert!(
+            stderr_tail
+                .as_deref()
+                .is_some_and(|s| s.contains("fatal provider crash"))
+                || sup
+                    .stderr_tail()
+                    .as_deref()
+                    .is_some_and(|s| s.contains("fatal provider crash"))
+        );
+        sup.shutdown();
+    }
+
+    #[test]
+    fn shutdown_finishes_while_pi_is_not_reading_stdin() {
+        let (sink, rx) = event_channel_sink();
+        let sup = Arc::new(
+            PiSessionSupervisor::spawn(
+                mock_sh_config(
+                    "printf '%s\\n' '{\"type\":\"queue_update\",\"pending_count\":0}'; sleep 15",
+                ),
+                sink,
+                noop_reload(),
+            )
+            .unwrap(),
+        );
+        rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        let writer = sup.clone();
+        let (write_tx, write_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = write_tx.send(writer.rpc(prompt_cmd(&"x".repeat(1024 * 1024))));
+        });
+        assert!(matches!(
+            write_rx.recv_timeout(Duration::from_millis(200)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+
+        let (done_tx, done_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            sup.shutdown();
+            let _ = done_tx.send(sup.is_alive());
+        });
+        assert!(!done_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("shutdown blocked behind a pipe write"));
+        assert!(write_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .is_err());
+    }
+
+    #[test]
+    fn stdout_reader_failure_terminates_a_pi_that_is_still_running() {
+        let (sink, rx) = event_channel_sink();
+        let sup = PiSessionSupervisor::spawn(
+            mock_sh_config("printf '\\377\\n'; sleep 15"),
+            sink,
+            noop_reload(),
+        )
+        .unwrap();
+        wait_for_event(
+            &rx,
+            Duration::from_secs(3),
+            |ev| matches!(ev, PiUiEvent::ProcessExited { .. }),
+            "ProcessExited after stdout reader failure",
+        );
+        assert!(!sup.is_alive());
+    }
+
+    #[test]
+    fn rpc_command_timeout_stops_pi_resets_idle_and_emits_process_exited() {
+        for cmd in [prompt_cmd("start"), PiRpcCommand::GetState] {
+            let (sink, rx) = event_channel_sink();
+            let mut cfg = mock_sh_config("read -r _line; sleep 15");
+            cfg.command_timeout = Duration::from_millis(300);
+            let sup = PiSessionSupervisor::spawn(cfg, sink, noop_reload()).unwrap();
+            let err = sup.rpc(cmd).unwrap_err();
+            assert!(matches!(err, PiSessionError::Timeout { .. }), "{err:?}");
+            assert_eq!(sup.activity(), SessionActivity::Idle);
+            assert!(!sup.is_alive());
+            wait_for_event(
+                &rx,
+                Duration::from_secs(2),
+                |ev| matches!(ev, PiUiEvent::ProcessExited { .. }),
+                "ProcessExited when an RPC command times out",
+            );
+        }
+    }
+
+    #[test]
+    fn abort_timeout_kills_wedged_process_and_emits_agent_settled_then_process_exited() {
+        let cfg = FakePiHarness::new()
+            .reply("prompt", "{}")
+            .on("abort", "sleep 30")
+            .timeout(Duration::from_millis(300))
+            .build_config(std::env::temp_dir());
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_clone = Arc::clone(&seen);
+        let sink: EventSink = Arc::new(move |ev| {
+            let label = match ev {
+                PiUiEvent::AgentSettled { .. } => Some("agent_settled"),
+                PiUiEvent::ProcessExited { .. } => Some("process_exited"),
+                _ => None,
+            };
+            if let Some(label) = label {
+                seen_clone.lock().unwrap().push(label);
+            }
+        });
+        let sup = PiSessionSupervisor::spawn(cfg, sink, noop_reload()).expect("spawn mock pi");
+        sup.rpc(prompt_cmd("hang")).expect("prompt");
+        assert!(sup.activity().is_streaming());
+
+        sup.rpc(PiRpcCommand::Abort)
+            .expect("wedged abort must recover cleanly");
+        assert_eq!(sup.activity(), SessionActivity::Idle);
+        assert!(!sup.is_alive());
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec!["agent_settled", "process_exited"]
+        );
+    }
+
+    fn delegation_test_repo() -> PathBuf {
+        let repo = crate::fs_util::unique_temp_dir("pi-shutdown");
+        assert!(Command::new("git")
+            .args(["init", "-q"])
+            .arg(&repo)
+            .status()
+            .unwrap()
+            .success());
+        repo
+    }
+
+    fn write_delegation_test_result(repo: &Path, lifecycle: &str) {
+        let directory = repo.join(".git/verity-delegations/fixture");
+        std::fs::create_dir_all(&directory).unwrap();
+        let result = serde_json::json!({
+            "schema_version": 1, "task_id": "fixture", "mode": "audit", "lifecycle": lifecycle,
+            "checking": "not_checked", "reason": "fixture", "provider": "p", "model": "m",
+            "thinking": "high", "worktree_path": null, "base_commit": null, "candidate_commit": null,
+            "checked_commit": null, "request_digest": "digest", "checks": [], "evidence": [],
+            "summary": "fixture", "elapsed_ms": 0, "tool_calls": 0, "claim_limits": [], "cleaned_up": false,
+        }).to_string();
+        verity_core::delegation::DelegationResult::from_json(&result).unwrap();
+        std::fs::write(directory.join("result.json"), result).unwrap();
+    }
+
+    #[test]
+    fn delegation_shutdown_reaps_exited_pi_without_tool_end_or_terminal_result() {
+        for persisted in [false, true] {
+            let repo = delegation_test_repo();
+            if persisted {
+                write_delegation_test_result(&repo, "running");
+            }
+            let script = r#"
+IFS= read -r line
+printf '{"type":"tool_execution_start","toolCallId":"tc","toolName":"verity_delegate","args":{"repo_path":".","task_id":"fixture"}}\n'
+exit 1
+"#;
+            let (sink, rx) = event_channel_sink();
+            let sup =
+                PiSessionSupervisor::spawn(mock_sh_in(script, repo.clone()), sink, noop_reload())
+                    .unwrap();
+            sup.write_jsonl(r#"{"type":"prompt"}"#).unwrap();
+            wait_for_event(
+                &rx,
+                Duration::from_secs(2),
+                |ev| matches!(ev, PiUiEvent::ToolExecutionStart { .. }),
+                "ToolExecutionStart",
+            );
+            assert_eq!(
+                sup.delegations.lock().unwrap()["tc"]
+                    .repo
+                    .canonicalize()
+                    .unwrap(),
+                repo.canonicalize().unwrap()
+            );
+            let until = Instant::now() + Duration::from_secs(2);
+            while sup
+                .child
+                .lock()
+                .unwrap()
+                .as_mut()
+                .is_some_and(|tree| matches!(tree.child().try_wait(), Ok(None)))
+            {
+                assert!(Instant::now() < until, "mock Pi did not exit");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            sup.shutdown_until(Instant::now() + Duration::from_secs(5));
+            assert!(!sup.is_alive());
+            assert!(sup.reader_handle.lock().unwrap().is_none());
+            assert!(sup.stderr_handle.lock().unwrap().is_none());
+            assert!(sup.delegations.lock().unwrap().is_empty());
+            std::fs::remove_dir_all(repo).unwrap();
+        }
+    }
+
+    #[test]
+    fn cancelled_switch_cancels_blocking_dialogs_from_retained_draining_pi() {
+        let repo = delegation_test_repo();
+        write_delegation_test_result(&repo, "completed");
+        let active = repo.join(".git/verity-delegations/fixture/active");
+        std::fs::write(&active, "fixture controller").unwrap();
+        let script = r#"
+const fs = require("node:fs");
+const send = (event) => process.stdout.write(JSON.stringify(event) + "\n");
+const confirm = (id) => send({type:"extension_ui_request", id, method:"confirm", title:"Continue?"});
+let promptedDuringDrain = false;
+require("node:readline").createInterface({input:process.stdin}).on("line", (line) => {
+  const request = JSON.parse(line);
+  switch (request.type) {
+    case "get_state":
+      confirm("visible");
+      break;
+    case "new_session":
+      send({type:"tool_execution_start", toolCallId:"tc", toolName:"verity_delegate", args:{repo_path:".", task_id:"fixture"}});
+      send({type:"tool_execution_end", toolCallId:"tc", toolName:"verity_delegate", isError:true});
+      send({type:"agent_end"});
+      break;
+    case "abort":
+      if (!promptedDuringDrain) {
+        promptedDuringDrain = true;
+        confirm("suppressed");
+      }
+      return;
+    case "extension_ui_response":
+      fs.writeFileSync(request.id + ".json", line);
+      return;
+  }
+  send({type:"response", id:request.id, command:request.type, success:true,
+    data:request.type === "new_session" ? {cancelled:true} : {}});
+});
+"#;
+        let config = PiSessionConfig {
+            program: "node".into(),
+            args: vec!["-e".into(), script.into()],
+            cwd: repo.clone(),
+            env: vec![],
+            command_timeout: Duration::from_secs(5),
+            no_session: false,
+        };
+        let (dialogs, shown) = mpsc::channel();
+        let sink: EventSink = Arc::new(move |event| {
+            if matches!(event, PiUiEvent::ExtensionUiRequest { .. }) {
+                let _ = dialogs.send(());
+            }
+        });
+        let supervisor = PiSessionSupervisor::spawn(config, sink, noop_reload()).unwrap();
+        supervisor.rpc(PiRpcCommand::GetState).unwrap();
+        shown.recv_timeout(Duration::from_secs(2)).unwrap();
+        let switched = supervisor
+            .rpc(PiRpcCommand::NewSession {
+                parent_session: None,
+            })
+            .unwrap();
+        assert_eq!(switched.data_json.as_deref(), Some(r#"{"cancelled":true}"#));
+        supervisor.shutdown_until(Instant::now());
+        assert!(supervisor.shutdown_status() == ShutdownState::Draining);
+
+        let visible = DialogId::parse("visible").unwrap();
+        let rejected =
+            supervisor.extension_ui_response(&visible, ExtensionUiAnswer::Confirmed(true));
+        let allowed = supervisor.extension_ui_response(&visible, ExtensionUiAnswer::Cancelled);
+        let until = Instant::now() + Duration::from_secs(3);
+        let received = ["suppressed", "visible"].map(|id| loop {
+            let response = std::fs::read_to_string(repo.join(format!("{id}.json")))
+                .ok()
+                .and_then(|line| serde_json::from_str::<serde_json::Value>(&line).ok());
+            if response.is_some() || Instant::now() >= until {
+                break response;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        });
+        std::fs::remove_file(active).unwrap();
+        supervisor.shutdown_until(Instant::now() + Duration::from_secs(2));
+        std::fs::remove_dir_all(repo).unwrap();
+
+        assert_eq!(rejected, Err(PiSessionError::AlreadyShutdown));
+        assert_eq!(allowed.unwrap().answer, ExtensionUiAnswer::Cancelled);
+        assert!(shown.try_recv().is_err(), "draining dialog was forwarded");
+        for (id, response) in ["suppressed", "visible"].into_iter().zip(received) {
+            assert_eq!(
+                response,
+                Some(
+                    serde_json::json!({"type":"extension_ui_response", "id":id, "cancelled":true})
+                ),
+                "Pi did not receive cancellation for {id}",
+            );
+        }
+    }
+
+    #[test]
+    fn delegation_shutdown_retains_pending_launch_until_pi_settles() {
+        let repo = delegation_test_repo();
+        let script = r#"
+while IFS= read -r line; do
+  case "$line" in
+    *prompt*) printf '{"type":"tool_execution_start","toolCallId":"tc","toolName":"verity_delegate","args":{"task_id":"fixture"}}\n' ;;
+    *release*) printf '{"type":"agent_end"}\n' ;;
+  esac
+done
+"#;
+        let (sink, rx) = event_channel_sink();
+        let sup = PiSessionSupervisor::spawn(mock_sh_in(script, repo.clone()), sink, noop_reload())
+            .unwrap();
+        sup.write_jsonl(r#"{"type":"prompt"}"#).unwrap();
+        wait_for_event(
+            &rx,
+            Duration::from_secs(2),
+            |ev| matches!(ev, PiUiEvent::ToolExecutionStart { .. }),
+            "ToolExecutionStart",
+        );
+        sup.shutdown_until(Instant::now());
+        assert!(sup.is_alive());
+        assert!(!sup.activity().is_idle());
+        assert!(matches!(
+            sup.child
+                .lock()
+                .unwrap()
+                .as_mut()
+                .unwrap()
+                .child()
+                .try_wait(),
+            Ok(None)
+        ));
+        assert!(sup.finish_abort_recovery(None).is_err());
+        assert_eq!(
+            sup.rpc(PiRpcCommand::GetState),
+            Err(PiSessionError::AlreadyShutdown)
+        );
+        sup.write_jsonl(r#"{"type":"release"}"#).unwrap();
+        sup.shutdown_until(Instant::now() + Duration::from_secs(2));
+        assert!(!sup.is_alive());
+        std::fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[test]
+    fn delegation_shutdown_retains_active_controller_after_tool_end_and_terminal_result() {
+        let repo = delegation_test_repo();
+        write_delegation_test_result(&repo, "completed");
+        let directory = repo.join(".git/verity-delegations/fixture");
+        std::fs::write(directory.join("active"), "fixture controller").unwrap();
+        let script = r#"
+while IFS= read -r line; do
+  case "$line" in
+    *prompt*)
+      printf '{"type":"tool_execution_start","toolCallId":"tc","toolName":"verity_delegate","args":{"task_id":"fixture"}}\n'
+      printf '{"type":"tool_execution_end","toolCallId":"tc","toolName":"verity_delegate","isError":true}\n'
+      printf '{"type":"agent_end"}\n'
+      ;;
+  esac
+done
+"#;
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&events);
+        let (settled_tx, settled_rx) = mpsc::channel();
+        let sink: EventSink = Arc::new(move |event| {
+            let settled = matches!(event, PiUiEvent::AgentSettled { .. });
+            recorded.lock().unwrap().push(event);
+            if settled {
+                let _ = settled_tx.send(());
+            }
+        });
+        let sup = PiSessionSupervisor::spawn(mock_sh_in(script, repo.clone()), sink, noop_reload())
+            .unwrap();
+        sup.write_jsonl(r#"{"type":"prompt"}"#).unwrap();
+        settled_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(sup.activity(), SessionActivity::Idle);
+        assert!(events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|event| matches!(event, PiUiEvent::AgentSettled { .. })));
+        sup.shutdown_until(Instant::now());
+        assert!(sup.is_alive());
+        assert!(!sup.activity().is_idle());
+        assert!(sup.finish_abort_recovery(None).is_err());
+        assert!(matches!(
+            sup.child
+                .lock()
+                .unwrap()
+                .as_mut()
+                .unwrap()
+                .child()
+                .try_wait(),
+            Ok(None)
+        ));
+        sup.shutdown_until(Instant::now() + Duration::from_secs(5));
+        assert!(
+            directory.join("cancel-requested").is_file(),
+            "{:?}",
+            sup.stderr_tail()
+        );
+        assert!(sup.is_alive());
+        std::fs::remove_file(directory.join("active")).unwrap();
+        sup.shutdown_until(Instant::now() + Duration::from_secs(5));
+        sup.finish_abort_recovery(None).unwrap();
+        assert!(!sup.is_alive());
+        assert!(sup.activity().is_idle());
+        assert!(sup.reader_handle.lock().unwrap().is_none());
+        assert!(sup.stderr_handle.lock().unwrap().is_none());
+        assert_eq!(
+            events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|event| matches!(event, PiUiEvent::AgentSettled { .. }))
+                .count(),
+            2
+        );
+        std::fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[test]
+    fn parses_nested_streaming_thinking_tool_wrappers_and_extension_ui_events() {
+        let start_raw =
+            r#"{"type":"message_start","message":{"id":"msg-42","role":"assistant","content":[]}}"#;
+        assert_eq!(
+            parse_pi_ui_event(&parse_json(start_raw).unwrap(), start_raw).unwrap(),
+            PiUiEvent::MessageStart {
+                message_id: Some("msg-42".to_string()),
+                role: Some("assistant".to_string()),
+                raw_json: start_raw.to_string(),
+            }
+        );
+
+        type UpdateCase<'a> = (
+            &'a str,
+            Option<&'a str>,
+            Option<&'a str>,
+            Option<&'a str>,
+            Option<&'a str>,
+            Option<&'a str>,
+        );
+        let update_cases: &[UpdateCase<'_>] = &[
+            (
+                r#"{"type":"message_update","message":{"id":"msg-42","role":"assistant"},"assistantMessageEvent":{"type":"thinking_delta","delta":"Checking imports"}}"#,
+                Some("msg-42"),
+                None,
+                Some("Checking imports"),
+                None,
+                None,
+            ),
+            (
+                r#"{"type":"message_update","message":{"id":"msg-42"},"assistantMessageEvent":{"type":"reasoning_delta","delta":"Step 2"}}"#,
+                Some("msg-42"),
+                None,
+                Some("Step 2"),
+                None,
+                None,
+            ),
+            (
+                r#"{"type":"message_update","message":{"id":"msg-42","role":"assistant"},"assistantMessageEvent":{"type":"text_delta","delta":"Hello!"}}"#,
+                Some("msg-42"),
+                Some("Hello!"),
+                None,
+                None,
+                None,
+            ),
+            (
+                r#"{"type":"message_update","message":{"id":"msg-42"},"assistantMessageEvent":{"type":"text_end","content":"Hello!"}}"#,
+                Some("msg-42"),
+                None,
+                None,
+                None,
+                None,
+            ),
+            (
+                r#"{"type":"message_update","messageId":"m-flat","thinkingDelta":"flat thought"}"#,
+                Some("m-flat"),
+                None,
+                Some("flat thought"),
+                None,
+                None,
+            ),
+            (
+                r#"{"type":"message_update","message":{"id":"m1"},"assistant_message_event":{"type":"text_delta","delta":" "}}"#,
+                Some("m1"),
+                Some(" "),
+                None,
+                None,
+                None,
+            ),
+            (
+                r#"{"type":"message_update","message":{"id":"m1"},"assistant_message_event":{"type":"text_delta","delta":"\n"}}"#,
+                Some("m1"),
+                Some("\n"),
+                None,
+                None,
+                None,
+            ),
+            (
+                r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"chunk-a"}}"#,
+                None,
+                Some("chunk-a"),
+                None,
+                None,
+                None,
+            ),
+            (
+                r#"{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"a.rs\"}","delta":"{\"path\":\"a.rs\"}"}}"#,
+                None,
+                None,
+                None,
+                None,
+                None,
+            ),
+            (
+                r#"{"type":"message_update","message":{"id":"m2"},"assistantMessageEvent":{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"deep thought"}}}"#,
+                Some("m2"),
+                None,
+                Some("deep thought"),
+                None,
+                None,
+            ),
+            (
+                r#"{"type":"message_update","message":{"id":"m3","delta":"inc"}}"#,
+                Some("m3"),
+                Some("inc"),
+                None,
+                None,
+                None,
+            ),
+            (
+                r#"{"type":"message_update","message":{"id":"m-th"},"assistantMessageEvent":{"type":"thinking_start"}}"#,
+                Some("m-th"),
+                None,
+                None,
+                Some("start"),
+                None,
+            ),
+            (
+                r#"{"type":"message_update","message":{"id":"m-th"},"assistantMessageEvent":{"type":"thinking_end","content":"Full reasoning trace"}}"#,
+                Some("m-th"),
+                None,
+                None,
+                Some("end"),
+                Some("Full reasoning trace"),
+            ),
+            (
+                r#"{"type":"message_update","messageId":"m-rc","reasoning_content":"step by step"}"#,
+                Some("m-rc"),
+                None,
+                Some("step by step"),
+                None,
+                None,
+            ),
+        ];
+        for &(raw, msg_id, delta, thinking_delta, thinking_phase, thinking_content) in update_cases
+        {
+            assert_eq!(
+                parse_pi_ui_event(&parse_jsonl_line(raw).unwrap(), raw).unwrap(),
+                PiUiEvent::MessageUpdate {
+                    message_id: msg_id.map(str::to_string),
+                    delta: delta.map(str::to_string),
+                    thinking_delta: thinking_delta.map(str::to_string),
+                    thinking_phase: thinking_phase.map(str::to_string),
+                    thinking_content: thinking_content.map(str::to_string),
+                    raw_json: raw.to_string(),
+                },
+                "mismatch for {raw}"
+            );
+        }
+
+        for raw in [
+            r#"{"type":"message_update","message":{"id":"m1"},"assistantMessageEvent":{"type":"toolcall_start","toolCall":{"id":"tc1","name":"bash"}}}"#,
+            r#"{"type":"message_update","message":{"id":"m1"},"assistantMessageEvent":{"type":"toolcall_delta","delta":"{\"cmd\":\"ls\"}"}}"#,
+            r#"{"type":"message_update","message":{"id":"m1"},"assistantMessageEvent":{"type":"toolcall_end","toolCall":{"id":"tc1"}}}"#,
+            r#"{"type":"message_update","message":{"id":"m1"},"assistantMessageEvent":{"type":"text_start"}}"#,
+            r#"{"type":"message_update","message":{"id":"m1"},"assistantMessageEvent":{"type":"start"}}"#,
+            r#"{"type":"message_update","message":{"id":"m1"},"assistantMessageEvent":{"type":"done"}}"#,
+        ] {
+            assert!(
+                parse_pi_ui_event(&parse_json(raw).unwrap(), raw).is_none(),
+                "expected None for non-prose assistantMessageEvent: {raw}"
+            );
+        }
+
+        let end_raw = r#"{"type":"message_end","message":{"id":"msg-42","role":"assistant","stopReason":"stop","errorMessage":"partial warning","content":[{"type":"thinking","thinking":"First thought"},{"type":"thinking","thinking":"Second thought"},{"type":"toolCall","id":"tc-1","name":"read"},{"type":"text","text":"Final answer"}]}}"#;
+        assert_eq!(
+            parse_pi_ui_event(&parse_json(end_raw).unwrap(), end_raw).unwrap(),
+            PiUiEvent::MessageEnd {
+                message_id: Some("msg-42".to_string()),
+                role: Some("assistant".to_string()),
+                stop_reason: Some("stop".to_string()),
+                error_message: Some("partial warning".to_string()),
+                text: Some("Final answer".to_string()),
+                thinking: Some("First thought\nSecond thought".to_string()),
+                custom_type: None,
+                details: None,
+                raw_json: end_raw.to_string(),
+            }
+        );
+
+        let notice_raw = r#"{"type":"message_end","message":{"id":"n-1","role":"custom","customType":"verity-subagent-complete","details":{"task_id":"w-1","status":"completed"},"content":"done"}}"#;
+        assert_eq!(
+            parse_pi_ui_event(&parse_json(notice_raw).unwrap(), notice_raw).unwrap(),
+            PiUiEvent::MessageEnd {
+                message_id: Some("n-1".to_string()),
+                role: Some("custom".to_string()),
+                stop_reason: None,
+                error_message: None,
+                text: Some("done".to_string()),
+                thinking: None,
+                custom_type: Some("verity-subagent-complete".to_string()),
+                details: Some(serde_json::json!({"task_id": "w-1", "status": "completed"})),
+                raw_json: notice_raw.to_string(),
+            }
+        );
+
+        let bash_start = r#"{"type":"tool_execution_start","toolCallId":"tc-b","toolName":"bash","args":{"command":"cargo test"}}"#;
+        assert_eq!(
+            parse_pi_ui_event(&parse_json(bash_start).unwrap(), bash_start).unwrap(),
+            PiUiEvent::ToolExecutionStart {
+                tool_call_id: Some("tc-b".to_string()),
+                tool_name: Some("bash".to_string()),
+                command: Some("cargo test".to_string()),
+                args_summary: None,
+                raw_json: bash_start.to_string(),
+            }
+        );
+        let delegate_start = r#"{"type":"tool_execution_start","toolCallId":"tc-d","toolName":"verity_delegate","args":{"task_id":"t-9","mode":"direct"}}"#;
+        assert_eq!(
+            parse_pi_ui_event(&parse_json(delegate_start).unwrap(), delegate_start).unwrap(),
+            PiUiEvent::ToolExecutionStart {
+                tool_call_id: Some("tc-d".to_string()),
+                tool_name: Some("verity_delegate".to_string()),
+                command: None,
+                args_summary: Some("t-9 (direct)".to_string()),
+                raw_json: delegate_start.to_string(),
+            }
+        );
+        let upd_raw = r#"{"type":"tool_execution_update","toolCallId":"tc-1","toolName":"bash","partialResult":{"content":[{"type":"text","text":"line 1"},{"text":"line 2"}]}}"#;
+        assert_eq!(
+            parse_pi_ui_event(&parse_json(upd_raw).unwrap(), upd_raw).unwrap(),
+            PiUiEvent::ToolExecutionUpdate {
+                tool_call_id: Some("tc-1".to_string()),
+                tool_name: Some("bash".to_string()),
+                partial_result: Some("line 1\nline 2".to_string()),
+                raw_json: upd_raw.to_string(),
+            }
+        );
+        let end_tool_raw = r#"{"type":"tool_execution_end","toolCallId":"tc-1","toolName":"read","isError":false,"result":{"content":[{"type":"text","text":"file body"}],"details":{"exitCode":0}}}"#;
+        assert_eq!(
+            parse_pi_ui_event(&parse_json(end_tool_raw).unwrap(), end_tool_raw).unwrap(),
+            PiUiEvent::ToolExecutionEnd {
+                tool_call_id: Some("tc-1".to_string()),
+                tool_name: Some("read".to_string()),
+                is_error: false,
+                exit_code: Some(0),
+                result: Some("file body".to_string()),
+                raw_json: end_tool_raw.to_string(),
+            }
+        );
+        let literal_json = r#"{"content":[{"type":"text","text":"inner"}]}"#;
+        assert_eq!(
+            extract_tool_output_text(&JsonValue::String(literal_json.to_string())),
+            Some(literal_json.to_string())
+        );
+        assert_eq!(
+            extract_tool_output_text(&parse_json(r#"{"output":"clean output"}"#).unwrap()),
+            Some("clean output".to_string())
+        );
+        assert_eq!(
+            extract_tool_output_text(&parse_json(r#"{"text":"clean text"}"#).unwrap()),
+            Some("clean text".to_string())
+        );
+
+        let del_ev = PiUiEvent::DelegationsChanged {
+            delegations: vec![TrackedDelegationSummary {
+                tool_call_id: "tc-d".to_string(),
+                task_id: "t-9".to_string(),
+                repo_path: "/tmp/repo".to_string(),
+                launch_finished: false,
+            }],
+        };
+        assert_eq!(
+            serde_json::to_value(&del_ev).unwrap(),
+            serde_json::json!({
+                "type": "delegations_changed",
+                "delegations": [{
+                    "tool_call_id": "tc-d",
+                    "task_id": "t-9",
+                    "repo_path": "/tmp/repo",
+                    "launch_finished": false
+                }]
+            })
+        );
+
+        for (raw, expected) in [
+            (
+                r#"{"type":"agent_end","messages":[]}"#,
+                PiUiEvent::AgentSettled {
+                    summary: None,
+                    raw_json: r#"{"type":"agent_end","messages":[]}"#.to_string(),
+                },
+            ),
+            (
+                r#"{"type":"agent_end","willRetry":true,"summary":"retrying"}"#,
+                PiUiEvent::TurnEnd {
+                    summary: Some("retrying".to_string()),
+                    raw_json: r#"{"type":"agent_end","willRetry":true,"summary":"retrying"}"#
+                        .to_string(),
+                },
+            ),
+            (
+                r#"{"type":"agent_end","will_retry":false}"#,
+                PiUiEvent::TurnEnd {
+                    summary: None,
+                    raw_json: r#"{"type":"agent_end","will_retry":false}"#.to_string(),
+                },
+            ),
+            (
+                r#"{"type":"agent_settled","willRetry":true,"summary":"done"}"#,
+                PiUiEvent::AgentSettled {
+                    summary: Some("done".to_string()),
+                    raw_json: r#"{"type":"agent_settled","willRetry":true,"summary":"done"}"#
+                        .to_string(),
+                },
+            ),
+            (
+                r#"{"type":"queue_update","steering":["fix lint"],"followUp":["run tests","ship"]}"#,
+                PiUiEvent::QueueUpdate {
+                    pending_count: Some(3),
+                    steering: Some(vec!["fix lint".to_string()]),
+                    follow_up: Some(vec!["run tests".to_string(), "ship".to_string()]),
+                    raw_json: r#"{"type":"queue_update","steering":["fix lint"],"followUp":["run tests","ship"]}"#
+                        .to_string(),
+                },
+            ),
+        ] {
+            assert_eq!(
+                parse_pi_ui_event(&parse_json(raw).unwrap(), raw).unwrap(),
+                expected,
+                "mismatch for {raw}"
+            );
+        }
+
+        let bom_val = parse_jsonl_line("\u{feff}{\"type\":\"message_update\",\"delta\":\"ok\"}")
+            .expect("must strip BOM and parse");
+        assert_eq!(bom_val.get("delta").and_then(JsonValue::as_str), Some("ok"));
+        let converted = serde_value_to_json_value(serde_json::json!({
+            "type": "message_update",
+            "delta": "fallback",
+            "count": 42,
+            "ok": true,
+            "tags": ["a", null]
+        }));
+        assert_eq!(
+            converted.get("delta").and_then(JsonValue::as_str),
+            Some("fallback")
+        );
+
+        for (raw, id, title, expected_timeout) in [
+            (
+                r#"{"type":"extension_ui_request","id":"dlg-huge","method":"confirm","title":"Huge","timeout":1e20}"#,
+                "dlg-huge",
+                "Huge",
+                None,
+            ),
+            (
+                r#"{"type":"extension_ui_request","id":"dlg-ok","method":"confirm","title":"Ok","timeoutMs":2500}"#,
+                "dlg-ok",
+                "Ok",
+                Some(2500),
+            ),
+        ] {
+            match parse_pi_ui_event(&parse_json(raw).unwrap(), raw).unwrap() {
+                PiUiEvent::ExtensionUiRequest {
+                    id: parsed_id,
+                    kind,
+                    title: parsed_title,
+                    message,
+                    placeholder,
+                    prefill,
+                    options,
+                    timeout_ms,
+                    deadline_ms,
+                    raw_json,
+                } => {
+                    assert_eq!(parsed_id, id);
+                    assert_eq!(kind, DialogKind::Confirm);
+                    assert_eq!(parsed_title.as_deref(), Some(title));
+                    assert_eq!(message, None);
+                    assert_eq!(placeholder, None);
+                    assert_eq!(prefill, None);
+                    assert!(options.is_empty());
+                    assert_eq!(timeout_ms, expected_timeout);
+                    assert_eq!(deadline_ms.is_some(), expected_timeout.is_some());
+                    assert_eq!(raw_json, raw);
+                }
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn mock_sh_streams_nested_chunks_incrementally_and_settles_on_agent_end() {
+        let cfg = FakePiHarness::new()
+            .on(
+                "prompt",
+                concat!(
+                    r#"printf '{"type":"response","id":"%s","command":"prompt","success":true}\n' "$id""#,
+                    "\n",
+                    r#"printf '{"type":"message_start","message":{"id":"m99","role":"assistant","content":[]}}\n'"#,
+                    "\n",
+                    r#"printf '{"type":"message_update","message":{"id":"m99"},"assistantMessageEvent":{"type":"thinking_delta","delta":"hmm"}}\n'"#,
+                    "\n",
+                    r#"printf '{"type":"message_update","message":{"id":"m99"},"assistantMessageEvent":{"type":"text_delta","delta":"first "}}\n'"#,
+                    "\n",
+                    "sleep 0.25\n",
+                    r#"printf '{"type":"message_update","message":{"id":"m99"},"assistantMessageEvent":{"type":"text_delta","delta":"second"}}\n'"#,
+                    "\n",
+                    r#"printf '{"type":"message_end","message":{"id":"m99","role":"assistant","stopReason":"stop","content":[{"type":"thinking","thinking":"hmm"},{"type":"text","text":"first second"}]}}\n'"#,
+                    "\n",
+                    r#"printf '{"type":"agent_end","messages":[]}\n'"#,
+                ),
+            )
+            .build_config(std::env::temp_dir());
+
+        let (ev_tx, ev_rx) = mpsc::channel::<(PiUiEvent, Instant)>();
+        let sink: EventSink = Arc::new(move |ev| {
+            let _ = ev_tx.send((ev, Instant::now()));
+        });
+        let sup = PiSessionSupervisor::spawn(cfg, sink, noop_reload()).expect("spawn mock pi");
+        sup.rpc(prompt_cmd("stream nested")).expect("prompt");
+
+        let mut recorded = Vec::new();
+        let mut text_chunks = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(!remaining.is_zero(), "agent_end must settle session");
+            let (ev, at) = ev_rx.recv_timeout(remaining).expect("expected event");
+            if let PiUiEvent::MessageUpdate {
+                delta: Some(ref d),
+                thinking_delta: None,
+                ..
+            } = ev
+            {
+                text_chunks.push((d.clone(), at));
+            }
+            let settled = matches!(ev, PiUiEvent::AgentSettled { .. });
+            recorded.push(ev);
+            if settled {
+                break;
+            }
+        }
+        assert_eq!(sup.activity(), SessionActivity::Idle);
+        assert_eq!(text_chunks.len(), 2);
+        assert_eq!(text_chunks[0].0, "first ");
+        assert_eq!(text_chunks[1].0, "second");
+        let gap = text_chunks[1].1.saturating_duration_since(text_chunks[0].1);
+        assert!(
+            gap >= Duration::from_millis(120),
+            "expected incremental arrival gap >= 120ms between chunk 1 and chunk 2, got {gap:?}"
+        );
+        assert!(recorded.iter().any(|e| matches!(
+            e,
+            PiUiEvent::MessageStart {
+                message_id: Some(id),
+                role: Some(role),
+                ..
+            } if id == "m99" && role == "assistant"
+        )));
+        assert!(recorded.iter().any(|e| matches!(
+            e,
+            PiUiEvent::MessageUpdate {
+                thinking_delta: Some(t),
+                delta: None,
+                ..
+            } if t == "hmm"
+        )));
+        assert!(recorded.iter().any(|e| matches!(
+            e,
+            PiUiEvent::MessageEnd {
+                role: Some(role),
+                stop_reason: Some(sr),
+                text: Some(txt),
+                thinking: Some(th),
+                ..
+            } if role == "assistant" && sr == "stop" && txt == "first second" && th == "hmm"
+        )));
+        sup.shutdown();
+    }
+
+    #[test]
+    fn default_pi_with_extension_appends_extension_cli_flag() {
+        let cfg = PiSessionConfig::default_pi(PathBuf::from("/tmp/repo")).with_extension(
+            Path::new("/Users/alice/.verity/extensions/verity-providers.js"),
+        );
+        assert!(!cfg.no_session);
+        assert_eq!(
+            cfg.args,
+            vec![
+                "--mode",
+                "rpc",
+                "--extension",
+                "/Users/alice/.verity/extensions/verity-providers.js",
+            ]
+        );
+        let ephemeral = cfg.with_no_session(true);
+        assert!(ephemeral.no_session);
+    }
+
+    #[test]
+    fn extension_ui_response_preserves_dialog_on_stdin_write_failure() {
+        let script = r#"
+printf '{"type":"extension_ui_request","id":"dlg-keep","method":"confirm","title":"Keep?"}
+'
+sleep 0.2
+"#;
+        let (sink, rx) = event_channel_sink();
+        let sup = PiSessionSupervisor::spawn(mock_sh_config(script), sink, noop_reload()).unwrap();
+        wait_for_event(
+            &rx,
+            Duration::from_secs(3),
+            |ev| matches!(ev, PiUiEvent::ExtensionUiRequest { id, .. } if id == "dlg-keep"),
+            "extension_ui_request dlg-keep",
+        );
+
+        {
+            let mut stdin = sup.stdin.lock().expect("stdin lock poisoned");
+            *stdin = None;
+        }
+        let dlg_id = DialogId::parse("dlg-keep").unwrap();
+        let err = sup
+            .extension_ui_response(&dlg_id, ExtensionUiAnswer::Confirmed(true))
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                PiSessionError::AlreadyShutdown
+                    | PiSessionError::ProcessExited { .. }
+                    | PiSessionError::Io(_)
+            ),
+            "{err:?}"
+        );
+        assert!(
+            sup.extension_ui
+                .lock()
+                .expect("extension_ui lock poisoned")
+                .get(&dlg_id)
+                .is_some(),
+            "dialog must remain tracked when stdin write fails"
+        );
+        sup.shutdown();
+    }
+
+    #[test]
+    fn agent_start_syncs_idle_to_streaming_and_will_retry_keeps_streaming_for_steer() {
+        let script = concat!(
+            r#"printf '{"type":"agent_start"}\n'"#,
+            "\n",
+            r#"printf '{"type":"agent_end","willRetry":true,"summary":"retry"}\n'"#,
+            "\n",
+            r#"while IFS= read -r line; do"#,
+            "\n",
+            r#"  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')"#,
+            "\n",
+            r#"  case "$line" in"#,
+            "\n",
+            r#"    *'"type":"steer"'*)"#,
+            "\n",
+            r#"      printf '{"type":"response","id":"%s","command":"steer","success":true}\n' "$id""#,
+            "\n",
+            r#"      printf '{"type":"agent_settled","summary":"done"}\n'"#,
+            "\n",
+            r#"      ;;"#,
+            "\n",
+            r#"  esac"#,
+            "\n",
+            r#"done"#,
+            "\n",
+        );
+        let (sink, rx) = event_channel_sink();
+        let sup = PiSessionSupervisor::spawn(mock_sh_config(script), sink, noop_reload()).unwrap();
+
+        wait_for_event(
+            &rx,
+            Duration::from_secs(3),
+            |ev| matches!(ev, PiUiEvent::TurnEnd { .. }),
+            "TurnEnd from agent_end with willRetry",
+        );
+        assert!(
+            sup.activity().is_streaming(),
+            "activity must stay Streaming"
+        );
+
+        sup.rpc(PiRpcCommand::Steer {
+            message: "adjust course".into(),
+            images: vec![],
+        })
+        .expect("steer must succeed after agent_start sync");
+
+        wait_for_event(
+            &rx,
+            Duration::from_secs(3),
+            |ev| matches!(ev, PiUiEvent::AgentSettled { .. }),
+            "AgentSettled",
+        );
+        assert_eq!(sup.activity(), SessionActivity::Idle);
+        sup.shutdown();
+    }
+}
