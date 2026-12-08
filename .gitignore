@@ -1,7 +1,11 @@
-target/
+/target/
 /node_modules/
+/desktop/node_modules/
 /desktop/ui/node_modules/
 /desktop/ui/dist/
+/desktop/src-tauri/target/
+/desktop/src-tauri/binaries/
+/desktop/src-tauri/gen/schemas/
 /.verity/
 .worktrees/
 tmp/
