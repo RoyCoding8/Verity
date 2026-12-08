@@ -302,3 +302,100 @@ pub(crate) fn unique_temp_dir(label: &str) -> PathBuf {
     fs::create_dir_all(&dir).unwrap();
     dir
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_json_or_default_typed_distinguishes_io_and_parse_errors() {
+        let dir = unique_temp_dir("json-typed");
+
+        let missing: Vec<String> = read_json_or_default_typed(&dir.join("missing.json")).unwrap();
+        assert!(missing.is_empty());
+
+        let bad_utf8 = dir.join("bad-utf8.json");
+        fs::write(&bad_utf8, [0xff, 0xfe, 0xfd]).unwrap();
+        assert!(matches!(
+            read_json_or_default_typed::<Vec<String>>(&bad_utf8),
+            Err(JsonReadError::Parse(_))
+        ));
+
+        let bad_json = dir.join("bad.json");
+        fs::write(&bad_json, b"{not json").unwrap();
+        assert!(matches!(
+            read_json_or_default_typed::<Vec<String>>(&bad_json),
+            Err(JsonReadError::Parse(_))
+        ));
+
+        let is_dir = dir.join("subdir");
+        fs::create_dir(&is_dir).unwrap();
+        assert!(matches!(
+            read_json_or_default_typed::<Vec<String>>(&is_dir),
+            Err(JsonReadError::Io(_))
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_verity_home_prefers_verity_home_then_home_then_windows_fallbacks() {
+        assert_eq!(
+            resolve_verity_home_from_env(
+                Some("/custom/verity"),
+                Some("/Users/alice"),
+                Some("C:\\Users\\alice"),
+                Some("C:"),
+                Some("\\Users\\bob"),
+            ),
+            PathBuf::from("/custom/verity")
+        );
+        assert_eq!(
+            resolve_verity_home_from_env(Some("  "), Some("/Users/alice"), None, None, None),
+            PathBuf::from("/Users/alice").join(".verity")
+        );
+        assert_eq!(
+            resolve_verity_home_from_env(None, None, Some("C:\\Users\\alice"), None, None),
+            PathBuf::from("C:\\Users\\alice").join(".verity")
+        );
+        assert_eq!(
+            resolve_verity_home_from_env(None, None, None, Some("C:"), Some("\\Users\\alice")),
+            PathBuf::from("C:\\Users\\alice").join(".verity")
+        );
+        assert_eq!(
+            resolve_verity_home_from_env(None, None, None, None, None),
+            PathBuf::from(".verity")
+        );
+    }
+
+    #[test]
+    fn atomic_write_bytes_creates_file_enforces_owner_only_and_cleans_up_on_error() {
+        let dir = unique_temp_dir("atomic");
+        let target = dir.join("nested").join("secret.json");
+        atomic_write_bytes(&target, b"{\"ok\":true}", true).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"{\"ok\":true}");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let blocking_dir = dir.join("is-a-dir");
+        fs::create_dir_all(&blocking_dir).unwrap();
+        let err = atomic_write_bytes(&blocking_dir, b"data", false).unwrap_err();
+        assert!(!err.is_empty());
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "temp file must be cleaned up on error"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
