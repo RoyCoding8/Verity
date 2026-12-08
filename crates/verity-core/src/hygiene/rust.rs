@@ -1,0 +1,534 @@
+use super::{
+    is_ident_byte, match_char_literal, push_char_at, skip_ws, starts_with_ident, utf8_char_width,
+};
+use crate::verdict::{HygieneReport, HygieneViolation};
+use std::collections::BTreeSet;
+
+pub fn match_rust_raw_string_start(bytes: &[u8], pos: usize) -> Option<(usize, usize)> {
+    if pos > 0 && is_ident_byte(bytes[pos - 1]) {
+        return None;
+    }
+    let mut i = pos;
+    if matches!(bytes.get(i), Some(b'b' | b'c')) {
+        i += 1;
+    }
+    if bytes.get(i) != Some(&b'r') {
+        return None;
+    }
+    i += 1;
+    let mut hashes = 0usize;
+    while bytes.get(i) == Some(&b'#') {
+        hashes += 1;
+        i += 1;
+    }
+    if bytes.get(i) == Some(&b'"') {
+        Some((i + 1, hashes))
+    } else {
+        None
+    }
+}
+
+pub fn find_rust_raw_string_end(
+    bytes: &[u8],
+    content_start: usize,
+    hashes: usize,
+) -> Option<usize> {
+    let mut i = content_start;
+    let len = bytes.len();
+    while i < len {
+        if bytes[i] == b'"' {
+            let mut matched = 0usize;
+            while matched < hashes && bytes.get(i + 1 + matched) == Some(&b'#') {
+                matched += 1;
+            }
+            if matched == hashes {
+                return Some(i + 1 + hashes);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+pub fn find_rust_string_end(bytes: &[u8], pos: usize) -> usize {
+    let mut i = pos + 1;
+    let len = bytes.len();
+    while i < len {
+        if bytes[i] == b'\\' {
+            i = (i + 2).min(len);
+        } else if bytes[i] == b'"' {
+            return i + 1;
+        } else {
+            i += 1;
+        }
+    }
+    len
+}
+
+pub fn match_rust_char_literal(bytes: &[u8], pos: usize) -> Option<usize> {
+    match_char_literal(bytes, pos, false, 14)
+}
+
+pub fn skip_rust_literal(bytes: &[u8], pos: usize) -> Option<usize> {
+    if let Some((content_start, hashes)) = match_rust_raw_string_start(bytes, pos) {
+        return Some(find_rust_raw_string_end(bytes, content_start, hashes).unwrap_or(bytes.len()));
+    }
+    if bytes.get(pos) == Some(&b'"') {
+        return Some(find_rust_string_end(bytes, pos));
+    }
+    match_rust_char_literal(bytes, pos)
+}
+
+pub fn parse_rust_string_literal(source: &str, pos: usize) -> Option<(String, usize)> {
+    let bytes = source.as_bytes();
+    if let Some((content_start, hashes)) = match_rust_raw_string_start(bytes, pos) {
+        let end = find_rust_raw_string_end(bytes, content_start, hashes)?;
+        let content_end = end - (1 + hashes);
+        return Some((source[content_start..content_end].to_string(), end));
+    }
+
+    if bytes.get(pos) != Some(&b'"') {
+        return None;
+    }
+    let mut i = pos + 1;
+    let len = bytes.len();
+    let mut out = String::with_capacity(len.saturating_sub(i));
+    while i < len {
+        if bytes[i] == b'\\' {
+            i += 1;
+            if i >= len {
+                return None;
+            }
+            match bytes[i] {
+                b'n' => {
+                    out.push('\n');
+                    i += 1;
+                }
+                b'r' => {
+                    out.push('\r');
+                    i += 1;
+                }
+                b't' => {
+                    out.push('\t');
+                    i += 1;
+                }
+                b'\\' => {
+                    out.push('\\');
+                    i += 1;
+                }
+                b'"' => {
+                    out.push('"');
+                    i += 1;
+                }
+                b'\'' => {
+                    out.push('\'');
+                    i += 1;
+                }
+                _ => i = push_char_at(source, i, &mut out),
+            }
+        } else if bytes[i] == b'"' {
+            return Some((out, i + 1));
+        } else {
+            i = push_char_at(source, i, &mut out);
+        }
+    }
+    None
+}
+
+#[derive(Clone, Copy)]
+enum RustScanState {
+    Code,
+    LineComment,
+    BlockComment(usize),
+    StringLit,
+    RawStringLit(usize),
+}
+
+pub fn strip_rust_source(source: &str, strip_literals: bool) -> String {
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut out = String::with_capacity(len + 2);
+    let mut state = RustScanState::Code;
+
+    while i < len {
+        match state {
+            RustScanState::LineComment => {
+                if bytes[i] == b'\n' {
+                    out.push('\n');
+                    state = RustScanState::Code;
+                }
+                i += 1;
+            }
+            RustScanState::BlockComment(depth) => {
+                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    state = RustScanState::BlockComment(depth + 1);
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    if depth == 1 {
+                        out.push(' ');
+                        state = RustScanState::Code;
+                    } else {
+                        state = RustScanState::BlockComment(depth - 1);
+                    }
+                    i += 2;
+                } else {
+                    if bytes[i] == b'\n' {
+                        out.push('\n');
+                    }
+                    i += 1;
+                }
+            }
+            RustScanState::StringLit => {
+                if bytes[i] == b'\\' {
+                    if !strip_literals {
+                        out.push('\\');
+                    }
+                    i += 1;
+                    if i < len {
+                        if bytes[i] == b'\n' {
+                            out.push('\n');
+                            i += 1;
+                        } else if !strip_literals {
+                            i = push_char_at(source, i, &mut out);
+                        } else {
+                            i += 1;
+                        }
+                    }
+                } else if bytes[i] == b'"' {
+                    out.push(if strip_literals { ' ' } else { '"' });
+                    state = RustScanState::Code;
+                    i += 1;
+                } else if bytes[i] == b'\n' {
+                    out.push('\n');
+                    i += 1;
+                } else if strip_literals {
+                    i += 1;
+                } else {
+                    i = push_char_at(source, i, &mut out);
+                }
+            }
+            RustScanState::RawStringLit(hashes) => {
+                if bytes[i] == b'"' {
+                    let mut matched = 0usize;
+                    while matched < hashes && bytes.get(i + 1 + matched) == Some(&b'#') {
+                        matched += 1;
+                    }
+                    if matched == hashes {
+                        if strip_literals {
+                            out.push(' ');
+                        } else {
+                            out.push_str(&source[i..i + 1 + hashes]);
+                        }
+                        state = RustScanState::Code;
+                        i += 1 + hashes;
+                        continue;
+                    }
+                }
+                if bytes[i] == b'\n' {
+                    out.push('\n');
+                    i += 1;
+                } else if strip_literals {
+                    i += 1;
+                } else {
+                    i = push_char_at(source, i, &mut out);
+                }
+            }
+            RustScanState::Code => {
+                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
+                    out.push(' ');
+                    state = RustScanState::LineComment;
+                    i += 2;
+                } else if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    out.push(' ');
+                    state = RustScanState::BlockComment(1);
+                    i += 2;
+                } else if let Some((content_start, hashes)) = match_rust_raw_string_start(bytes, i)
+                {
+                    if strip_literals {
+                        out.push(' ');
+                    } else {
+                        out.push_str(&source[i..content_start]);
+                    }
+                    state = RustScanState::RawStringLit(hashes);
+                    i = content_start;
+                } else if bytes[i] == b'"' {
+                    if strip_literals {
+                        out.push(' ');
+                    } else {
+                        out.push('"');
+                    }
+                    state = RustScanState::StringLit;
+                    i += 1;
+                } else if let Some(after_char) = match_rust_char_literal(bytes, i) {
+                    if strip_literals {
+                        out.push(' ');
+                    } else {
+                        out.push_str(&source[i..after_char]);
+                    }
+                    i = after_char;
+                } else {
+                    i = push_char_at(source, i, &mut out);
+                }
+            }
+        }
+    }
+
+    out
+}
+
+pub(super) fn for_each_rust_token<'a>(stripped: &'a str, mut emit: impl FnMut(&'a str, usize)) {
+    let bytes = stripped.as_bytes();
+    let len = bytes.len();
+    let mut line_no = 1usize;
+    let mut i = 0usize;
+    let mut word_start: Option<usize> = None;
+
+    let flush = |word_start: &mut Option<usize>,
+                 end: usize,
+                 line_no: usize,
+                 emit: &mut dyn FnMut(&'a str, usize)| {
+        if let Some(start) = word_start.take() {
+            let slice = &stripped[start..end];
+            let token = match slice.strip_prefix("r#") {
+                Some(ident) if !matches!(ident, "use" | "as" | "self") => ident,
+                _ => slice,
+            };
+            emit(token, line_no);
+        }
+    };
+
+    while i < len {
+        let b = bytes[i];
+        if b == b'\n' || b.is_ascii_whitespace() {
+            flush(&mut word_start, i, line_no, &mut emit);
+            if b == b'\n' {
+                line_no += 1;
+            }
+            i += 1;
+            continue;
+        }
+        if word_start.is_none()
+            && b == b'r'
+            && i + 2 < len
+            && bytes[i + 1] == b'#'
+            && is_ident_byte(bytes[i + 2])
+        {
+            word_start = Some(i);
+            i += 3;
+            continue;
+        }
+        if is_ident_byte(b) {
+            if word_start.is_none() {
+                word_start = Some(i);
+            }
+            i += 1;
+            continue;
+        }
+        if b < 0x80 {
+            flush(&mut word_start, i, line_no, &mut emit);
+            emit(&stripped[i..i + 1], line_no);
+            i += 1;
+            continue;
+        }
+        let w = utf8_char_width(b).min(len - i);
+        if word_start.is_none() {
+            word_start = Some(i);
+        }
+        i += w;
+    }
+    flush(&mut word_start, len, line_no, &mut emit);
+}
+
+pub fn rust_tokens_from_stripped(stripped: &str) -> Vec<(&str, usize)> {
+    let mut tokens = Vec::with_capacity(stripped.len() + 1);
+    for_each_rust_token(stripped, |token, line_no| tokens.push((token, line_no)));
+    tokens
+}
+
+pub fn extract_rust_include_paths(source: &str) -> Vec<String> {
+    let stripped = strip_rust_source(source, false);
+    let bytes = stripped.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut paths = Vec::new();
+
+    while i < len {
+        if let Some(next_i) = skip_rust_literal(bytes, i) {
+            i = next_i;
+            continue;
+        }
+        if starts_with_ident(bytes, i, b"include") {
+            let mut j = skip_ws(bytes, i + 7);
+            if bytes.get(j) == Some(&b'!') {
+                j = skip_ws(bytes, j + 1);
+                if matches!(bytes.get(j), Some(b'(' | b'[' | b'{')) {
+                    j = skip_ws(bytes, j + 1);
+                    if let Some((path, next_i)) = parse_rust_string_literal(&stripped, j) {
+                        paths.push(path);
+                        i = next_i;
+                        continue;
+                    }
+                }
+            }
+        }
+        i += utf8_char_width(bytes[i]).min(len - i);
+    }
+
+    paths
+}
+
+fn kani_namespaces<'a>(tokens: &[(&'a str, usize)]) -> BTreeSet<&'a str> {
+    let mut namespaces = BTreeSet::from(["kani"]);
+    loop {
+        let previous = namespaces.len();
+        for triple in tokens.windows(3) {
+            if namespaces.contains(triple[0].0) && triple[1].0 == "as" {
+                namespaces.insert(triple[2].0);
+            }
+        }
+        for statement in tokens.split(|(token, _)| *token == ";") {
+            if statement.iter().any(|(token, _)| *token == "use")
+                && statement
+                    .iter()
+                    .any(|(token, _)| namespaces.contains(*token))
+            {
+                for triple in statement.windows(3) {
+                    if triple[0].0 == "self" && triple[1].0 == "as" {
+                        namespaces.insert(triple[2].0);
+                    }
+                }
+            }
+        }
+        if namespaces.len() == previous {
+            break;
+        }
+    }
+    namespaces
+}
+
+fn kani_assumption_lines(tokens: &[(&str, usize)]) -> (BTreeSet<usize>, BTreeSet<usize>) {
+    let namespaces = kani_namespaces(tokens);
+    let mut aliases = BTreeSet::new();
+    let mut imports = BTreeSet::new();
+    for statement in tokens.split(|(token, _)| *token == ";") {
+        let Some(start) = statement.iter().position(|(token, _)| *token == "use") else {
+            continue;
+        };
+        let import = &statement[start + 1..];
+        if !import.iter().any(|(token, _)| namespaces.contains(*token)) {
+            continue;
+        }
+        if import
+            .iter()
+            .any(|(token, _)| *token == "assume" || *token == "*")
+        {
+            imports.insert(statement[start].1);
+            aliases.insert("assume");
+            for triple in import.windows(3) {
+                if triple[0].0 == "assume" && triple[1].0 == "as" {
+                    aliases.insert(triple[2].0);
+                }
+            }
+        }
+    }
+    let mut lines = BTreeSet::new();
+    let mut in_import = false;
+    for (index, (token, line)) in tokens.iter().enumerate() {
+        if *token == "use" {
+            in_import = true;
+        }
+        if *token == ";" {
+            in_import = false;
+        }
+        let qualified = *token == "assume"
+            && index >= 3
+            && tokens[index - 1].0 == ":"
+            && tokens[index - 2].0 == ":"
+            && namespaces.contains(tokens[index - 3].0);
+        if (qualified || aliases.contains(*token)) && !in_import {
+            lines.insert(*line);
+        }
+    }
+    (lines, imports)
+}
+
+pub fn hygiene_lint_rust(rel_path: &str, source: &str) -> HygieneReport {
+    let mut violations = Vec::new();
+    let stripped = strip_rust_source(source, true);
+    let uncommented = strip_rust_source(source, false);
+    let tokens = rust_tokens_from_stripped(&stripped);
+    let namespaces = kani_namespaces(&tokens);
+    let (assumption_lines, assumption_imports) = kani_assumption_lines(&tokens);
+    let attribute_lines = |attribute: &str| -> BTreeSet<usize> {
+        tokens
+            .windows(4)
+            .filter(|part| {
+                namespaces.contains(part[0].0)
+                    && part[1].0 == ":"
+                    && part[2].0 == ":"
+                    && part[3].0 == attribute
+            })
+            .map(|part| part[0].1)
+            .chain(
+                tokens
+                    .split(|(token, _)| *token == ";")
+                    .filter_map(|statement| {
+                        let start = statement.iter().position(|(token, _)| *token == "use")?;
+                        let import = &statement[start + 1..];
+                        (import.iter().any(|(token, _)| namespaces.contains(*token))
+                            && import.iter().any(|(token, _)| *token == attribute))
+                        .then_some(statement[start].1)
+                    }),
+            )
+            .collect()
+    };
+    let stub_lines = attribute_lines("stub");
+    let panic_lines = attribute_lines("should_panic");
+    for (idx, code) in uncommented.lines().enumerate() {
+        let line_no = idx + 1;
+        if assumption_imports.contains(&line_no) {
+            violations.push(HygieneViolation {
+                rule: "no-kani-assume-import".into(),
+                path: rel_path.into(),
+                line: line_no,
+                detail: "Kani assumption imports/reexports are unsupported; use fully qualified calls in main-owned artifacts".into(),
+            });
+        }
+        if stub_lines.contains(&line_no) {
+            violations.push(HygieneViolation {
+                rule: "no-kani-stub".to_string(),
+                path: rel_path.to_string(),
+                line: line_no,
+                detail: "kani::stub mocks out real implementation logic".to_string(),
+            });
+        }
+        if panic_lines.contains(&line_no) {
+            violations.push(HygieneViolation {
+                rule: "no-should-panic".to_string(),
+                path: rel_path.to_string(),
+                line: line_no,
+                detail: "kani::should_panic weakens proof obligations".to_string(),
+            });
+        }
+        if code.contains("no-unwinding-assertions") {
+            violations.push(HygieneViolation {
+                rule: "require-unwinding-assertions".to_string(),
+                path: rel_path.to_string(),
+                line: line_no,
+                detail: "disabling unwinding assertions allows vacuous loop bounds".to_string(),
+            });
+        }
+        if assumption_lines.contains(&line_no) {
+            violations.push(HygieneViolation {
+                rule: "unreviewed-kani-assume".to_string(),
+                path: rel_path.to_string(),
+                line: line_no,
+                detail:
+                    "kani::assume requires a frozen main-owned assumption; comments cannot authorize it"
+                        .to_string(),
+            });
+        }
+    }
+    HygieneReport { violations }
+}

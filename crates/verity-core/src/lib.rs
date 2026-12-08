@@ -1,5 +1,6 @@
 pub mod attachments;
 pub mod background;
+pub mod hygiene;
 pub mod verdict;
 
 pub use attachments::{
