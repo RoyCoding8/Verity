@@ -242,7 +242,7 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
 name = "verity-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ctrlc",
  "serde_json",
@@ -252,7 +252,7 @@ dependencies = [
 
 [[package]]
 name = "verity-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -260,14 +260,14 @@ dependencies = [
 
 [[package]]
 name = "verity-formal"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "verity-core",
 ]
 
 [[package]]
 name = "verity-runtime"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde_json",
  "toml",
