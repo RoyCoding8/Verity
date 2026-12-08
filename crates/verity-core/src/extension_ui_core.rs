@@ -66,3 +66,61 @@ pub fn validate_dialog_answer_kind(kind: DialogKindCore, answer: DialogAnswerKin
             )
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_timeout_ms_f64_rejects_invalid_and_huge_values() {
+        assert_eq!(parse_timeout_ms_f64(f64::NAN), None);
+        assert_eq!(parse_timeout_ms_f64(f64::INFINITY), None);
+        assert_eq!(parse_timeout_ms_f64(f64::NEG_INFINITY), None);
+        assert_eq!(parse_timeout_ms_f64(-10.0), None);
+        assert_eq!(parse_timeout_ms_f64(0.0), None);
+        assert_eq!(parse_timeout_ms_f64(-0.0), None);
+        assert_eq!(parse_timeout_ms_f64(0.5), None);
+        assert_eq!(parse_timeout_ms_f64(1e20), None);
+        assert_eq!(parse_timeout_ms_f64(1.0), Some(1));
+        assert_eq!(parse_timeout_ms_f64(1500.9), Some(1500));
+        assert_eq!(
+            parse_timeout_ms_f64(MAX_TIMEOUT_MS as f64),
+            Some(MAX_TIMEOUT_MS)
+        );
+    }
+
+    #[test]
+    fn compute_deadline_ms_and_is_expired_handle_boundaries() {
+        assert_eq!(compute_deadline_ms(100, 0), None);
+        assert_eq!(compute_deadline_ms(u64::MAX, 1), None);
+        assert_eq!(compute_deadline_ms(100, 50), Some(150));
+
+        assert!(!is_expired(100, None));
+        assert!(!is_expired(149, Some(150)));
+        assert!(is_expired(150, Some(150)));
+        assert!(is_expired(151, Some(150)));
+    }
+
+    #[test]
+    fn validate_dialog_answer_kind_matches_all_combinations() {
+        for kind in [
+            DialogKindCore::Select,
+            DialogKindCore::Confirm,
+            DialogKindCore::Input,
+            DialogKindCore::Editor,
+        ] {
+            assert!(validate_dialog_answer_kind(
+                kind,
+                DialogAnswerKind::Cancelled
+            ));
+            assert_eq!(
+                validate_dialog_answer_kind(kind, DialogAnswerKind::Confirmed),
+                kind == DialogKindCore::Confirm
+            );
+            assert_eq!(
+                validate_dialog_answer_kind(kind, DialogAnswerKind::Value),
+                kind != DialogKindCore::Confirm
+            );
+        }
+    }
+}
