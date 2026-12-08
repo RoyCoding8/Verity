@@ -1,0 +1,151 @@
+name: Desktop build (Tauri v2)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  desktop:
+    name: Build Tauri v2 desktop (${{ matrix.os }})
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Resolve build version
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            TAG_NAME="${GITHUB_REF_NAME}"
+            TAG_VERSION="${TAG_NAME#v}"
+            if [[ ! "$TAG_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$ ]]; then
+              echo "Tag '$TAG_NAME' does not resolve to a valid semver version ('$TAG_VERSION')" >&2
+              exit 1
+            fi
+          else
+            TAG_NAME="${GITHUB_REF_NAME}"
+            TAG_VERSION="$(node -e "console.log(require('./desktop/src-tauri/tauri.conf.json').version)")"
+          fi
+          echo "TAG_NAME=$TAG_NAME" >> "$GITHUB_ENV"
+          echo "TAG_VERSION=$TAG_VERSION" >> "$GITHUB_ENV"
+          printf '{"version":"%s"}\n' "$TAG_VERSION" > "$RUNNER_TEMP/tauri-version.json"
+
+      - name: Install Rust toolchain (Linux)
+        if: matrix.os == 'ubuntu-latest'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Install Rust toolchain
+        if: matrix.os != 'ubuntu-latest'
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Install Linux Tauri prerequisites
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+
+      - name: Install frontend dependencies
+        working-directory: desktop/ui
+        shell: bash
+        run: |
+          npm ci
+          mkdir -p dist
+
+      - name: Check formatting (Tauri Rust shell)
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo fmt --manifest-path desktop/src-tauri/Cargo.toml -- --check
+
+      - name: Build and stage the Verity CLI sidecar
+        run: npm run sidecar:prepare
+
+      - name: Run Clippy (Tauri Rust shell)
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo clippy --locked --manifest-path desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
+
+      - name: Run tests (Tauri Rust shell)
+        run: cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml
+
+      - name: Build desktop executable with its CLI sidecar
+        run: cargo build --locked --manifest-path desktop/src-tauri/Cargo.toml
+
+      - name: Verify Pi delegation tools with the CLI beside the desktop
+        env:
+          VERITY_TEST_CLI: ${{ github.workspace }}/desktop/src-tauri/target/debug/verity${{ matrix.os == 'windows-latest' && '.exe' || '' }}
+        run: npm exec --yes --package=@earendil-works/pi-coding-agent@1.5.2 -- node --test desktop/ui/src/verify/piExtension.test.mjs desktop/ui/src/verify/piDelegation.test.mjs
+
+      - name: Install desktop bundler
+        working-directory: desktop
+        run: npm ci
+
+      - name: Build native release bundle through Tauri
+        shell: bash
+        env:
+          NATIVE_BUNDLE: ${{ matrix.os == 'ubuntu-latest' && 'deb' || matrix.os == 'macos-latest' && 'app' || 'nsis' }}
+        run: |
+          target=$(rustc -vV | sed -n 's/^host: //p')
+          echo "RELEASE_TARGET=$target" >> "$GITHUB_ENV"
+          npm --prefix desktop run tauri:build -- --ci --no-sign --target "$target" --bundles "$NATIVE_BUNDLE" --config "$RUNNER_TEMP/tauri-version.json"
+
+      - name: Verify Linux release package payload
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: |
+          dpkg-deb -x desktop/src-tauri/target/"$RELEASE_TARGET"/release/bundle/deb/*.deb "$RUNNER_TEMP/verity-bundle"
+          node desktop/scripts/verify-bundle.mjs "$RUNNER_TEMP/verity-bundle" "$RELEASE_TARGET"
+
+      - name: Verify macOS release app payload
+        if: matrix.os == 'macos-latest'
+        shell: bash
+        run: node desktop/scripts/verify-bundle.mjs "desktop/src-tauri/target/$RELEASE_TARGET/release/bundle/macos/Verity.app" "$RELEASE_TARGET"
+
+      - name: Verify Windows release installer payload
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          $installer = @(Get-ChildItem -LiteralPath "desktop/src-tauri/target/$env:RELEASE_TARGET/release/bundle/nsis" -Filter *.exe)
+          if ($installer.Count -ne 1) { throw "Expected exactly one NSIS installer" }
+          $payload = Join-Path $env:RUNNER_TEMP 'verity-bundle'
+          & 7z x $installer[0].FullName "-o$payload" -y
+          if ($LASTEXITCODE -ne 0) { throw "Could not extract the NSIS installer" }
+          node desktop/scripts/verify-bundle.mjs $payload $env:RELEASE_TARGET
+
+      - name: Stage release asset
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/release-assets"
+          if [[ "${{ matrix.os }}" == "ubuntu-latest" ]]; then
+            cp desktop/src-tauri/target/"$RELEASE_TARGET"/release/bundle/deb/*.deb "$RUNNER_TEMP/release-assets/"
+          elif [[ "${{ matrix.os }}" == "macos-latest" ]]; then
+            ditto -c -k --sequesterRsrc --keepParent \
+              "desktop/src-tauri/target/$RELEASE_TARGET/release/bundle/macos/Verity.app" \
+              "$RUNNER_TEMP/release-assets/Verity_${TAG_VERSION}_${RELEASE_TARGET}_macos.zip"
+          else
+            cp desktop/src-tauri/target/"$RELEASE_TARGET"/release/bundle/nsis/*.exe "$RUNNER_TEMP/release-assets/"
+          fi
+          ls -la "$RUNNER_TEMP/release-assets"
+
+      - name: Upload release asset
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-release-${{ matrix.os }}
+          path: ${{ runner.temp }}/release-assets/*
+          if-no-files-found: error
