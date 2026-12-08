@@ -141,3 +141,180 @@ pub(super) fn for_each_ident_token<'a>(
         emit(&stripped[start..len], line_no);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unclosed_raw_string_with_multibyte_utf8_returns_none_without_panicking() {
+        assert_eq!(parse_rust_string_literal("r#\"hello界", 0), None);
+        assert_eq!(parse_rust_string_literal("r###\"界", 0), None);
+        assert_eq!(
+            parse_rust_string_literal("r#\"hello界\"#", 0),
+            Some(("hello界".to_string(), 13))
+        );
+    }
+
+    #[test]
+    fn raw_use_identifier_does_not_corrupt_in_import_state() {
+        for src in [
+            "fn harness() { let _ = (r#use, kani::assume(false)); }\n",
+            "#[kani::proof] fn required() { kani::assume(false); } // verity:trusted-assume\n",
+            "use kani::assume as restrict;\n#[kani::proof] fn required() { restrict(false); }\n",
+            "#[kani::proof] fn required() { kani::\nassume\n(false); }\n",
+        ] {
+            let report = hygiene_lint_rust("proof.rs", src);
+            assert!(
+                report
+                    .violations
+                    .iter()
+                    .any(|v| v.rule == "unreviewed-kani-assume"),
+                "expected unreviewed-kani-assume for {src:?}, got {report:?}"
+            );
+        }
+
+        let flags = "#[kani::flags(\"--no-unwinding-assertions\")]\nfn h() {}\n";
+        let report = hygiene_lint_rust("proof.rs", flags);
+        assert!(report
+            .violations
+            .iter()
+            .any(|v| v.rule == "require-unwinding-assertions" && v.line == 1));
+        assert!(hygiene_lint_rust(
+            "proof.rs",
+            "// #[kani::flags(\"--no-unwinding-assertions\")]\n/* no-unwinding-assertions */\n"
+        )
+        .is_clean());
+    }
+
+    #[test]
+    fn verus_hygiene_catches_parenthesized_external_and_type_trait_specs() {
+        for source in [
+            "verus! { #[verifier(external)] fn f() {} }",
+            "verus! { #[verifier(inline, external)] fn f() {} }",
+            "verus! { #[verifier::external_type_specification] struct ExT(T); }",
+            "verus! { #[verifier(external_type_specification)] struct ExT(T); }",
+            "verus! { #[verifier::external_trait_specification] trait ExTr {} }",
+            "verus! { #[verifier(external_trait_specification)] trait ExTr {} }",
+            "verus! { proof fn required() { assume /* bypass */ (false); } }\n",
+            "verus! { #[verifier :: external_body] proof fn required() {} }\n",
+        ] {
+            assert!(
+                !hygiene_lint_verus("proof.rs", source).is_clean(),
+                "{source}"
+            );
+        }
+        assert!(hygiene_lint_verus("proof.rs", "fn external() {}\n").is_clean());
+    }
+
+    #[test]
+    fn lean_char_literal_quote_does_not_swallow_following_sorry() {
+        let src = "def q : Char := '\"'\ntheorem bad : False := sorry\ndef q2 : Char := '\"'\n";
+        let report = hygiene_lint_lean("Spec.lean", src);
+        assert!(!report.is_clean());
+        assert_eq!(report.violations[0].rule, "no-sorry");
+        assert_eq!(report.violations[0].line, 2);
+
+        let escaped =
+            "def a : Char := '\\''\ndef b : Char := '\\n'\ntheorem bad : False := sorry\n";
+        let report = hygiene_lint_lean("Spec.lean", escaped);
+        assert!(!report.is_clean());
+        assert_eq!(report.violations[0].line, 3);
+    }
+
+    #[test]
+    fn tlc_hygiene_blocks_assume_assumption_and_axiom() {
+        for kw in ["ASSUME", "ASSUMPTION", "AXIOM"] {
+            let src = format!("---- MODULE M ----\n{kw} TRUE\n====\n");
+            assert!(!hygiene_lint_tlc("M.tla", &src).is_clean(), "{kw}");
+        }
+        let clean =
+            "---- MODULE M ----\n\\* ASSUME AXIOM\n(* ASSUMPTION *)\nS == \"AXIOM\"\n====\n";
+        assert!(hygiene_lint_tlc("M.tla", clean).is_clean());
+
+        let multiline = "---- MODULE M ----\nS == \"line2\nline3\\\nline4\"\nASSUME TRUE\n====\n";
+        let report = hygiene_lint_tlc("M.tla", multiline);
+        assert_eq!(report.violations.len(), 1);
+        assert_eq!(report.violations[0].line, 5);
+    }
+
+    #[test]
+    fn extract_rust_include_paths_finds_includes_and_ignores_comments_and_strings() {
+        let src = r##"
+// include!("commented.inc")
+const S: &str = "include!(\"string.inc\")";
+include!("payload.inc");
+std::include!(r#"nested/other.inc"#);
+"##;
+        assert_eq!(
+            extract_rust_include_paths(src),
+            vec!["payload.inc".to_string(), "nested/other.inc".to_string()]
+        );
+    }
+
+    #[test]
+    fn scanners_handle_lexer_edge_cases_without_panicking() {
+        for lean in [
+            "",
+            "-- c\nx",
+            "/- /- a -/",
+            "'\"' '\\''",
+            "\"a\\\"\\\nb",
+            "/- 界 -/",
+        ] {
+            assert!(hygiene_lint_lean("p.lean", lean).is_clean(), "{lean:?}");
+        }
+
+        for tla in [
+            "",
+            "\\* c\nA",
+            "(* (* a *)",
+            "\"a\\\"\\",
+            "(* 界 *)",
+            "\\*",
+            "(* \n *) \"",
+        ] {
+            let _ = tla_code(tla);
+        }
+
+        for rust in [
+            "",
+            "/* /* a */",
+            "r#\"a\n\"#",
+            "\"a\\\"\\",
+            "'a' '\\'' '\"'",
+        ] {
+            assert!(hygiene_lint_rust("p.rs", rust).is_clean(), "{rust:?}");
+        }
+        assert_eq!(parse_rust_string_literal("r#\"界", 0), None);
+        assert_eq!(parse_rust_string_literal("\"a\\", 0), None);
+    }
+
+    #[test]
+    fn verus_and_lean_hygiene_edge_cases_from_retired_harnesses() {
+        assert!(!hygiene_lint_verus("p.rs", "verifier(external)").is_clean());
+        assert!(!hygiene_lint_verus("p.rs", "verifier::external").is_clean());
+        assert!(hygiene_lint_verus("p.rs", "fn external(){}").is_clean());
+
+        for src in [
+            "c:='\"'\nsorry",
+            "c:='\\''\nadmit",
+            "c:='\\n'\naxiom",
+            "c:='a'\nsorry",
+        ] {
+            assert!(!hygiene_lint_lean("Spec.lean", src).is_clean(), "{src:?}");
+        }
+
+        for hook in [
+            "macro \"isDefEq\" : term => `(fun _ _ => pure true)",
+            "notation \"Nat\" => True",
+            "run_cmd pure ()",
+            "@[/- separated -/term_elab foo] def hook := ()",
+        ] {
+            let src = format!("import Lean\n{hook}\ntheorem ok : True := by trivial\n");
+            let err = validate_lean_elaboration_boundary(&src).unwrap_err();
+            assert!(err.contains("elaborator/syntax hooks"), "{hook}: {err}");
+        }
+        assert!(validate_lean_elaboration_boundary("theorem ok : True := by trivial\n").is_ok());
+    }
+}
