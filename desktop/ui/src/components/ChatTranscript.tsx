@@ -1322,3 +1322,826 @@ export function containsExactTaskId(text: string | undefined | null, taskId: str
   const pattern = new RegExp(`(?<![A-Za-z0-9_-])${escapeRegExp(taskId)}(?![A-Za-z0-9_-])`);
   return pattern.test(text);
 }
+
+export function anchorSubagentsToTurns(
+  blocks: readonly TranscriptBlock[],
+  subagents: readonly SubagentTaskItem[],
+  sessionId?: string
+): {
+  readonly byTurnId: ReadonlyMap<string, readonly SubagentTaskItem[]>;
+  readonly orphans: readonly SubagentTaskItem[];
+} {
+  const scopedSubagents = sessionId
+    ? subagents.filter((task) => task.parentSessionId === sessionId)
+    : subagents;
+  if (scopedSubagents.length === 0) {
+    return { byTurnId: new Map(), orphans: [] };
+  }
+
+  const assistantTurns = blocks.filter(
+    (b): b is Extract<TranscriptBlock, { kind: "assistant_turn" }> => b.kind === "assistant_turn"
+  );
+  if (assistantTurns.length === 0) {
+    return { byTurnId: new Map(), orphans: scopedSubagents };
+  }
+
+  const byTurnId = new Map<string, SubagentTaskItem[]>();
+  const matchedTaskIds = new Set<string>();
+  const delegateSlots: { readonly turnId: string; used: boolean }[] = [];
+
+  for (const turn of assistantTurns) {
+    for (const msg of turn.messages) {
+      for (const tool of msg.toolCalls ?? []) {
+        if (isDelegateToolName(tool.name)) {
+          delegateSlots.push({ turnId: turn.id, used: false });
+        }
+      }
+    }
+  }
+
+  const attach = (turnId: string, task: SubagentTaskItem) => {
+    const list = byTurnId.get(turnId);
+    if (list) list.push(task);
+    else byTurnId.set(turnId, [task]);
+    matchedTaskIds.add(task.taskId);
+  };
+
+  for (const task of scopedSubagents) {
+    for (const turn of assistantTurns) {
+      const matchesTurn = turn.messages.some((msg) => {
+        if (containsExactTaskId(msg.content, task.taskId) || containsExactTaskId(msg.thinking, task.taskId)) {
+          return true;
+        }
+        return Boolean(
+          msg.toolCalls?.some(
+            (t) =>
+              containsExactTaskId(t.id, task.taskId) ||
+              containsExactTaskId(t.argsSummary, task.taskId) ||
+              containsExactTaskId(t.detail, task.taskId) ||
+              containsExactTaskId(t.partialOutput, task.taskId)
+          )
+        );
+      });
+      if (matchesTurn) {
+        attach(turn.id, task);
+        const slot = delegateSlots.find((s) => s.turnId === turn.id && !s.used);
+        if (slot) slot.used = true;
+        break;
+      }
+    }
+  }
+
+  for (const task of scopedSubagents) {
+    if (matchedTaskIds.has(task.taskId)) continue;
+    const slot = delegateSlots.find((s) => !s.used);
+    if (slot) {
+      slot.used = true;
+      attach(slot.turnId, task);
+    }
+  }
+
+  const orphans = scopedSubagents.filter((t) => !matchedTaskIds.has(t.taskId));
+  return { byTurnId, orphans };
+}
+
+function computeTurnDurationMs(messages: readonly PiChatMessage[]): number | null {
+  let earliestStart: number | null = null;
+  let latestEnd: number | null = null;
+  for (const msg of messages) {
+    if (typeof msg.turnStartedAtMs === "number" && Number.isFinite(msg.turnStartedAtMs) && msg.turnStartedAtMs > 0) {
+      earliestStart = earliestStart === null ? msg.turnStartedAtMs : Math.min(earliestStart, msg.turnStartedAtMs);
+    }
+    if (typeof msg.turnEndedAtMs === "number" && Number.isFinite(msg.turnEndedAtMs) && msg.turnEndedAtMs > 0) {
+      latestEnd = latestEnd === null ? msg.turnEndedAtMs : Math.max(latestEnd, msg.turnEndedAtMs);
+    }
+  }
+  if (earliestStart !== null && latestEnd !== null && latestEnd >= earliestStart) {
+    return latestEnd - earliestStart;
+  }
+
+  let total = 0;
+  let hasAny = false;
+  for (const msg of messages) {
+    if (typeof msg.thinkingDurationMs === "number" && Number.isFinite(msg.thinkingDurationMs)) {
+      total += Math.max(0, msg.thinkingDurationMs);
+      hasAny = true;
+    }
+  }
+  return hasAny ? total : null;
+}
+
+function collectTurnSteps(
+  turnMsgs: readonly PiChatMessage[],
+  extraLiveTools: readonly PiToolCallState[]
+): readonly PiTurnStep[] {
+  const steps: PiTurnStep[] = [];
+  const seenToolIds = new Set<string>();
+
+  for (const m of turnMsgs) {
+    if (m.steps !== undefined) {
+      for (const step of m.steps) {
+        if (step.kind === "tool_call") {
+          if (seenToolIds.has(step.tool.id)) continue;
+          seenToolIds.add(step.tool.id);
+          steps.push(step);
+        } else if (step.text.trim().length > 0) {
+          steps.push(step);
+        }
+      }
+      continue;
+    }
+
+    if (m.thinking && m.thinking.trim().length > 0) {
+      steps.push({
+        kind: "thinking",
+        id: `${m.id}:legacy-think`,
+        text: m.thinking,
+        streaming: Boolean(m.streaming && (m.thinkingStreaming ?? !m.content.trim())),
+        startedAtMs: m.thinkingStartedAtMs,
+        durationMs: m.thinkingDurationMs,
+      });
+    }
+    if (m.content.trim().length > 0) {
+      steps.push({
+        kind: "text",
+        id: `${m.id}:legacy-text`,
+        text: m.content,
+        streaming: Boolean(m.streaming),
+      });
+    }
+    for (const tool of m.toolCalls ?? []) {
+      if (seenToolIds.has(tool.id)) continue;
+      seenToolIds.add(tool.id);
+      steps.push({ kind: "tool_call", tool });
+    }
+  }
+
+  for (const tool of extraLiveTools) {
+    if (seenToolIds.has(tool.id)) continue;
+    seenToolIds.add(tool.id);
+    steps.push({ kind: "tool_call", tool });
+  }
+
+  return steps;
+}
+
+export function ChatTranscript({
+  sessionId,
+  workspacePath = null,
+  messages,
+  isStreaming,
+  liveTools,
+  activeTurnStartedAtMs = null,
+  retryBanner,
+  isCompacting = false,
+  bashRunning = false,
+  bashOutput = "",
+  canRedoRevert = false,
+  lastRevertedFiles = [],
+  onAbortRetry,
+  onExternalLinkError,
+  onRevertTurn,
+  onRedoRevert,
+  thinkingDisplayMode = "concise",
+  thinkingExpandedOverrides = {},
+  onToggleThinkingExpanded,
+  subagents = [],
+  onOpenSubagentTab,
+}: ChatTranscriptProps) {
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const isPinnedToBottomRef = useRef(true);
+  const bottomRef = useRef<HTMLDivElement | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+  const [copiedMessageId, setCopiedMessageId] = useState<string | null>(null);
+  const [revertPopoverMessageId, setRevertPopoverMessageId] = useState<string | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null && typeof window !== "undefined") {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (isStreaming && revertPopoverMessageId !== null) {
+      setRevertPopoverMessageId(null);
+    }
+  }, [isStreaming, revertPopoverMessageId]);
+
+  useEffect(() => {
+    if (revertPopoverMessageId === null) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setRevertPopoverMessageId(null);
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [revertPopoverMessageId]);
+
+  async function handleCopyMessage(messageId: string, text: string): Promise<void> {
+    let succeeded = false;
+    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(text);
+        succeeded = true;
+      } catch {
+        succeeded = false;
+      }
+    }
+    if (!succeeded) return;
+    setCopiedMessageId(messageId);
+    if (typeof window !== "undefined") {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        setCopiedMessageId(null);
+        copyTimerRef.current = null;
+      }, 1800);
+    }
+  }
+
+  const lastMessage = messages.length > 0 ? messages[messages.length - 1] : null;
+  const lastContentLength = lastMessage?.content.length ?? 0;
+  const lastThinkingLength = lastMessage?.thinking?.length ?? 0;
+  const hasStreamingAssistantMessage = messages.some(
+    (m) => m.role === "assistant" && Boolean(m.streaming)
+  );
+
+  void liveTools;
+
+  const blocks = useMemo(() => groupTranscriptBlocks(messages), [messages]);
+  const { byTurnId: anchoredSubagentsByTurn, orphans: orphanSubagents } = useMemo(
+    () => anchorSubagentsToTurns(blocks, subagents, sessionId || undefined),
+    [blocks, subagents, sessionId]
+  );
+
+  const lastBlock = blocks.length > 0 ? blocks[blocks.length - 1] : null;
+  const hasLiveAssistantTurn =
+    hasStreamingAssistantMessage ||
+    (isStreaming &&
+      lastBlock?.kind === "assistant_turn" &&
+      !lastBlock.messages.every((m) => m.turnEndedAtMs !== undefined));
+
+  useEffect(() => {
+    isPinnedToBottomRef.current = true;
+    bottomRef.current?.scrollIntoView({ behavior: "auto", block: "end" });
+  }, [sessionId]);
+
+  useEffect(() => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    const handleScroll = () => {
+      isPinnedToBottomRef.current =
+        el.scrollHeight - el.scrollTop - el.clientHeight < 48;
+    };
+    el.addEventListener("scroll", handleScroll, { passive: true });
+    return () => {
+      el.removeEventListener("scroll", handleScroll);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!isPinnedToBottomRef.current) return;
+    bottomRef.current?.scrollIntoView({
+      behavior: isStreaming ? "auto" : "smooth",
+      block: "end",
+    });
+  }, [
+    messages.length,
+    isStreaming,
+    lastContentLength,
+    lastThinkingLength,
+    bashRunning,
+    bashOutput.length,
+  ]);
+
+  return (
+    <WorkspacePathContext.Provider value={workspacePath ?? null}>
+    <div className="pi-transcript-shell">
+      <div
+        ref={scrollContainerRef}
+        className="pi-transcript-scroll"
+        role="log"
+        aria-live="polite"
+      >
+        <div className="pi-transcript-inner">
+          {messages.length === 0 && !isStreaming ? (
+            <div className="pi-empty-hero">
+              <h2 className="pi-empty-title">Where should we start?</h2>
+            </div>
+          ) : (
+            <>
+              {blocks.map((block, blockIdx) => {
+                if (block.kind === "notice") {
+                  const notice = block.message;
+                  const isSubagentNotice =
+                    notice.customType === "verity-subagent-complete" ||
+                    notice.content.trimStart().startsWith("[verity-subagent-complete]");
+                  const structuredNotices =
+                    notice.noticeDetails?.notices && notice.noticeDetails.notices.length > 0
+                      ? notice.noticeDetails.notices
+                      : isSubagentNotice
+                        ? parseLegacySubagentNotices(notice.content)
+                        : [];
+                  if (structuredNotices.length > 0) {
+                    return (
+                      <SubagentNoticeCard
+                        key={notice.id}
+                        notices={structuredNotices}
+                        timestamp={notice.timestamp}
+                        subagents={subagents}
+                        onOpenSubagentTab={onOpenSubagentTab}
+                        onExternalLinkError={onExternalLinkError}
+                      />
+                    );
+                  }
+                  const noticeTitle = isSubagentNotice ? "Subagent completed" : "Status notice";
+                  return (
+                    <aside
+                      key={notice.id}
+                      className={`pi-notice-card${isSubagentNotice ? " pi-notice-card--subagent" : ""}`}
+                      role="status"
+                    >
+                      <div className="pi-notice-header">
+                        <span className="pi-notice-icon" aria-hidden="true">
+                          {isSubagentNotice ? <CpuIcon size={13} /> : <InfoIcon size={13} />}
+                        </span>
+                        <span className="pi-notice-title">{noticeTitle}</span>
+                        {notice.timestamp && (
+                          <span className="pi-notice-time">{notice.timestamp}</span>
+                        )}
+                      </div>
+                      <div className="pi-notice-body">
+                        <MarkdownView
+                          content={notice.content}
+                          variant="compact"
+                          onExternalLinkError={onExternalLinkError}
+                        />
+                      </div>
+                    </aside>
+                  );
+                }
+
+                if (block.kind === "user" || block.kind === "system") {
+                  const message = block.message;
+                  const hasContent = message.content.trim().length > 0;
+                  return (
+                    <article key={message.id} className={`pi-message-row ${message.role}`}>
+                      <div className="pi-message-header">
+                        {message.role === "user" ? (
+                          <span className="pi-role-avatar user" aria-hidden="true">
+                            U
+                          </span>
+                        ) : (
+                          <span className="pi-role-avatar system" aria-hidden="true">
+                            <InfoIcon size={12} />
+                          </span>
+                        )}
+                        <span className="pi-message-role">
+                          {message.role === "user" ? "You" : "System"}
+                        </span>
+                        <span className="pi-message-time">{message.timestamp}</span>
+                      </div>
+
+                      <div className={`pi-message-bubble ${message.role}`}>
+                        {message.attachments && message.attachments.length > 0 && (
+                          <div className="pi-message-attachments">
+                            {message.attachments.map((att, idx) => (
+                              <span
+                                key={`${att.filename}-${idx}`}
+                                className="pi-attachment-thumb"
+                              >
+                                {isAllowedRasterMime(att.mime_type) && (
+                                  <img
+                                    src={`data:${att.mime_type.trim().toLowerCase()};base64,${att.base64_data}`}
+                                    alt={att.filename}
+                                  />
+                                )}
+                                <span>{att.filename}</span>
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                        <MarkdownView
+                          content={message.content}
+                          streaming={message.streaming}
+                          onExternalLinkError={onExternalLinkError}
+                        />
+                      </div>
+
+                      {message.role === "user" && (
+                        <div
+                          className={`pi-message-actions user${
+                            revertPopoverMessageId === message.id
+                              ? " pi-message-actions--open"
+                              : ""
+                          }`}
+                        >
+                          {hasContent && (
+                            <button
+                              type="button"
+                              className={`pi-msg-action-btn${
+                                copiedMessageId === message.id ? " copied" : ""
+                              }`}
+                              onClick={() => void handleCopyMessage(message.id, message.content)}
+                              aria-label={
+                                copiedMessageId === message.id
+                                  ? "Copied message"
+                                  : "Copy message"
+                              }
+                              title="Copy message markdown"
+                            >
+                              {copiedMessageId === message.id ? (
+                                <CheckIcon size={13} />
+                              ) : (
+                                <CopyIcon size={13} />
+                              )}
+                              <span>{copiedMessageId === message.id ? "Copied" : "Copy"}</span>
+                            </button>
+                          )}
+
+                          {onRevertTurn && (
+                            <button
+                              type="button"
+                              className={`pi-msg-action-btn${
+                                revertPopoverMessageId === message.id ? " active" : ""
+                              }`}
+                              disabled={isStreaming}
+                              aria-expanded={revertPopoverMessageId === message.id}
+                              aria-haspopup="menu"
+                              onClick={() =>
+                                setRevertPopoverMessageId((prev) =>
+                                  prev === message.id ? null : message.id
+                                )
+                              }
+                              title={
+                                isStreaming
+                                  ? "Wait for the current turn to finish before reverting"
+                                  : "Revert to this turn"
+                              }
+                            >
+                              <RevertArrowIcon size={13} />
+                              <span>Revert</span>
+                            </button>
+                          )}
+                        </div>
+                      )}
+
+                      {block.kind === "user" &&
+                        onRevertTurn &&
+                        revertPopoverMessageId === message.id && (
+                          <div
+                            className="pi-revert-popover"
+                            role="menu"
+                            aria-label="Revert turn options"
+                          >
+                            <button
+                              type="button"
+                              role="menuitem"
+                              className="pi-revert-option-btn"
+                              disabled={isStreaming}
+                              onClick={() => {
+                                setRevertPopoverMessageId(null);
+                                onRevertTurn(
+                                  message.id,
+                                  false,
+                                  message.content,
+                                  block.userTurnIndex
+                                );
+                              }}
+                            >
+                              Revert chat only
+                            </button>
+                            <button
+                              type="button"
+                              role="menuitem"
+                              className="pi-revert-option-btn pi-revert-option-btn--code"
+                              disabled={isStreaming}
+                              onClick={() => {
+                                setRevertPopoverMessageId(null);
+                                onRevertTurn(
+                                  message.id,
+                                  true,
+                                  message.content,
+                                  block.userTurnIndex
+                                );
+                              }}
+                            >
+                              Revert chat &amp; code
+                            </button>
+                            <button
+                              type="button"
+                              role="menuitem"
+                              className="pi-revert-cancel-btn"
+                              onClick={() => setRevertPopoverMessageId(null)}
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        )}
+                    </article>
+                  );
+                }
+
+                const turnMsgs = block.messages;
+                const isTurnStreaming =
+                  turnMsgs.some((m) => Boolean(m.streaming)) ||
+                  (isStreaming &&
+                    blockIdx === blocks.length - 1 &&
+                    !turnMsgs.every((m) => m.turnEndedAtMs !== undefined));
+
+                const allSteps = collectTurnSteps(turnMsgs, []);
+
+                const lastStep = allSteps.length > 0 ? allSteps[allSteps.length - 1] : null;
+                const trailingFinalTextStep =
+                  lastStep && lastStep.kind === "text" && lastStep.text.trim().length > 0
+                    ? lastStep
+                    : null;
+                const workSteps = trailingFinalTextStep ? allSteps.slice(0, -1) : allSteps;
+
+                const finalMsg = turnMsgs[turnMsgs.length - 1];
+                const finalContent = trailingFinalTextStep ? trailingFinalTextStep.text : "";
+                const lastSuccessfulIdx = (() => {
+                  for (let i = turnMsgs.length - 1; i >= 0; i -= 1) {
+                    const m = turnMsgs[i];
+                    const isErr = m.stopReason === "error" || Boolean(m.errorMessage?.trim());
+                    if (
+                      !isErr &&
+                      (m.content.trim().length > 0 ||
+                        Boolean(m.thinking?.trim()) ||
+                        Boolean(m.toolCalls?.length) ||
+                        Boolean(m.steps?.length))
+                    ) {
+                      return i;
+                    }
+                  }
+                  return -1;
+                })();
+                const errorMsg = (() => {
+                  for (let i = turnMsgs.length - 1; i > lastSuccessfulIdx; i -= 1) {
+                    const m = turnMsgs[i];
+                    if (m.stopReason === "error" || Boolean(m.errorMessage?.trim())) return m;
+                  }
+                  return undefined;
+                })();
+                const finalErrorText = errorMsg?.errorMessage?.trim() ?? "";
+                const isErrorTurn = Boolean(errorMsg);
+                const isStoppedTurn =
+                  isErrorTurn ||
+                  turnMsgs.some(
+                    (m) =>
+                      m.stopReason === "aborted" ||
+                      m.stopReason === "cancelled" ||
+                      m.stopReason === "canceled"
+                  );
+
+                const hasWorkSteps = workSteps.length > 0;
+                const turnDurationMs = computeTurnDurationMs(turnMsgs);
+                const turnTimestamp = finalMsg?.timestamp;
+                const liveStartedAtMs = isTurnStreaming
+                  ? (activeTurnStartedAtMs ?? turnMsgs[0]?.turnStartedAtMs ?? null)
+                  : null;
+                const activitySummary = !isTurnStreaming && (hasWorkSteps || isStoppedTurn)
+                  ? summarizeActivitySteps(workSteps, turnDurationMs, isStoppedTurn)
+                  : undefined;
+                const anchoredSubagents = anchoredSubagentsByTurn.get(block.id) ?? [];
+
+                const renderWorkItems = () => (
+                  <div className="pi-work-items">
+                    {workSteps.map((step) => {
+                      if (step.kind === "thinking") {
+                        const activeThinking = Boolean(step.streaming && isTurnStreaming);
+                        return (
+                          <ThinkingRow
+                            key={step.id}
+                            thinking={step.text}
+                            streaming={activeThinking}
+                            defaultExpanded={thinkingDisplayMode === "verbose" || activeThinking}
+                            workspacePath={workspacePath}
+                            onExternalLinkError={onExternalLinkError}
+                          />
+                        );
+                      }
+                      if (step.kind === "text") {
+                        return (
+                          <div key={step.id} className="pi-intermediate-prose">
+                            <StructuredContent
+                              content={step.text}
+                              workspacePath={workspacePath}
+                              onExternalLinkError={onExternalLinkError}
+                            />
+                          </div>
+                        );
+                      }
+                      return (
+                        <ToolCallRow
+                          key={step.tool.id}
+                          tool={step.tool}
+                          onExternalLinkError={onExternalLinkError}
+                        />
+                      );
+                    })}
+                  </div>
+                );
+
+                return (
+                  <article key={block.id} className="pi-message-row assistant">
+                    <div className="pi-message-bubble assistant">
+                      {isTurnStreaming ? (
+                        <>
+                          <LiveWorkingHeader startedAtMs={liveStartedAtMs} />
+                          {hasWorkSteps && renderWorkItems()}
+                        </>
+                      ) : hasWorkSteps || isStoppedTurn ? (
+                        <WorkedSection
+                          turnId={block.id}
+                          durationMs={turnDurationMs}
+                          stopped={isStoppedTurn}
+                          summary={activitySummary}
+                          timestamp={turnTimestamp}
+                          thinkingDisplayMode={thinkingDisplayMode}
+                          thinkingExpandedOverrides={thinkingExpandedOverrides}
+                          onToggleThinkingExpanded={onToggleThinkingExpanded}
+                        >
+                          {hasWorkSteps ? renderWorkItems() : null}
+                        </WorkedSection>
+                      ) : (
+                        <div className="pi-message-header">
+                          <span className="pi-role-avatar assistant" aria-hidden="true">
+                            <VerityLogoMark size={13} strokeWidth={2.1} />
+                          </span>
+                          <span className="pi-message-role">Verity</span>
+                          {turnTimestamp && (
+                            <span className="pi-message-time">{turnTimestamp}</span>
+                          )}
+                        </div>
+                      )}
+
+                      {finalContent && (
+                        <div className="pi-final-answer">
+                          <StructuredContent
+                            content={finalContent}
+                            streaming={Boolean(trailingFinalTextStep?.streaming && isTurnStreaming && !isErrorTurn)}
+                            onExternalLinkError={onExternalLinkError}
+                          />
+                        </div>
+                      )}
+
+                      {isErrorTurn && (
+                        <div className="pi-turn-error-callout" role="alert">
+                          <span className="pi-turn-error-icon" aria-hidden="true">
+                            <AlertIcon size={15} />
+                          </span>
+                          <span className="pi-turn-error-text">
+                            {finalErrorText || "The response stopped due to an error."}
+                          </span>
+                        </div>
+                      )}
+
+                      {anchoredSubagents.length > 0 && (
+                        <section
+                          className="pi-subagent-list pi-subagent-list--anchored"
+                          aria-label="Delegated subagents"
+                        >
+                          {anchoredSubagents.map((task) => (
+                            <InlineSubagentCard
+                              key={task.taskId}
+                              task={task}
+                              onOpenTab={onOpenSubagentTab}
+                              onExternalLinkError={onExternalLinkError}
+                            />
+                          ))}
+                        </section>
+                      )}
+                    </div>
+
+                    {!isTurnStreaming && finalContent && finalMsg && (
+                      <div className="pi-message-actions assistant">
+                        <button
+                          type="button"
+                          className={`pi-msg-action-btn${
+                            copiedMessageId === finalMsg.id ? " copied" : ""
+                          }`}
+                          onClick={() => void handleCopyMessage(finalMsg.id, finalContent)}
+                          aria-label={
+                            copiedMessageId === finalMsg.id
+                              ? "Copied message"
+                              : "Copy message"
+                          }
+                          title="Copy message markdown"
+                        >
+                          {copiedMessageId === finalMsg.id ? (
+                            <CheckIcon size={13} />
+                          ) : (
+                            <CopyIcon size={13} />
+                          )}
+                          <span>{copiedMessageId === finalMsg.id ? "Copied" : "Copy"}</span>
+                        </button>
+                      </div>
+                    )}
+                  </article>
+                );
+              })}
+
+              {isStreaming && !hasLiveAssistantTurn && (
+                <article
+                  className="pi-message-row assistant pi-message-row--pending"
+                  aria-busy="true"
+                >
+                  <div className="pi-message-bubble assistant">
+                    <LiveWorkingHeader startedAtMs={activeTurnStartedAtMs} />
+                  </div>
+                </article>
+              )}
+            </>
+          )}
+
+          {bashRunning && (
+            <article className="pi-message-row system" role="status" aria-live="polite">
+              <div className="pi-message-header">
+                <span className="pi-role-avatar system" aria-hidden="true">
+                  <TerminalIcon size={12} />
+                </span>
+                <span className="pi-message-role">Shell</span>
+                <span className="pi-message-time">Running...</span>
+              </div>
+              <div className="pi-message-bubble system">
+                <FoldedTerminalOutput
+                  text={bashOutput || "Running shell command..."}
+                  streaming
+                  onExternalLinkError={onExternalLinkError}
+                />
+              </div>
+            </article>
+          )}
+
+          {orphanSubagents.length > 0 && (
+            <section className="pi-subagent-list" aria-label="Delegated subagents">
+              {orphanSubagents.map((task) => (
+                <InlineSubagentCard
+                  key={task.taskId}
+                  task={task}
+                  onOpenTab={onOpenSubagentTab}
+                  onExternalLinkError={onExternalLinkError}
+                />
+              ))}
+            </section>
+          )}
+
+          <div ref={bottomRef} />
+        </div>
+      </div>
+
+      {canRedoRevert && (
+        <div className="pi-redo-revert-banner" role="status" aria-live="polite">
+          <span className="pi-redo-revert-text">
+            <RevertArrowIcon size={14} />
+            <span>
+              {lastRevertedFiles.length > 0
+                ? `Code reverted (${lastRevertedFiles.length} ${
+                    lastRevertedFiles.length === 1 ? "file" : "files"
+                  })`
+                : "Code reverted"}
+            </span>
+          </span>
+          {onRedoRevert && (
+            <button
+              type="button"
+              className="pi-redo-revert-btn"
+              onClick={onRedoRevert}
+            >
+              Undo revert
+            </button>
+          )}
+        </div>
+      )}
+
+      {isCompacting && (
+        <div className="pi-compaction-pill" role="status" aria-live="polite">
+          <span className="pi-compaction-dot" aria-hidden="true" />
+          <span>Compacting conversation context...</span>
+        </div>
+      )}
+
+      {retryBanner && (
+        <div className="pi-retry-banner" role="status">
+          <span className="pi-retry-banner-text">
+            <AlertIcon size={15} />
+            <span>
+              Auto-retrying request (attempt {retryBanner.attempt} of {retryBanner.maxAttempts},{" "}
+              {Math.ceil(retryBanner.delayMs / 1000)}s backoff)...
+            </span>
+          </span>
+          <button type="button" className="md3-btn-outlined" onClick={onAbortRetry}>
+            Abort retry
+          </button>
+        </div>
+      )}
+    </div>
+    </WorkspacePathContext.Provider>
+  );
+}
