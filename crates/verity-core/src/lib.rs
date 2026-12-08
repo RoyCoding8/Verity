@@ -4,6 +4,7 @@ pub mod background;
 pub mod check_policy;
 pub mod delegation;
 pub mod extension_ui_core;
+pub mod git_parse;
 pub mod hygiene;
 pub mod sha256;
 pub mod types;
@@ -18,6 +19,11 @@ pub use background::{
     BoundedWakeQueue, TaskRunState, WakeQueue, DEFAULT_WAKE_QUEUE_CAPACITY,
 };
 pub use delegation::{resolve_delegation_outcome, AbortSignal, ModeKind};
+pub use git_parse::{
+    decide_merge_action, is_regular_git_mode, normalize_branch_ref, parse_cat_file_batch,
+    parse_merge_tree_z, parse_porcelain_v2_branch, parse_raw_diff_z, GitPorcelainSummary,
+    MergeAction, MergeOutcome,
+};
 pub use types::{sha256_bytes, CommitOid, RelPath, SpecDigest, TaskId, TypeError, VerifierKind};
 pub use verdict::{
     can_approve_gate_core, classify_kani_core, classify_kani_report, CheckKind, CheckStatus,
