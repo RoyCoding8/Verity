@@ -262,3 +262,133 @@ pub fn is_legacy_checkpoint(entry_id: &str) -> bool {
     }
     true
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolved_session_id_rejects_empty_and_placeholders() {
+        for bad in [
+            "",
+            "   ",
+            "default-session",
+            " default-session ",
+            "session-new",
+            "session-revert",
+        ] {
+            assert_eq!(resolved_session_id(bad), None, "should reject {bad:?}");
+        }
+        assert_eq!(resolved_session_id("sess-1"), Some("sess-1"));
+        assert_eq!(resolved_session_id("  Parent  "), Some("Parent"));
+    }
+
+    #[test]
+    fn classify_restore_entry_matches_snapshot_policy() {
+        assert_eq!(
+            classify_restore_entry(RestoreDiffStatus::Added, false),
+            RestoreEntryAction::RemoveOnly
+        );
+        assert_eq!(
+            classify_restore_entry(RestoreDiffStatus::Added, true),
+            RestoreEntryAction::RemoveOnly
+        );
+        assert_eq!(
+            classify_restore_entry(RestoreDiffStatus::Modified, true),
+            RestoreEntryAction::RestoreOverwrite
+        );
+        assert_eq!(
+            classify_restore_entry(RestoreDiffStatus::TypeChanged, true),
+            RestoreEntryAction::RestoreOverwrite
+        );
+        assert_eq!(
+            classify_restore_entry(RestoreDiffStatus::Deleted, true),
+            RestoreEntryAction::RefuseIfPresent
+        );
+        assert_eq!(
+            classify_restore_entry(RestoreDiffStatus::Deleted, false),
+            RestoreEntryAction::RemoveOnly
+        );
+    }
+
+    #[test]
+    fn select_checkpoint_index_enforces_lineage_uniqueness_and_rejects_legacy() {
+        let lineage = ["sess-child", "sess-parent"];
+        let candidates = [
+            CheckpointCandidate {
+                session_id: "sess-other",
+                entry_id: "entry-1",
+                valid_tree_oid: true,
+            },
+            CheckpointCandidate {
+                session_id: "sess-parent",
+                entry_id: "entry-1",
+                valid_tree_oid: true,
+            },
+            CheckpointCandidate {
+                session_id: "sess-child",
+                entry_id: "turn-0",
+                valid_tree_oid: true,
+            },
+        ];
+        assert_eq!(
+            select_checkpoint_index(&candidates, &lineage, "entry-1"),
+            CheckpointMatch::Matched(1)
+        );
+        assert_eq!(
+            select_checkpoint_index(&candidates, &lineage, "turn-0"),
+            CheckpointMatch::None
+        );
+
+        let ambiguous = [
+            CheckpointCandidate {
+                session_id: "sess-child",
+                entry_id: "entry-2",
+                valid_tree_oid: true,
+            },
+            CheckpointCandidate {
+                session_id: "sess-parent",
+                entry_id: "entry-2",
+                valid_tree_oid: true,
+            },
+        ];
+        assert_eq!(
+            select_checkpoint_index(&ambiguous, &lineage, "entry-2"),
+            CheckpointMatch::Ambiguous
+        );
+    }
+
+    #[test]
+    fn collect_ancestors_handles_forward_and_backslashes() {
+        assert_eq!(collect_ancestors(""), Vec::<String>::new());
+        assert_eq!(collect_ancestors("file.txt"), Vec::<String>::new());
+        assert_eq!(collect_ancestors("a/b/c.txt"), vec!["a", "a/b"]);
+        assert_eq!(collect_ancestors("a\\b\\c.txt"), vec!["a", "a/b"]);
+        assert_eq!(collect_ancestors("a\\b/c\\d.rs"), vec!["a", "a/b", "a/b/c"]);
+    }
+
+    #[test]
+    fn paths_overlap_is_reflexive_symmetric_and_separator_invariant() {
+        assert!(!paths_overlap("", ""));
+        assert!(!paths_overlap("", "a"));
+        assert!(!paths_overlap("/", "a"));
+        assert!(!paths_overlap("a/b", "a/bc"));
+        assert!(!paths_overlap("a/b", "a/c"));
+
+        assert!(paths_overlap("a/b", "a/b"));
+        assert!(paths_overlap("a/b", "a\\b"));
+        assert!(paths_overlap("a/b", "a\\b\\c.txt"));
+        assert!(paths_overlap("a\\b\\c.txt", "a/b"));
+        assert!(paths_overlap("a", "a/b/c"));
+    }
+
+    #[test]
+    fn is_legacy_checkpoint_matches_only_turn_digits() {
+        assert!(is_legacy_checkpoint("turn-0"));
+        assert!(is_legacy_checkpoint("turn-123"));
+        assert!(!is_legacy_checkpoint("turn-"));
+        assert!(!is_legacy_checkpoint("turn-1a"));
+        assert!(!is_legacy_checkpoint("entry-1"));
+        assert!(!is_legacy_checkpoint(""));
+    }
+}
