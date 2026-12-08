@@ -1,6 +1,6 @@
 {
   "name": "verity",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "private": true,
   "license": "Apache-2.0",
   "description": "Verity: local-first desktop app and CLI for verified Pi coding-agent delegation",

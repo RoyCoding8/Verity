@@ -4235,7 +4235,7 @@ dependencies = [
 
 [[package]]
 name = "verity-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -4243,7 +4243,7 @@ dependencies = [
 
 [[package]]
 name = "verity-desktop"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "embed-resource",
  "reqwest 0.12.28",
@@ -4258,7 +4258,7 @@ dependencies = [
 
 [[package]]
 name = "verity-runtime"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "serde_json",
  "toml 0.8.2",
