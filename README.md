@@ -9,20 +9,18 @@
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-1558b0?style=flat-square" alt="Apache-2.0 License" /></a>
     <img src="https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-2f363d?style=flat-square" alt="Platforms: macOS, Linux, Windows" />
     <img src="https://img.shields.io/badge/stack-Rust%20%2B%20Tauri%20v2%20%2B%20React-1558b0?style=flat-square" alt="Rust + Tauri v2 + React" />
+    <a href="#verification"><img src="https://img.shields.io/badge/verified-Verus%20%C2%B7%20Kani%20%C2%B7%20TLA%2B-0e7490?style=flat-square" alt="Verified with Verus, Kani, and TLA+" /></a>
   </p>
   <p>
     <a href="#quick-start">Quick start</a> ·
     <a href="#delegation-modes">Delegation modes</a> ·
+    <a href="#verification">Verification</a> ·
     <a href="docs/cli-and-mcp.md">CLI &amp; MCP</a> ·
     <a href="SECURITY.md">Security</a>
   </p>
 </div>
 
 ---
-
-## Status
-
-Early development. Expect breaking changes until 1.0.
 
 ## How it works
 
@@ -87,6 +85,24 @@ cargo build --release -p verity-cli
 ```
 
 Install `verity` onto your `PATH` with `cargo install --path crates/verity-cli`. See [docs/cli-and-mcp.md](docs/cli-and-mcp.md) for subcommands, JSON request schemas, `verity mcp`, sidecar overrides, and adapter configuration.
+
+## Verification
+
+Verity verifies its own core decisions and protocols across four layers:
+
+| Layer | Scope | Source |
+| --- | --- | --- |
+| **Verus** | Unbounded `no_unwind` proofs for write scope, session transitions, delegation outcomes, approval gates, merge decisions, and restore policy | `crates/verity-core/src/` |
+| **Kani** | 22 bounded harnesses for path validation, JSON parsing, provider URLs, Kani export gating, background handoff, wake queues, and watchdogs | `formal/src/` |
+| **TLA+** | Reachability, induction, liveness, and native trace replay for approval, delegation cleanup, restore journals, and the desktop session protocol | `formal/tla/` |
+| **Native & UI suites** | Real Git worktrees, process-tree cancellation, shadow-Git restore, Tauri IPC, React store laws, Chromium isolation, and offline Pi extension tests | `crates/verity-runtime/tests/`, `desktop/` |
+
+## Documentation
+
+| Guide | Contents |
+| --- | --- |
+| [docs/cli-and-mcp.md](docs/cli-and-mcp.md) | CLI subcommands, `verity mcp`, `FailureKind` values, and test or formal adapters |
+| [SECURITY.md](SECURITY.md) | Threat model and vulnerability reporting process |
 
 ## License
 
