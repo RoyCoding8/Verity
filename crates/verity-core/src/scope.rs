@@ -165,3 +165,94 @@ pub fn check_scope(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{check_scope_core, ScopeViolationKind};
+
+    #[test]
+    fn scope_decision_smoke_cases() {
+        use ScopeViolationKind::*;
+        type Case<'a> = (
+            &'a str,
+            &'a [&'a str],
+            &'a [&'a str],
+            &'a [&'a str],
+            Result<(), ScopeViolationKind>,
+        );
+        let cases: &[Case<'_>] = &[
+            ("empty diff", &[], &["a/b"], &["a/b/s"], Err(EmptyDiff)),
+            ("exact allowed", &["a/b"], &["a/b"], &[], Ok(())),
+            (
+                "nested allowed",
+                &["a/b/c", "r/x"],
+                &["a/b", "r"],
+                &["a/b/s"],
+                Ok(()),
+            ),
+            (
+                "forbidden overrides allowed (exact)",
+                &["a/b/s"],
+                &["a/b"],
+                &["a/b/s"],
+                Err(ForbiddenPath { index: 0 }),
+            ),
+            (
+                "forbidden overrides allowed (nested)",
+                &["a/b/c", "a/b/s/x"],
+                &["a/b"],
+                &["a/b/s"],
+                Err(ForbiddenPath { index: 1 }),
+            ),
+            (
+                "forbidden precedes out-of-scope",
+                &["r"],
+                &["a/b"],
+                &["r"],
+                Err(ForbiddenPath { index: 0 }),
+            ),
+            (
+                "out-of-scope reports index",
+                &["a/b/c", "r"],
+                &["a/b"],
+                &[],
+                Err(OutsideWriteScope { index: 1 }),
+            ),
+            (
+                "empty write scope rejects path",
+                &["a/b"],
+                &[],
+                &[],
+                Err(OutsideWriteScope { index: 0 }),
+            ),
+            (
+                "component boundary blocks sibling allowed",
+                &["a/b_2/c"],
+                &["a/b"],
+                &[],
+                Err(OutsideWriteScope { index: 0 }),
+            ),
+            (
+                "component boundary skips sibling forbidden",
+                &["a/b_2/c"],
+                &["a/b_2"],
+                &["a/b"],
+                Ok(()),
+            ),
+            (
+                "empty prefix never matches",
+                &["a/b"],
+                &[""],
+                &[""],
+                Err(OutsideWriteScope { index: 0 }),
+            ),
+        ];
+        for &(name, changed, allowed, forbidden, expected) in cases {
+            assert_eq!(
+                check_scope_core(changed, allowed, forbidden),
+                expected,
+                "{name}"
+            );
+        }
+    }
+}
