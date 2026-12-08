@@ -1300,3 +1300,1112 @@ function removeExtensionDialog(state: PiWorkspaceState, dialogId: string): PiWor
     ...(buffersChanged ? { sessionBuffers: nextBuffers } : {}),
   };
 }
+
+export function applyPiEvent(state: PiWorkspaceState, event: PiUiEvent, nowMsArg?: number): PiWorkspaceState {
+  if (state.ignoreStaleTurnEvents && TURN_SCOPED_EVENTS.has(event.type)) return state;
+  const nowMs = resolveNowMs(nowMsArg);
+
+  switch (event.type) {
+    case "agent_start":
+    case "turn_start": {
+      const activeTurnStartedAtMs = state.activeTurnStartedAtMs ?? nowMs;
+      if (state.isStreaming && state.activeTurnStartedAtMs !== null) return state;
+      return {
+        ...state,
+        isStreaming: true,
+        activeTurnStartedAtMs,
+        pendingQueueCount: derivePendingQueueCount(true, state.pendingQueue, state.serverPendingQueueCount),
+      };
+    }
+
+    case "message_start": {
+      if (event.role === "custom" || event.role === "notice") {
+        return state;
+      }
+      const turnStart = state.activeTurnStartedAtMs ?? nowMs;
+      if (isNonAssistantMessageRole(event.role)) {
+        return state.isStreaming && state.activeTurnStartedAtMs !== null
+          ? state
+          : { ...state, isStreaming: true, activeTurnStartedAtMs: turnStart };
+      }
+      const lastUserIdx = findLastUserIndex(state.messages);
+      let id = event.message_id ?? nextClientId("stream");
+      const existingIdx = state.messages.findIndex((m) => m.id === id);
+      if (existingIdx >= 0) {
+        const existing = state.messages[existingIdx];
+        if (existing.role === "user") {
+          return state.isStreaming && state.activeTurnStartedAtMs !== null
+            ? state
+            : { ...state, isStreaming: true, activeTurnStartedAtMs: turnStart };
+        }
+        if (existing.turnEndedAtMs === undefined && existingIdx >= lastUserIdx) {
+          return {
+            ...state,
+            isStreaming: true,
+            activeTurnStartedAtMs: turnStart,
+            messages: state.messages.map((m, idx) =>
+              idx === existingIdx ? { ...m, streaming: true, turnStartedAtMs: m.turnStartedAtMs ?? turnStart } : m
+            ),
+          };
+        }
+        id = nextClientId("stream");
+      }
+      return {
+        ...state,
+        isStreaming: true,
+        activeTurnStartedAtMs: turnStart,
+        messages: [
+          ...state.messages,
+          {
+            id,
+            role: "assistant",
+            content: "",
+            timestamp: nowTimeLabel(),
+            streaming: true,
+            steps: [],
+            toolCalls: [],
+            turnStartedAtMs: turnStart,
+          },
+        ],
+      };
+    }
+
+    case "message_update": {
+      const delta = event.delta ?? "";
+      const thinkingDelta = event.thinking_delta ?? "";
+      const textEndContent = event.content ?? "";
+      const thinkingEndContent = event.thinking_content ?? "";
+      const thinkingPhase = event.thinking_phase ?? null;
+      const turnStart = state.activeTurnStartedAtMs ?? nowMs;
+
+      if (!delta && !thinkingDelta && !textEndContent && !thinkingEndContent && !thinkingPhase) {
+        return state.isStreaming && state.activeTurnStartedAtMs !== null
+          ? state
+          : { ...state, isStreaming: true, activeTurnStartedAtMs: turnStart };
+      }
+
+      const target = resolveAssistantTarget(state.messages, event.message_id);
+      if (target.kind === "user_message") return state;
+
+      const applyUpdateToSteps = (baseSteps: readonly PiTurnStep[]): readonly PiTurnStep[] => {
+        let steps = [...baseSteps];
+
+        if (thinkingPhase === "start" || thinkingDelta.length > 0) {
+          if (steps.length > 0) {
+            const last = steps[steps.length - 1];
+            if (last.kind === "text" && last.streaming) {
+              steps[steps.length - 1] = { ...last, streaming: false };
+            }
+          }
+          const last = steps[steps.length - 1];
+          if (last && last.kind === "thinking" && last.streaming) {
+            steps[steps.length - 1] = { ...last, text: last.text + thinkingDelta };
+          } else {
+            steps.push({
+              kind: "thinking",
+              id: nextClientId("step-think"),
+              text: thinkingDelta,
+              streaming: true,
+              startedAtMs: nowMs,
+            });
+          }
+        }
+
+        if (thinkingPhase === "end") {
+          let lastThinkIdx = -1;
+          for (let i = steps.length - 1; i >= 0; i -= 1) {
+            if (steps[i].kind === "thinking") {
+              lastThinkIdx = i;
+              break;
+            }
+          }
+          if (lastThinkIdx >= 0) {
+            const prev = steps[lastThinkIdx] as Extract<PiTurnStep, { kind: "thinking" }>;
+            steps[lastThinkIdx] = {
+              ...prev,
+              text: prev.text || thinkingEndContent,
+              streaming: false,
+              durationMs:
+                prev.startedAtMs !== undefined
+                  ? Math.max(0, nowMs - prev.startedAtMs)
+                  : prev.durationMs,
+            };
+          } else if (thinkingEndContent) {
+            steps.push({
+              kind: "thinking",
+              id: nextClientId("step-think"),
+              text: thinkingEndContent,
+              streaming: false,
+              startedAtMs: nowMs,
+              durationMs: 0,
+            });
+          }
+        }
+
+        if (delta.length > 0) {
+          steps = steps.map((step): PiTurnStep => {
+            if (step.kind === "thinking" && step.streaming) {
+              return {
+                ...step,
+                streaming: false,
+                durationMs:
+                  step.startedAtMs !== undefined
+                    ? Math.max(0, nowMs - step.startedAtMs)
+                    : step.durationMs,
+              };
+            }
+            return step;
+          });
+          const last = steps[steps.length - 1];
+          if (last && last.kind === "text") {
+            steps[steps.length - 1] = { ...last, text: last.text + delta, streaming: true };
+          } else {
+            steps.push({
+              kind: "text",
+              id: nextClientId("step-text"),
+              text: delta,
+              streaming: true,
+            });
+          }
+        } else if (textEndContent.length > 0) {
+          const last = steps[steps.length - 1];
+          if (last && last.kind === "text") {
+            steps[steps.length - 1] = {
+              ...last,
+              text: last.text || textEndContent,
+              streaming: false,
+            };
+          } else if (!steps.some((s) => s.kind === "text" && s.text.length > 0)) {
+            steps.push({
+              kind: "text",
+              id: nextClientId("step-text"),
+              text: textEndContent,
+              streaming: false,
+            });
+          }
+        }
+
+        return steps;
+      };
+
+      if (target.kind === "found") {
+        const messages = state.messages.map((m, idx) => {
+          if (idx !== target.index) return m;
+          const nextSteps = applyUpdateToSteps(ensureMessageSteps(m));
+          const updated = withSteps(m, nextSteps);
+          let nextThinkingStreaming = m.thinkingStreaming;
+          let nextThinkingStartedAtMs = m.thinkingStartedAtMs;
+          let nextThinkingDurationMs = m.thinkingDurationMs;
+          if (thinkingPhase === "start" || thinkingDelta.length > 0) {
+            nextThinkingStreaming = true;
+            nextThinkingStartedAtMs = m.thinkingStartedAtMs ?? nowMs;
+          }
+          if (thinkingPhase === "end" || (delta.length > 0 && (nextThinkingStreaming === true || m.thinkingStreaming === true))) {
+            nextThinkingStreaming = false;
+            if (nextThinkingStartedAtMs !== undefined) {
+              nextThinkingDurationMs = Math.max(0, nowMs - nextThinkingStartedAtMs);
+            }
+          }
+          return {
+            ...updated,
+            thinkingStreaming: nextThinkingStreaming,
+            thinkingStartedAtMs: nextThinkingStartedAtMs,
+            thinkingDurationMs: nextThinkingDurationMs,
+            streaming: true,
+            turnStartedAtMs: m.turnStartedAtMs ?? turnStart,
+          };
+        });
+        return { ...state, isStreaming: true, activeTurnStartedAtMs: turnStart, messages };
+      }
+
+      const startsThinking = thinkingPhase === "start" || thinkingDelta.length > 0;
+      const endsThinking = thinkingPhase === "end" || (delta.length > 0 && startsThinking);
+      const thinkingStartedAtMs = startsThinking ? nowMs : undefined;
+      const initialSteps = applyUpdateToSteps([]);
+      const derived = deriveFieldsFromSteps(initialSteps);
+      return {
+        ...state,
+        isStreaming: true,
+        activeTurnStartedAtMs: turnStart,
+        messages: [
+          ...state.messages,
+          {
+            id: allocateUniqueMessageId(state.messages, event.message_id, "stream"),
+            role: "assistant",
+            content: derived.content,
+            thinking: derived.thinking,
+            thinkingStartedAtMs,
+            thinkingDurationMs:
+              endsThinking && thinkingStartedAtMs !== undefined
+                ? Math.max(0, nowMs - thinkingStartedAtMs)
+                : undefined,
+            thinkingStreaming: endsThinking ? false : startsThinking ? true : undefined,
+            timestamp: nowTimeLabel(),
+            streaming: true,
+            steps: initialSteps,
+            toolCalls: derived.toolCalls,
+            turnStartedAtMs: turnStart,
+          },
+        ],
+      };
+    }
+
+    case "message_end": {
+      if (event.role === "user") {
+        const userText = (event.text ?? "").trim();
+        const incomingId = event.message_id;
+        if (incomingId && state.messages.some((m) => m.id === incomingId)) {
+          return state;
+        }
+
+        const lastUserIdx = findLastUserIndex(state.messages);
+        const hasAssistantAfterLastUser =
+          lastUserIdx >= 0 && state.messages.slice(lastUserIdx + 1).some((m) => m.role === "assistant");
+        if (lastUserIdx >= 0 && !hasAssistantAfterLastUser) {
+          const lastUser = state.messages[lastUserIdx];
+          const lastUserText = lastUser.content.trim();
+          const isOptimistic = lastUser.id.startsWith("local-");
+          const isExactMatch = userText.length > 0 && lastUserText === userText;
+          const isImageOnlyMatch =
+            userText.length === 0 && lastUserText.length === 0 && Boolean(lastUser.attachments?.length);
+          const isExpandedTemplateMatch =
+            isOptimistic && userText.length > 0 && (lastUserText.startsWith("/") || lastUserText.startsWith("$"));
+          if (isOptimistic && (isExactMatch || isImageOnlyMatch || isExpandedTemplateMatch)) {
+            const confirmedId = incomingId ?? lastUser.id.replace(/^local-/, "confirmed-");
+            return {
+              ...state,
+              messages: state.messages.map((m, idx) =>
+                idx === lastUserIdx ? { ...m, id: confirmedId } : m
+              ),
+            };
+          }
+        }
+
+        const eventAttachments =
+          event.attachments && event.attachments.length > 0 ? event.attachments : undefined;
+
+        const deliveredImages = state.deliveredImageQueue ?? [];
+        if (userText.length === 0 && deliveredImages.length > 0) {
+          const [promoted, ...restDelivered] = deliveredImages;
+          const startsNewTurn = promoted.kind === "followUp" || state.isStreaming;
+          const priorMessages = startsNewTurn
+            ? finalizeActiveTurnMessages(state.messages, nowMs, state.activeTurnStartedAtMs, { stampTurnEnd: true })
+            : state.messages;
+          return {
+            ...state,
+            deliveredImageQueue: restDelivered,
+            activeTurnStartedAtMs: startsNewTurn ? nowMs : state.activeTurnStartedAtMs,
+            messages: [
+              ...priorMessages,
+              {
+                id: incomingId ?? promoted.id,
+                role: "user",
+                content: "",
+                attachments: eventAttachments ?? promoted.attachments,
+                timestamp: nowTimeLabel(),
+              },
+            ],
+          };
+        }
+
+        let queueIdx = state.pendingQueue.findIndex((item) => {
+          const itemText = item.text.trim();
+          if (userText.length > 0) return itemText === userText;
+          return itemText.length === 0 && Boolean(item.attachments?.length);
+        });
+        if (queueIdx < 0 && userText.length > 0) {
+          queueIdx = state.pendingQueue.findIndex((item) => {
+            const itemText = item.text.trim();
+            return itemText.startsWith("/") || itemText.startsWith("$");
+          });
+        }
+        if (queueIdx >= 0) {
+          const promoted = state.pendingQueue[queueIdx];
+          const nextQueue = state.pendingQueue.filter((_, idx) => idx !== queueIdx);
+          const nextServerCount = Math.max(0, state.serverPendingQueueCount - 1);
+          const startsNewTurn = promoted.kind === "followUp" || state.isStreaming;
+          const priorMessages = startsNewTurn
+            ? finalizeActiveTurnMessages(state.messages, nowMs, state.activeTurnStartedAtMs, { stampTurnEnd: true })
+            : state.messages;
+          const promotedText = promoted.text.trim();
+          return {
+            ...state,
+            pendingQueue: nextQueue,
+            serverPendingQueueCount: nextServerCount,
+            pendingQueueCount: derivePendingQueueCount(state.isStreaming, nextQueue, nextServerCount),
+            activeTurnStartedAtMs: startsNewTurn ? nowMs : state.activeTurnStartedAtMs,
+            messages: [
+              ...priorMessages,
+              {
+                id: incomingId ?? promoted.id,
+                role: "user",
+                content: promotedText || userText,
+                attachments: eventAttachments ?? promoted.attachments,
+                timestamp: nowTimeLabel(),
+              },
+            ],
+          };
+        }
+
+        if (!userText && !eventAttachments) return state;
+
+        if (lastUserIdx >= 0 && !hasAssistantAfterLastUser) {
+          const prevUser = state.messages[lastUserIdx];
+          if (userText.length > 0 && prevUser.content.trim() === userText) {
+            return state;
+          }
+          if (
+            userText.length === 0 &&
+            eventAttachments &&
+            prevUser.content.trim().length === 0 &&
+            prevUser.attachments?.length === eventAttachments.length &&
+            prevUser.attachments[0]?.base64_data === eventAttachments[0]?.base64_data
+          ) {
+            return state;
+          }
+        }
+
+        const priorMessages = state.isStreaming
+          ? finalizeActiveTurnMessages(state.messages, nowMs, state.activeTurnStartedAtMs, { stampTurnEnd: true })
+          : state.messages;
+        return {
+          ...state,
+          activeTurnStartedAtMs: state.isStreaming ? nowMs : state.activeTurnStartedAtMs,
+          messages: [
+            ...priorMessages,
+            {
+              id: incomingId ?? nextClientId("user"),
+              role: "user",
+              content: userText,
+              ...(eventAttachments ? { attachments: eventAttachments } : {}),
+              timestamp: nowTimeLabel(),
+            },
+          ],
+        };
+      }
+
+      if (event.role === "custom" || event.role === "notice") {
+        const noticeText = (event.text ?? "").trim();
+        if (!noticeText) return state;
+        const incomingId = event.message_id;
+        if (incomingId && state.messages.some((m) => m.id === incomingId)) {
+          return state;
+        }
+        return {
+          ...state,
+          messages: [
+            ...state.messages,
+            {
+              id: incomingId ?? nextClientId("notice"),
+              role: "notice",
+              customType: event.custom_type ?? undefined,
+              ...(event.details ? { noticeDetails: event.details } : {}),
+              content: noticeText,
+              timestamp: nowTimeLabel(),
+            },
+          ],
+        };
+      }
+
+      if (isNonAssistantMessageRole(event.role)) return state;
+      const finalText = event.text ?? null;
+      const finalThinking = event.thinking ?? null;
+      const stopReason = event.stop_reason ?? null;
+      const errorMessage = event.error_message ?? null;
+      const isTerminalStop = stopReason !== null && TERMINAL_ASSISTANT_STOP_REASONS.has(stopReason);
+      const hasError = stopReason === "error" || Boolean(errorMessage?.trim());
+      const target = resolveAssistantTarget(state.messages, event.message_id);
+      if (target.kind === "user_message") return state;
+
+      if (target.kind === "found") {
+        const updatedMessages = state.messages.map((m, idx) => {
+          if (idx !== target.index) {
+            return isTerminalStop ? finalizeMessageThinking(m, nowMs, true) : m;
+          }
+          const finalized = finalizeMessageThinking(m, nowMs, isTerminalStop);
+          let nextSteps = ensureMessageSteps(finalized);
+          if (!finalized.thinking && finalThinking) {
+            nextSteps = [
+              {
+                kind: "thinking",
+                id: nextClientId("step-think"),
+                text: finalThinking,
+                streaming: false,
+              },
+              ...nextSteps,
+            ];
+          }
+          if (!finalized.content && finalText) {
+            nextSteps = [
+              ...nextSteps,
+              {
+                kind: "text",
+                id: nextClientId("step-text"),
+                text: finalText,
+                streaming: false,
+              },
+            ];
+          }
+          const hydrated = withSteps(finalized, nextSteps);
+          return {
+            ...hydrated,
+            streaming: false,
+            thinkingStreaming: false,
+            stopReason: hasError ? (stopReason ?? m.stopReason) : (stopReason ?? null),
+            errorMessage: hasError ? (errorMessage ?? m.errorMessage) : null,
+          };
+        });
+        const messages = !hasError ? clearTransientTurnErrors(updatedMessages) : updatedMessages;
+        return { ...state, messages, liveTools: [] };
+      }
+
+      if (!finalText && !finalThinking && !hasError) {
+        return isTerminalStop
+          ? { ...state, liveTools: [], messages: state.messages.map((m) => finalizeMessageThinking(m, nowMs, true)) }
+          : state;
+      }
+
+      const hydratedSteps: PiTurnStep[] = [];
+      if (finalThinking) {
+        hydratedSteps.push({
+          kind: "thinking",
+          id: nextClientId("step-think"),
+          text: finalThinking,
+          streaming: false,
+        });
+      }
+      if (finalText) {
+        hydratedSteps.push({
+          kind: "text",
+          id: nextClientId("step-text"),
+          text: finalText,
+          streaming: false,
+        });
+      }
+      const turnStart = state.activeTurnStartedAtMs ?? nowMs;
+      const finalizedBase = isTerminalStop
+        ? state.messages.map((m) => finalizeMessageThinking(m, nowMs, true))
+        : state.messages;
+      const baseMessages = !hasError ? clearTransientTurnErrors(finalizedBase) : finalizedBase;
+      return {
+        ...state,
+        liveTools: [],
+        messages: [
+          ...baseMessages,
+          {
+            id: allocateUniqueMessageId(baseMessages, event.message_id, "stream"),
+            role: "assistant",
+            content: finalText ?? "",
+            thinking: finalThinking ?? undefined,
+            thinkingStreaming: false,
+            timestamp: nowTimeLabel(),
+            streaming: false,
+            stopReason,
+            errorMessage,
+            steps: hydratedSteps,
+            toolCalls: [],
+            turnStartedAtMs: turnStart,
+          },
+        ],
+      };
+    }
+
+    case "tool_execution_start": {
+      const id = event.tool_call_id ?? nextClientId("tool");
+      const command = event.command?.trim() || undefined;
+      const argsSummary = event.args_summary?.trim() || undefined;
+      const nextTool: PiToolCallState = {
+        id,
+        name: event.tool_name ?? "tool",
+        status: "running",
+        ...(command !== undefined ? { command } : {}),
+        ...(argsSummary !== undefined ? { argsSummary, detail: argsSummary } : {}),
+      };
+      return updateToolCall(state, id, () => false, (prev) => ({
+        ...prev,
+        ...nextTool,
+        command: command ?? prev.command,
+        argsSummary: argsSummary ?? prev.argsSummary,
+      }), nowMs, {
+        createIfMissing: nextTool,
+        markStreaming: true,
+      });
+    }
+
+    case "tool_execution_update": {
+      const partial = event.partial_output;
+      if (partial === null) return state;
+      const detail = extractToolDetailLine(partial);
+      const evCommand = event.command?.trim() || undefined;
+      const evArgsSummary = event.args_summary?.trim() || undefined;
+      return updateToolCall(
+        state,
+        event.tool_call_id,
+        (t) => (event.tool_name ? t.name === event.tool_name : true) && t.status === "running",
+        (t) => ({
+          ...t,
+          command: t.command ?? evCommand,
+          argsSummary: t.argsSummary ?? evArgsSummary,
+          partialOutput: partial,
+          detail: t.command || t.argsSummary ? (t.detail ?? detail) : (detail ?? t.detail),
+        }),
+        nowMs,
+        {
+          createIfMissing: event.tool_call_id
+            ? {
+                id: event.tool_call_id,
+                name: event.tool_name ?? "tool",
+                status: "running",
+                ...(evCommand !== undefined ? { command: evCommand } : {}),
+                ...(evArgsSummary !== undefined ? { argsSummary: evArgsSummary } : {}),
+                detail,
+                partialOutput: partial,
+              }
+            : undefined,
+          markStreaming: true,
+        }
+      );
+    }
+
+    case "tool_execution_end": {
+      const nextStatus: PiToolCallState["status"] = event.is_error ? "error" : "done";
+      const endResult = event.result ?? null;
+      const endDetail = endResult !== null ? extractToolDetailLine(endResult) : undefined;
+      const evCommand = event.command?.trim() || undefined;
+      const evArgsSummary = event.args_summary?.trim() || undefined;
+      const evExitCode = typeof event.exit_code === "number" && Number.isFinite(event.exit_code) ? event.exit_code : undefined;
+      return updateToolCall(
+        state,
+        event.tool_call_id,
+        (t) => t.name === event.tool_name && t.status === "running",
+        (t) => ({
+          ...t,
+          status: nextStatus,
+          command: t.command ?? evCommand,
+          argsSummary: t.argsSummary ?? evArgsSummary,
+          exitCode: evExitCode ?? t.exitCode,
+          partialOutput:
+            endResult !== null && endResult.trim().length > 0
+              ? endResult
+              : (t.partialOutput ?? (endResult ?? undefined)),
+          detail: t.command || t.argsSummary ? (t.detail ?? endDetail) : (endDetail ?? t.detail),
+        }),
+        nowMs
+      );
+    }
+
+    case "queue_update": {
+      if (!state.isStreaming) {
+        return {
+          ...state,
+          pendingQueue: [],
+          serverPendingQueueCount: 0,
+          pendingQueueCount: 0,
+        };
+      }
+      if (event.steering !== undefined || event.follow_up !== undefined) {
+        const reconciled = reconcilePendingQueue(
+          state.pendingQueue,
+          event.steering,
+          event.follow_up,
+          nowMs,
+          event.pending_count
+        );
+        const removedImageOnly = extractRemovedImageOnlyItems(state.pendingQueue, reconciled);
+        const nextDeliveredImages =
+          removedImageOnly.length > 0
+            ? [...(state.deliveredImageQueue ?? []), ...removedImageOnly].slice(-4)
+            : state.deliveredImageQueue;
+        const serverCount = Math.max(reconciled.length, Math.max(0, event.pending_count ?? 0));
+        return {
+          ...state,
+          pendingQueue: reconciled,
+          deliveredImageQueue: nextDeliveredImages,
+          serverPendingQueueCount: serverCount,
+          pendingQueueCount: derivePendingQueueCount(true, reconciled, serverCount),
+        };
+      }
+      const serverCount = Math.max(0, event.pending_count ?? 0);
+      const nextQueue = serverCount === 0 ? [] : state.pendingQueue;
+      const removedImageOnly = extractRemovedImageOnlyItems(state.pendingQueue, nextQueue);
+      const nextDeliveredImages =
+        removedImageOnly.length > 0
+          ? [...(state.deliveredImageQueue ?? []), ...removedImageOnly].slice(-4)
+          : state.deliveredImageQueue;
+      return {
+        ...state,
+        pendingQueue: nextQueue,
+        deliveredImageQueue: nextDeliveredImages,
+        serverPendingQueueCount: serverCount,
+        pendingQueueCount: derivePendingQueueCount(true, nextQueue, serverCount),
+      };
+    }
+
+    case "auto_retry_start":
+      return {
+        ...state,
+        isStreaming: true,
+        activeTurnStartedAtMs: state.activeTurnStartedAtMs ?? nowMs,
+        retryBanner: {
+          attempt: event.attempt ?? 1,
+          maxAttempts: event.max_attempts ?? 3,
+          delayMs: event.delay_ms ?? 2000,
+          errorMessage: event.error_message ?? null,
+        },
+      };
+
+    case "auto_retry_end": {
+      if (event.success !== false) {
+        return {
+          ...state,
+          retryBanner: null,
+          messages: clearTransientTurnErrors(state.messages),
+        };
+      }
+      const finalError = event.final_error?.trim() || "Auto-retry failed.";
+      return {
+        ...state,
+        retryBanner: null,
+        liveTools: [],
+        messages: attachErrorToActiveTurn(
+          state.messages,
+          state.isStreaming,
+          finalError,
+          nowMs,
+          state.activeTurnStartedAtMs
+        ),
+        extensionSnackbars: pushSnackbarState(state, { id: nextClientId("sb"), message: finalError, tone: "error" }),
+      };
+    }
+
+    case "error": {
+      const errMessage = event.message.trim() || "Unknown runtime error.";
+      return {
+        ...state,
+        isStreaming: false,
+        pendingQueue: [],
+        serverPendingQueueCount: 0,
+        pendingQueueCount: 0,
+        activeTurnStartedAtMs: null,
+        retryBanner: null,
+        liveTools: [],
+        messages: attachErrorToActiveTurn(
+          state.messages,
+          state.isStreaming,
+          errMessage,
+          nowMs,
+          state.activeTurnStartedAtMs
+        ),
+        extensionSnackbars: pushSnackbarState(state, { id: nextClientId("sb"), message: errMessage, tone: "error" }),
+      };
+    }
+
+    case "process_exited": {
+      const tail = event.stderr_tail?.trim();
+      const exitLabel = event.exit_code !== null ? `code ${event.exit_code}` : "unknown code";
+      const errMessage = tail
+        ? `Pi process exited (${exitLabel}): ${tail}`
+        : `Pi process exited unexpectedly (${exitLabel}).`;
+      return {
+        ...state,
+        connectionState: "disconnected",
+        isStreaming: false,
+        isCompacting: false,
+        retryBanner: null,
+        pendingQueue: [],
+        serverPendingQueueCount: 0,
+        pendingQueueCount: 0,
+        activeTurnStartedAtMs: null,
+        liveTools: [],
+        messages: attachErrorToActiveTurn(
+          state.messages,
+          state.isStreaming,
+          errMessage,
+          nowMs,
+          state.activeTurnStartedAtMs
+        ),
+        extensionDialogs: [],
+        extensionSnackbars: pushSnackbarState(state, { id: nextClientId("sb"), message: errMessage, tone: "error" }),
+      };
+    }
+
+    case "delegations_changed":
+    case "turn_end":
+      return state;
+
+    case "agent_settled":
+      return {
+        ...state,
+        isStreaming: false,
+        liveTools: [],
+        retryBanner: null,
+        pendingQueue: [],
+        deliveredImageQueue: [],
+        serverPendingQueueCount: 0,
+        pendingQueueCount: 0,
+        activeTurnStartedAtMs: null,
+        sessionStats: null,
+        messages: finalizeActiveTurnMessages(state.messages, nowMs, state.activeTurnStartedAtMs, {
+          stampTurnEnd: true,
+        }).filter(isNonEmptyAssistantMessage),
+      };
+
+    case "extension_ui_request": {
+      if (state.extensionDialogs.some((d) => d.id === event.id)) return state;
+      const description = event.description ?? event.message ?? undefined;
+      const deadlineMs =
+        typeof event.deadline_ms === "number" && Number.isFinite(event.deadline_ms)
+          ? event.deadline_ms
+          : typeof event.timeout_ms === "number" && Number.isFinite(event.timeout_ms)
+            ? (nowMsArg !== undefined ? nowMs : Date.now()) + event.timeout_ms
+            : null;
+      return {
+        ...state,
+        extensionDialogs: [
+          ...state.extensionDialogs,
+          {
+            id: event.id,
+            kind: event.kind,
+            title: event.title ?? "Extension prompt",
+            ...(description !== undefined ? { description } : {}),
+            ...(event.placeholder !== undefined ? { placeholder: event.placeholder } : {}),
+            ...(event.prefill !== undefined ? { prefill: event.prefill } : {}),
+            options: event.options,
+            timeoutMs: event.timeout_ms,
+            deadlineMs,
+          },
+        ],
+      };
+    }
+
+    case "extension_ui_closed":
+      return removeExtensionDialog(state, event.id);
+
+    case "extension_snackbar":
+      return {
+        ...state,
+        extensionSnackbars: pushSnackbarState(state, { id: event.id, message: event.message, tone: event.tone }),
+      };
+
+    case "extension_widget": {
+      if (event.dismissed) {
+        return { ...state, extensionWidgets: state.extensionWidgets.filter((w) => w.id !== event.id) };
+      }
+      const widget: ExtensionWidget = { id: event.id, title: event.title, body: event.body, lines: event.body.split(/\r?\n/) };
+      return { ...state, extensionWidgets: upsertWidgetState(state, widget) };
+    }
+
+    case "compaction_start":
+      return { ...state, isCompacting: true };
+
+    case "compaction_end": {
+      const errText = event.error_message?.trim();
+      if (!errText) return { ...state, isCompacting: false };
+      return {
+        ...state,
+        isCompacting: false,
+        extensionToasts: pushToastState(state, { id: nextClientId("toast"), message: errText, notifyType: "error", timestamp: nowTimeLabel() }),
+      };
+    }
+
+    case "bash_execution_update":
+      return { ...state, bashRunning: !event.done, bashOutput: event.chunk ? state.bashOutput + event.chunk : state.bashOutput };
+
+    case "session_info_changed": {
+      const nextName = event.name?.trim();
+      const targetId = event.session_id ?? state.activeSessionId;
+      if (!nextName || !targetId) return state;
+      return {
+        ...state,
+        sessions: state.sessions.map((s) => (s.id === targetId ? { ...s, name: nextName } : s)),
+        openTabs: renameMainTab(state.openTabs, targetId, nextName),
+      };
+    }
+
+    case "thinking_level_changed":
+      return { ...state, thinkingLevel: event.level, thinkingLevels: normalizeThinkingLevels(state.thinkingLevels, event.level) };
+
+    case "extension_ui_effect": {
+      const { method } = event;
+      if (method === "notify") {
+        const message = (event.message ?? event.text ?? "").trim();
+        if (!message) return state;
+        const rawType = (event.notifyType ?? "info").toLowerCase();
+        const notifyType: ExtensionToastItem["notifyType"] =
+          rawType === "error" ? "error" : rawType === "warning" || rawType === "warn" ? "warning" : "info";
+        return {
+          ...state,
+          extensionToasts: pushToastState(state, { id: nextClientId("toast"), message, notifyType, timestamp: nowTimeLabel() }),
+        };
+      }
+      if (method === "setStatus" || method === "set_status") {
+        const key = (event.statusKey ?? "").trim();
+        if (!key) return state;
+        const nextStatus = { ...state.extensionStatus };
+        if (!event.statusText?.trim()) delete nextStatus[key];
+        else nextStatus[key] = event.statusText;
+        return { ...state, extensionStatus: nextStatus };
+      }
+      if (method === "setWidget" || method === "set_widget") {
+        const key = (event.widgetKey ?? "").trim();
+        if (!key) return state;
+        const lines = event.widgetLines;
+        if (!lines || lines.length === 0) {
+          return { ...state, extensionWidgets: state.extensionWidgets.filter((w) => w.id !== key) };
+        }
+        const copiedLines = [...lines];
+        const widget: ExtensionWidget = { id: key, title: event.title?.trim() || key, body: copiedLines.join("\n"), lines: copiedLines };
+        return { ...state, extensionWidgets: upsertWidgetState(state, widget) };
+      }
+      if (method === "set_title" || method === "setTitle") {
+        return { ...state, extensionTitle: event.title?.trim() || null };
+      }
+      if (method === "set_editor_text" || method === "setEditorText") {
+        return { ...state, editorPrefillText: event.text ?? event.message ?? "" };
+      }
+      if (
+        (method === "close_dialog" || method === "closeDialog" || method === "cancel_dialog" || method === "cancelDialog") &&
+        event.requestId
+      ) {
+        return removeExtensionDialog(state, event.requestId);
+      }
+      return state;
+    }
+
+    default: {
+      const _exhaustive: never = event;
+      return _exhaustive;
+    }
+  }
+}
+
+function upsertMainTab(
+  openTabs: readonly WorkspaceTab[],
+  sessionId: string,
+  title?: string
+): readonly WorkspaceTab[] {
+  if (!sessionId) return openTabs;
+  const resolvedTitle = displaySessionName(title);
+  const existingIdx = openTabs.findIndex(
+    (tab) => tab.kind === "main" && tab.sessionId === sessionId
+  );
+  if (existingIdx >= 0) {
+    const existing = openTabs[existingIdx];
+    if (existing.title === resolvedTitle) return openTabs;
+    return openTabs.map((tab, idx) =>
+      idx === existingIdx ? { kind: "main", sessionId, title: resolvedTitle } : tab
+    );
+  }
+  return [{ kind: "main", sessionId, title: resolvedTitle }, ...openTabs];
+}
+
+function renameMainTab(
+  openTabs: readonly WorkspaceTab[],
+  sessionId: string,
+  title?: string
+): readonly WorkspaceTab[] {
+  const resolvedTitle = (title ?? "").trim();
+  if (!sessionId || !resolvedTitle) return openTabs;
+  return openTabs.map((tab) =>
+    tab.kind === "main" && tab.sessionId === sessionId
+      ? { ...tab, title: resolvedTitle }
+      : tab
+  );
+}
+
+function resetWorkspaceEffects() {
+  return {
+    extensionDialogs: [],
+    extensionTitle: null,
+    extensionWidgets: [],
+    extensionStatus: {},
+    sessionStats: null,
+    bashRunning: false,
+    bashOutput: "",
+    modal: { kind: "none" } satisfies ActiveModal,
+  };
+}
+
+function syncStreamingSessionIds(
+  ids: readonly string[],
+  sessionId: string,
+  isStreaming: boolean
+): readonly string[] {
+  if (!sessionId) return ids;
+  const has = ids.includes(sessionId);
+  if (isStreaming) return has ? ids : [...ids, sessionId];
+  return has ? ids.filter((id) => id !== sessionId) : ids;
+}
+
+const EMPTY_SESSION_BUFFER: SessionBuffer = {
+  messages: [],
+  isStreaming: false,
+  isCompacting: false,
+  liveTools: [],
+  retryBanner: null,
+  pendingQueue: [],
+  serverPendingQueueCount: 0,
+  pendingQueueCount: 0,
+  activeTurnStartedAtMs: null,
+  extensionDialogs: [],
+  extensionWidgets: [],
+  extensionStatus: {},
+  canRedoRevert: false,
+  lastRevertedFiles: [],
+  draft: "",
+  attachments: [],
+};
+
+function snapshotActiveSession(state: PiWorkspaceState): {
+  readonly sessionBuffers: Readonly<Record<string, SessionBuffer>>;
+  readonly streamingSessionIds: readonly string[];
+} {
+  if (!state.activeSessionId) {
+    return {
+      sessionBuffers: state.sessionBuffers,
+      streamingSessionIds: state.streamingSessionIds,
+    };
+  }
+  return {
+    sessionBuffers: {
+      ...state.sessionBuffers,
+      [state.activeSessionId]: {
+        messages: state.messages,
+        isStreaming: state.isStreaming,
+        isCompacting: state.isCompacting,
+        liveTools: state.liveTools,
+        retryBanner: state.retryBanner,
+        pendingQueue: state.pendingQueue,
+        serverPendingQueueCount: state.serverPendingQueueCount,
+        pendingQueueCount: state.pendingQueueCount,
+        activeTurnStartedAtMs: state.activeTurnStartedAtMs,
+        extensionDialogs: state.extensionDialogs,
+        extensionWidgets: state.extensionWidgets,
+        extensionStatus: state.extensionStatus,
+        canRedoRevert: state.canRedoRevert,
+        lastRevertedFiles: state.lastRevertedFiles,
+        draft: state.draft,
+        attachments: state.attachments,
+      },
+    },
+    streamingSessionIds: syncStreamingSessionIds(
+      state.streamingSessionIds,
+      state.activeSessionId,
+      state.isStreaming
+    ),
+  };
+}
+
+function applyWorkspaceCatalog(state: PiWorkspaceState, data: PiBootstrapData): PiWorkspaceState {
+  const validIds = new Set(data.sessions.map((s) => s.id));
+  const pruneByCatalog = validIds.size > 0 || state.sessions.length > 0;
+  const nextBuffers: Record<string, SessionBuffer> = {};
+  for (const [id, buf] of Object.entries(state.sessionBuffers)) {
+    if (!pruneByCatalog || validIds.has(id) || buf.isStreaming) nextBuffers[id] = buf;
+  }
+  const nextStreamingIds = state.streamingSessionIds.filter(
+    (id) => !pruneByCatalog || validIds.has(id) || Boolean(nextBuffers[id]?.isStreaming)
+  );
+  const nextOpenTabs = pruneByCatalog
+    ? state.openTabs.filter((tab) =>
+        tab.kind === "main" ? validIds.has(tab.sessionId) : validIds.has(tab.parentSessionId)
+      )
+    : state.openTabs;
+  const stillActive = nextOpenTabs.some((tab) => workspaceTabId(tab) === state.activeTabId);
+  const fallbackTab = nextOpenTabs.find((tab) => tab.kind === "main") ?? nextOpenTabs[0];
+  return {
+    ...state,
+    projects: data.projects,
+    sessions: data.sessions,
+    openTabs: nextOpenTabs,
+    activeTabId: stillActive ? state.activeTabId : (fallbackTab ? workspaceTabId(fallbackTab) : ""),
+    sessionBuffers: nextBuffers,
+    streamingSessionIds: nextStreamingIds,
+  };
+}
+
+function applyBackgroundPiEvent(
+  state: PiWorkspaceState,
+  sessionId: string,
+  event: PiUiEvent,
+  nowMs?: number
+): PiWorkspaceState {
+  const existing = state.sessionBuffers[sessionId] ?? EMPTY_SESSION_BUFFER;
+  const projected: PiWorkspaceState = {
+    ...state,
+    activeSessionId: sessionId,
+    ignoreStaleTurnEvents: false,
+    messages: existing.messages,
+    isStreaming: existing.isStreaming,
+    isCompacting: existing.isCompacting,
+    liveTools: existing.liveTools,
+    retryBanner: existing.retryBanner,
+    pendingQueue: existing.pendingQueue,
+    serverPendingQueueCount: existing.serverPendingQueueCount,
+    pendingQueueCount: existing.pendingQueueCount,
+    activeTurnStartedAtMs: existing.activeTurnStartedAtMs,
+    extensionDialogs: existing.extensionDialogs,
+    extensionWidgets: existing.extensionWidgets,
+    extensionStatus: existing.extensionStatus,
+    extensionToasts: state.extensionToasts,
+    canRedoRevert: existing.canRedoRevert,
+    lastRevertedFiles: existing.lastRevertedFiles,
+  };
+  const nextProjected = applyPiEvent(projected, event, nowMs);
+  const nextBuffer: SessionBuffer = {
+    messages: nextProjected.messages,
+    isStreaming: nextProjected.isStreaming,
+    isCompacting: nextProjected.isCompacting,
+    liveTools: nextProjected.liveTools,
+    retryBanner: nextProjected.retryBanner,
+    pendingQueue: nextProjected.pendingQueue,
+    serverPendingQueueCount: nextProjected.serverPendingQueueCount,
+    pendingQueueCount: nextProjected.pendingQueueCount,
+    activeTurnStartedAtMs: nextProjected.activeTurnStartedAtMs,
+    extensionDialogs: nextProjected.extensionDialogs,
+    extensionWidgets: nextProjected.extensionWidgets,
+    extensionStatus: nextProjected.extensionStatus,
+    canRedoRevert: nextProjected.canRedoRevert,
+    lastRevertedFiles: nextProjected.lastRevertedFiles,
+    draft: existing.draft,
+    attachments: existing.attachments,
+  };
+  let nextToasts = state.extensionToasts;
+  if (nextProjected.extensionToasts !== state.extensionToasts) {
+    const prevIds = new Set(state.extensionToasts.map((t) => t.id));
+    const bgSession = state.sessions.find((s) => s.id === sessionId);
+    const label = bgSession ? displaySessionName(bgSession.name) : sessionId;
+    nextToasts = nextProjected.extensionToasts.map((toast) => {
+      if (prevIds.has(toast.id)) return toast;
+      const prefix = `[${label}] `;
+      const message = toast.message.startsWith(prefix) ? toast.message : `${prefix}${toast.message}`;
+      return { ...toast, message, sessionId };
+    });
+  }
+  const closedDialogId =
+    event.type === "extension_ui_closed"
+      ? event.id
+      : event.type === "extension_ui_effect" &&
+          (event.method === "close_dialog" || event.method === "closeDialog" || event.method === "cancel_dialog" || event.method === "cancelDialog")
+        ? (event.requestId ?? null)
+        : null;
+  const nextActiveDialogs = closedDialogId
+    ? state.extensionDialogs.filter((d) => d.id !== closedDialogId)
+    : state.extensionDialogs;
+  return {
+    ...state,
+    sessions: nextProjected.sessions,
+    openTabs: nextProjected.openTabs,
+    extensionToasts: nextToasts,
+    extensionDialogs: nextActiveDialogs,
+    sessionBuffers: {
+      ...nextProjected.sessionBuffers,
+      [sessionId]: nextBuffer,
+    },
+    streamingSessionIds: syncStreamingSessionIds(
+      state.streamingSessionIds,
+      sessionId,
+      nextBuffer.isStreaming
+    ),
+  };
+}
