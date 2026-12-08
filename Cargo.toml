@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/verity-core",
+    "crates/verity-runtime",
     "formal",
 ]
 exclude = ["desktop/src-tauri"]

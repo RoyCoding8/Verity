@@ -1,0 +1,11 @@
+[package]
+name = "verity-runtime"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Native Pi delegation, retained Git worktrees, independent checks, and formal approval"
+
+[dependencies]
+verity-core = { path = "../verity-core" }
+serde_json = "1"
+toml = { version = "0.8", default-features = false, features = ["parse"] }
