@@ -98,3 +98,50 @@ jobs:
       - name: Run frontend state and rendering tests
         working-directory: desktop/ui
         run: node --test src/verify/piStore.laws.mjs src/verify/verificationViews.test.mjs src/verify/delegation.test.mjs src/verify/projectSwitch.test.mjs
+
+  desktop-tauri:
+    name: Desktop Tauri shell and Pi extension (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Install Linux Tauri prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+
+      - name: Install frontend dependencies
+        working-directory: desktop/ui
+        run: |
+          npm ci
+          mkdir -p dist
+
+      - name: Check formatting (Tauri Rust shell)
+        run: cargo fmt --manifest-path desktop/src-tauri/Cargo.toml -- --check
+
+      - name: Build and stage the Verity CLI sidecar
+        run: npm run sidecar:prepare
+
+      - name: Run Clippy (Tauri Rust shell)
+        run: cargo clippy --locked --manifest-path desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
+
+      - name: Run tests (Tauri Rust shell)
+        run: cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml
+
+      - name: Build desktop executable with its CLI sidecar
+        run: cargo build --locked --manifest-path desktop/src-tauri/Cargo.toml
+
+      - name: Verify Pi delegation tools with the CLI beside the desktop
+        env:
+          VERITY_TEST_CLI: ${{ github.workspace }}/desktop/src-tauri/target/debug/verity
+        run: npm exec --yes --package=@earendil-works/pi-coding-agent@1.5.2 -- node --test desktop/ui/src/verify/piExtension.test.mjs desktop/ui/src/verify/piDelegation.test.mjs
