@@ -1,0 +1,282 @@
+use crate::process::Capture;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::{env, fs};
+pub(crate) use verity_core::kani_export::discover_kani_proofs;
+use verity_core::kani_export::{
+    classify_kani_export_with_crate, no_checker_evidence, KaniProofTarget,
+};
+#[cfg(test)]
+use verity_core::RelPath;
+use verity_core::{CheckerVerdict, VerdictStatus};
+
+pub(crate) type KaniTarget = KaniProofTarget;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VerifierError {
+    NotAvailable(String),
+    Io(String),
+}
+impl std::fmt::Display for VerifierError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotAvailable(reason) => write!(f, "unavailable: {reason}"),
+            Self::Io(reason) => write!(f, "checker execution failed: {reason}"),
+        }
+    }
+}
+impl std::error::Error for VerifierError {}
+
+const KANI_CRATE: &str = "verity_candidate";
+static NEXT_KANI_RUN: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn run_kani_proof_native(
+    worktree_dir: &Path,
+    target: &KaniTarget,
+    evidence: &Path,
+    timeout: std::time::Duration,
+    cancelled: &std::sync::atomic::AtomicBool,
+) -> Result<CheckerVerdict, VerifierError> {
+    let worktree_dir = canonical_path(worktree_dir)?;
+    let program = configured_checker_path("VERITY_KANI", &worktree_dir)?;
+    let source_path = worktree_dir.join(target.source.as_str());
+    if canonical_path(&source_path)? != source_path || !source_path.is_file() {
+        return Ok(no_checker_evidence(
+            VerdictStatus::InvalidReport,
+            "Kani proof source must be a regular file in the worktree",
+        ));
+    }
+
+    let run_dir = evidence.join(format!(
+        "formal-kani-{}-{}",
+        std::process::id(),
+        NEXT_KANI_RUN.fetch_add(1, Ordering::Relaxed),
+    ));
+    fs::create_dir(&run_dir).map_err(checker_io)?;
+    capture_kani_verdict(
+        &program,
+        &worktree_dir,
+        &source_path,
+        &run_dir,
+        target,
+        timeout,
+        cancelled,
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KaniMode {
+    Standalone,
+    Cargo,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct KaniInvocation {
+    mode: KaniMode,
+    program: PathBuf,
+    args: Vec<String>,
+}
+
+fn binary_name_matches(path: &Path, name: &str) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|base| {
+            base.eq_ignore_ascii_case(name) || base.eq_ignore_ascii_case(&format!("{name}.exe"))
+        })
+}
+
+fn build_kani_invocation(
+    worktree_dir: &Path,
+    source_path: &Path,
+    run_dir: &Path,
+    report_path: &Path,
+    target: &KaniTarget,
+    kani_program: &Path,
+    cargo_kani_env: Option<&str>,
+) -> Result<KaniInvocation, VerifierError> {
+    let manifest_path = worktree_dir.join("Cargo.toml");
+    let has_cargo_manifest = manifest_path.is_file();
+    let in_src =
+        target.source.as_str().starts_with("src/") || target.source.as_str().starts_with("tests/");
+    let is_cargo_kani_bin = binary_name_matches(kani_program, "cargo-kani");
+    let cargo_env_enabled = cargo_kani_env
+        .is_some_and(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"));
+
+    if has_cargo_manifest && in_src && (cargo_env_enabled || is_cargo_kani_bin) {
+        let program = if let Some(raw_path) = cargo_kani_env
+            .filter(|v| cargo_env_enabled && *v != "1" && !v.eq_ignore_ascii_case("true"))
+        {
+            independent_checker_file(Path::new(raw_path), worktree_dir, "VERITY_CARGO_KANI")?
+        } else if is_cargo_kani_bin || binary_name_matches(kani_program, "cargo") {
+            kani_program.to_path_buf()
+        } else if let Some(sibling) = kani_program
+            .parent()
+            .map(|dir| dir.join("cargo-kani"))
+            .filter(|p| p.is_file())
+        {
+            independent_checker_file(&sibling, worktree_dir, "VERITY_CARGO_KANI")?
+        } else {
+            return Err(VerifierError::NotAvailable(
+                "VERITY_CARGO_KANI must be an absolute path to a regular file outside the candidate worktree"
+                    .into(),
+            ));
+        };
+
+        let mut args = Vec::new();
+        if binary_name_matches(&program, "cargo") {
+            args.push("kani".to_string());
+        }
+        args.extend([
+            "--manifest-path".to_string(),
+            path_arg(&manifest_path)?.to_string(),
+            "-Z".to_string(),
+            "unstable-options".to_string(),
+            "--harness".to_string(),
+            target.name.clone(),
+            "--target-dir".to_string(),
+            path_arg(run_dir)?.to_string(),
+            "--export-json".to_string(),
+            path_arg(report_path)?.to_string(),
+        ]);
+        if target.source.as_str().starts_with("tests/") {
+            args.push("--tests".into());
+        }
+        return Ok(KaniInvocation {
+            mode: KaniMode::Cargo,
+            program,
+            args,
+        });
+    }
+
+    Ok(KaniInvocation {
+        mode: KaniMode::Standalone,
+        program: kani_program.to_path_buf(),
+        args: vec![
+            "-Z".to_string(),
+            "unstable-options".to_string(),
+            "--harness".to_string(),
+            target.name.clone(),
+            "--crate-name".to_string(),
+            KANI_CRATE.to_string(),
+            "--target-dir".to_string(),
+            path_arg(run_dir)?.to_string(),
+            "--export-json".to_string(),
+            path_arg(report_path)?.to_string(),
+            path_arg(source_path)?.to_string(),
+        ],
+    })
+}
+
+fn capture_kani_verdict(
+    program: &Path,
+    worktree_dir: &Path,
+    source_path: &Path,
+    run_dir: &Path,
+    target: &KaniTarget,
+    timeout: std::time::Duration,
+    cancelled: &std::sync::atomic::AtomicBool,
+) -> Result<CheckerVerdict, VerifierError> {
+    let report_path = run_dir.join("report.json");
+    let cargo_kani_env = env::var("VERITY_CARGO_KANI").ok();
+    let invocation = build_kani_invocation(
+        worktree_dir,
+        source_path,
+        run_dir,
+        &report_path,
+        target,
+        program,
+        cargo_kani_env.as_deref(),
+    )?;
+    let arg_refs: Vec<&str> = invocation.args.iter().map(String::as_str).collect();
+    let mut command = std::process::Command::new(&invocation.program);
+    command.args(&arg_refs).current_dir(worktree_dir);
+    crate::process::clean_environment(&mut command);
+    let captured =
+        crate::process::capture(&mut command, &run_dir.join("checker"), timeout, cancelled)
+            .map_err(|reason| match reason.strip_prefix("unavailable: ") {
+                Some(reason) => VerifierError::NotAvailable(reason.into()),
+                None => VerifierError::Io(reason),
+            })?;
+    let expected_crate = match invocation.mode {
+        KaniMode::Standalone => Some(KANI_CRATE),
+        KaniMode::Cargo => None,
+    };
+    let worktree_native = crate::checks::external_native_path(worktree_dir);
+    let worktree_str = worktree_native.to_string_lossy();
+    match fs::symlink_metadata(&report_path) {
+        Ok(metadata) if metadata.is_file() => {
+            let raw = fs::read_to_string(&report_path).map_err(checker_io)?;
+            Ok(classify_kani_export_with_crate(
+                &raw,
+                captured.status.code(),
+                &worktree_str,
+                target,
+                expected_crate,
+            ))
+        }
+        Ok(_) => Ok(no_checker_evidence(
+            VerdictStatus::InvalidReport,
+            "Kani report is not a regular file",
+        )),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(no_checker_evidence(
+            VerdictStatus::Inconclusive,
+            format!(
+                "Kani produced no report (exit {:?}): {}",
+                captured.status.code(),
+                checker_diagnostic(&captured),
+            ),
+        )),
+        Err(error) => Err(checker_io(error)),
+    }
+}
+
+fn checker_diagnostic(captured: &Capture) -> String {
+    let output = if captured.stderr.trim().is_empty() {
+        captured.stdout.as_str()
+    } else {
+        captured.stderr.as_str()
+    };
+    output.trim().chars().take(1024).collect()
+}
+
+fn checker_io(error: std::io::Error) -> VerifierError {
+    VerifierError::Io(error.to_string())
+}
+
+fn canonical_path(path: &Path) -> Result<PathBuf, VerifierError> {
+    path.canonicalize()
+        .map_err(|error| VerifierError::Io(format!("{}: {error}", path.display())))
+}
+
+fn path_arg(path: &Path) -> Result<&str, VerifierError> {
+    path.to_str()
+        .ok_or_else(|| VerifierError::Io("checker path is not UTF-8".to_string()))
+}
+
+pub(crate) fn independent_checker_file(
+    path: &Path,
+    worktree_dir: &Path,
+    role: &str,
+) -> Result<PathBuf, VerifierError> {
+    if path.is_absolute() {
+        let canonical = path.canonicalize().map_err(|error| {
+            VerifierError::NotAvailable(format!("{role} {}: {error}", path.display()))
+        })?;
+        if canonical.is_file() && !canonical.starts_with(worktree_dir) {
+            return Ok(canonical);
+        }
+    }
+    Err(VerifierError::NotAvailable(format!(
+        "{role} must be an absolute path to a regular file outside the candidate worktree"
+    )))
+}
+
+pub(crate) fn configured_checker_path(
+    variable: &str,
+    worktree_dir: &Path,
+) -> Result<PathBuf, VerifierError> {
+    let path = env::var_os(variable)
+        .ok_or_else(|| VerifierError::NotAvailable(format!("{variable} is unset")))?;
+    independent_checker_file(Path::new(&path), worktree_dir, variable)
+}

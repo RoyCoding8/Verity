@@ -1,4 +1,5 @@
 mod baseline;
+mod formal;
 mod test_runners;
 
 use crate::process::{capture, clean_environment, Capture, Deadline};
@@ -16,6 +17,10 @@ pub(crate) use baseline::{
     baseline_cargo_targets, freeze_cargo_targets, freeze_runner_configs, validate_added_configs,
 };
 pub use baseline::{freeze_baseline, tracked, validate_added_runner_configs, validate_baseline};
+pub use formal::run_formal;
+pub(crate) use formal::{
+    run_formal_with_phase, validate_base_formal_artifacts, validate_formal_artifacts,
+};
 pub use test_runners::run_test;
 
 pub struct CheckContext<'a> {
