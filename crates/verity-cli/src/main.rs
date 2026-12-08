@@ -2,8 +2,8 @@ mod mcp;
 
 use std::env;
 use std::path::{Path, PathBuf};
-use verity_core::TaskId;
 use std::process;
+use verity_core::TaskId;
 use verity_runtime::delegation::UnreadableTaskResult;
 use verity_runtime::handoff::RunLog;
 use verity_runtime::orchestrator::{approve_and_merge, handoff_to_json, load_handoff, MergeResult};

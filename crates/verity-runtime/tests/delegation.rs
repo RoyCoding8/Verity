@@ -1,8 +1,8 @@
 mod common;
 
 use common::{init_git_repo, wait_for, TempDir};
-use std::fs;
 use std::collections::BTreeMap;
+use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
