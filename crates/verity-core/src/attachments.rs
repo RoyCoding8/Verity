@@ -133,3 +133,125 @@ pub fn validate_image_bytes(
     }
     Ok(mime)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn constants_match_rfc4648_padded_limit() {
+        assert_eq!(MAX_IMAGE_BYTES, 10 * 1024 * 1024);
+        assert_eq!(MAX_BASE64_IMAGE_BYTES, 13_981_016);
+        assert_eq!(MAX_BASE64_IMAGE_BYTES % 4, 0);
+    }
+
+    #[test]
+    fn mime_type_roundtrips_case_insensitively() {
+        for (raw, expected) in [
+            ("image/png", ImageMimeType::Png),
+            ("IMAGE/PNG", ImageMimeType::Png),
+            ("image/jpeg", ImageMimeType::Jpeg),
+            ("image/gif", ImageMimeType::Gif),
+            ("image/webp", ImageMimeType::Webp),
+        ] {
+            let parsed = ImageMimeType::parse_bytes(raw.as_bytes()).unwrap();
+            assert_eq!(parsed, expected);
+            assert_eq!(
+                ImageMimeType::parse_bytes(parsed.as_str().as_bytes()),
+                Some(expected)
+            );
+        }
+        assert_eq!(ImageMimeType::parse_bytes(b"image/svg+xml"), None);
+        assert_eq!(ImageMimeType::parse_bytes(b"application/pdf"), None);
+    }
+
+    #[test]
+    fn validates_pending_attachment_meta_boundaries() {
+        assert_eq!(
+            validate_pending_attachment_meta("shot.png", "image/png", 1, 4),
+            Ok(ImageMimeType::Png)
+        );
+        assert_eq!(
+            validate_pending_attachment_meta(
+                "max.webp",
+                "image/webp",
+                MAX_IMAGE_BYTES,
+                MAX_BASE64_IMAGE_BYTES
+            ),
+            Ok(ImageMimeType::Webp)
+        );
+        assert_eq!(
+            validate_pending_attachment_meta("   ", "image/png", 1, 4),
+            Err(AttachmentError::EmptyFilename)
+        );
+        assert_eq!(
+            validate_pending_attachment_meta("a\0b.png", "image/png", 1, 4),
+            Err(AttachmentError::ControlCharInFilename)
+        );
+        assert_eq!(
+            validate_pending_attachment_meta("a\nb.png", "image/png", 1, 4),
+            Err(AttachmentError::ControlCharInFilename)
+        );
+        assert_eq!(
+            validate_pending_attachment_meta("a.svg", "image/svg+xml", 1, 4),
+            Err(AttachmentError::UnsupportedMimeType)
+        );
+        assert_eq!(
+            validate_pending_attachment_meta("a.png", "image/png", 0, 4),
+            Err(AttachmentError::EmptyImage)
+        );
+        assert_eq!(
+            validate_pending_attachment_meta("a.png", "image/png", MAX_IMAGE_BYTES + 1, 4),
+            Err(AttachmentError::TooLarge)
+        );
+        assert_eq!(
+            validate_pending_attachment_meta("a.png", "image/png", 1, 0),
+            Err(AttachmentError::InvalidBase64Length)
+        );
+        assert_eq!(
+            validate_pending_attachment_meta("a.png", "image/png", 1, 5),
+            Err(AttachmentError::InvalidBase64Length)
+        );
+        assert_eq!(
+            validate_pending_attachment_meta("a.png", "image/png", 1, MAX_BASE64_IMAGE_BYTES + 4),
+            Err(AttachmentError::InvalidBase64Length)
+        );
+        assert_eq!(
+            validate_pending_attachment_meta("a.png", "image/png", 1, 2),
+            Err(AttachmentError::InvalidBase64Length)
+        );
+        assert_eq!(
+            validate_pending_attachment_meta("a.png", "image/png", 1, 4),
+            Ok(ImageMimeType::Png)
+        );
+        assert_eq!(
+            validate_pending_attachment_meta("a.png", "image/png", 1, 8),
+            Err(AttachmentError::InvalidBase64Length)
+        );
+        assert_eq!(
+            validate_pending_attachment_meta("a.png", "image/png", 100, 4),
+            Err(AttachmentError::InvalidBase64Length)
+        );
+    }
+
+    #[test]
+    fn validates_image_bytes_boundaries() {
+        assert_eq!(
+            validate_image_bytes("image/gif", b"GIF89a"),
+            Ok(ImageMimeType::Gif)
+        );
+        assert_eq!(
+            validate_image_bytes("image/png", b""),
+            Err(AttachmentError::EmptyImage)
+        );
+        assert_eq!(
+            validate_image_bytes("text/plain", b"hi"),
+            Err(AttachmentError::UnsupportedMimeType)
+        );
+        let oversize = vec![0u8; MAX_IMAGE_BYTES + 1];
+        assert_eq!(
+            validate_image_bytes("image/jpeg", &oversize),
+            Err(AttachmentError::TooLarge)
+        );
+    }
+}
