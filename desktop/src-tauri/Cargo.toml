@@ -17,3 +17,4 @@ serde_json = "1"
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
 verity-core = { path = "../../crates/verity-core" }
+verity-runtime = { path = "../../crates/verity-runtime" }
