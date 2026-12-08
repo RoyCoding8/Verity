@@ -186,3 +186,98 @@ pub fn discover_kani_proofs(files: &[(RelPath, String)]) -> Vec<KaniProofTarget>
 
     targets
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discover_kani_targets_ignores_comments_and_strings_and_extracts_real_targets() {
+        let src = r##"
+// #[kani::proof]
+// fn commented_line_proof() {
+//     kani::cover!(true, "line_comment_probe");
+// }
+
+/*
+#[kani::proof]
+/* nested #[kani::proof] fn nested_comment_proof() {} */
+fn block_comment_proof() {
+    kani::cover!(true, "block_comment_probe");
+}
+*/
+
+pub fn decoy() -> &'static str {
+    let _s = "#[kani::proof]\nfn string_proof() { kani::cover!(true, \"string_probe\"); }";
+    let _r = r#"#[kani::proof] fn raw_proof() { kani::cover!(true, "raw_probe"); }"#;
+    "ok"
+}
+
+#[kani::proof]
+#[kani::unwind(8)]
+pub(crate) fn verify_safe_sub() {
+    let a: u32 = kani::any();
+    let b: u32 = kani::any();
+    kani::cover!(a > b, "positive_diff");
+    kani::cover!(
+        a.checked_sub(b).is_none() && helper(1, 2) == 3,
+        "underflow_saturates",
+    );
+    kani::cover!(a == 0);
+}
+
+#[kani::proof]
+fn second_harness() {
+    kani::cover!(true, r#"raw_label_probe"#);
+}
+
+fn helper() {
+    kani::cover!(true, "outside_probe");
+}
+"##;
+        let files = vec![
+            (
+                RelPath::parse("README.md").unwrap(),
+                "#[kani::proof]\nfn md_fake() { kani::cover!(true, \"md_probe\"); }\n".to_string(),
+            ),
+            (RelPath::parse("src/math.rs").unwrap(), src.to_string()),
+        ];
+
+        let targets = discover_kani_proofs(&files);
+        let [first, second] = targets.as_slice() else {
+            panic!("expected two proof harnesses, got {targets:?}");
+        };
+        assert_eq!(first.name, "verify_safe_sub");
+        assert_eq!(first.source.as_str(), "src/math.rs");
+        assert_eq!(first.probes, ["positive_diff", "underflow_saturates"]);
+        assert_eq!(second.name, "second_harness");
+        assert_eq!(second.probes, ["raw_label_probe"]);
+    }
+
+    #[test]
+    fn discover_kani_proofs_returns_empty_when_only_commented_proofs_exist() {
+        let src = r#"
+// #[kani::proof]
+// fn fake() {}
+/* #[kani::proof] fn fake2() { kani::cover!(true, "hidden"); } */
+pub fn add(a: u32, b: u32) -> u32 { a.saturating_add(b) }
+"#;
+        let files = vec![(RelPath::parse("src/lib.rs").unwrap(), src.to_string())];
+        assert!(discover_kani_proofs(&files).is_empty());
+    }
+
+    #[test]
+    fn discover_kani_proofs_recognizes_cfg_attr_kani_proof() {
+        let src = r#"
+#[cfg_attr(kani, kani::proof)]
+fn verify_cfg_attr_harness() {
+    kani::cover!(true, "cfg_probe");
+}
+"#;
+        let files = vec![(RelPath::parse("src/cfg.rs").unwrap(), src.to_string())];
+        let targets = discover_kani_proofs(&files);
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].name, "verify_cfg_attr_harness");
+        assert_eq!(targets[0].probes, ["cfg_probe"]);
+    }
+}

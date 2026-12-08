@@ -9,6 +9,7 @@ pub mod handoff;
 pub mod hygiene;
 pub mod json;
 pub mod kani_discover;
+pub mod kani_export;
 pub mod mcp;
 pub mod sha256;
 pub mod types;
@@ -35,6 +36,11 @@ pub use handoff::{
 };
 #[cfg(not(verus_only))]
 pub use handoff::{handoff_to_json, parse_handoff_json};
+pub use kani_export::{
+    classify_kani_export_with_crate, discover_kani_proofs, no_checker_evidence,
+    normalize_kani_source_path, parse_kani_export, validate_kani_export_summary_core, KaniExport,
+    KaniProofTarget,
+};
 pub use mcp::{
     is_valid_jsonrpc_number_id, parse_mcp_envelope, validate_jsonrpc_id, McpEnvelope,
     McpEnvelopeError,
