@@ -1,5 +1,7 @@
 pub mod attachments;
 pub mod background;
+#[cfg(not(verus_only))]
+pub mod check_policy;
 pub mod delegation;
 pub mod hygiene;
 pub mod sha256;
