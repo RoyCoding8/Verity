@@ -1,0 +1,285 @@
+name: Formal verification
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'crates/**'
+      - 'formal/**'
+      - 'desktop/src-tauri/**'
+      - '.github/workflows/formal.yml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+  pull_request:
+    paths:
+      - 'crates/**'
+      - 'formal/**'
+      - 'desktop/src-tauri/**'
+      - '.github/workflows/formal.yml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+  workflow_dispatch:
+  schedule:
+    - cron: '23 6 * * *'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: true
+
+jobs:
+  tla-approval:
+    name: TLA+ approval model and Git traces
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Install pinned TLC
+        run: bash formal/tla/install-tool.sh "$RUNNER_TEMP/tla2tools.jar"
+
+      - name: Check the approval model
+        working-directory: formal/tla/approval
+        run: |
+          java -XX:+UseParallelGC -jar "$RUNNER_TEMP/tla2tools.jar" \
+            -metadir "$RUNNER_TEMP/tlc-competing" -workers 1 -config Competing.cfg Approval.tla
+
+      - name: Check approval inductiveness
+        working-directory: formal/tla/approval
+        run: |
+          java -XX:+UseParallelGC -jar "$RUNNER_TEMP/tla2tools.jar" \
+            -metadir "$RUNNER_TEMP/tlc-approval-inductive" -workers 1 -config Inductive.cfg ApprovalInduction.tla
+
+      - name: Select extended approval checks
+        id: affected
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [ "$EVENT_NAME" = pull_request ] && [ -n "$BASE_SHA" ] && \
+            git diff --quiet "$BASE_SHA...HEAD" -- crates/ formal/ .github/workflows/ Cargo.toml Cargo.lock; then
+            echo 'run=false' >> "$GITHUB_OUTPUT"
+          else
+            echo 'run=true' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check repeated task IDs, coverage, and the freshness control
+        if: steps.affected.outputs.run == 'true'
+        working-directory: formal/tla/approval
+        run: |
+          java -XX:+UseParallelGC -jar "$RUNNER_TEMP/tla2tools.jar" \
+            -metadir "$RUNNER_TEMP/tlc-repeat" -workers 1 -config RepeatTask.cfg Approval.tla
+          bash ../check-witnesses.sh "$RUNNER_TEMP/tla2tools.jar" Approval RepeatTask NotRepeatObserved
+          status=0
+          java -XX:+UseParallelGC -jar "$RUNNER_TEMP/tla2tools.jar" \
+            -metadir "$RUNNER_TEMP/tlc-negative" -workers 1 -config LostUpdate.cfg Approval.tla \
+            > "$RUNNER_TEMP/tlc-negative.log" 2>&1 || status=$?
+          cat "$RUNNER_TEMP/tlc-negative.log"
+          test "$status" -ne 0 && grep -F 'Invariant PreservesRefUpdates is violated.' "$RUNNER_TEMP/tlc-negative.log"
+
+      - name: Install Rust toolchain
+        if: steps.affected.outputs.run == 'true'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Validate production approval traces
+        if: steps.affected.outputs.run == 'true'
+        shell: bash
+        run: |
+          VERITY_TLC_JAR="$RUNNER_TEMP/tla2tools.jar" cargo test --locked -p verity-runtime --lib \
+            git::approval_trace::approval_model_and_production_traces -- --exact --ignored --nocapture \
+            | tee "$RUNNER_TEMP/approval-traces.log"
+          grep -Fx 'running 1 test' "$RUNNER_TEMP/approval-traces.log"
+
+  tla-restore:
+    name: TLA+ restore model and native traces
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Install pinned TLC
+        run: bash formal/tla/install-tool.sh "$RUNNER_TEMP/tla2tools.jar"
+
+      - name: Check the restore model
+        working-directory: formal/tla/restore
+        run: |
+          java -XX:+UseParallelGC -jar "$RUNNER_TEMP/tla2tools.jar" \
+            -metadir "$RUNNER_TEMP/tlc-restore" -workers 1 -config Restore.cfg Restore.tla
+          java -XX:+UseParallelGC -jar "$RUNNER_TEMP/tla2tools.jar" \
+            -metadir "$RUNNER_TEMP/tlc-restore-journal" -workers 1 -config RestoreJournal.cfg RestoreJournal.tla
+
+      - name: Check restore inductiveness and coverage
+        working-directory: formal/tla/restore
+        run: |
+          java -XX:+UseParallelGC -jar "$RUNNER_TEMP/tla2tools.jar" \
+            -metadir "$RUNNER_TEMP/tlc-restore-inductive" -workers 1 -config Inductive.cfg RestoreInduction.tla
+          bash ../check-witnesses.sh "$RUNNER_TEMP/tla2tools.jar" Restore Restore NotOldRedoRetained NotOldRedoReplaced NotOldRedoAfterCompensation NotOldRedoAfterRestart NotAncestorRefused NotDescendantRefused
+
+      - name: Select extended restore checks
+        id: affected
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [ "$EVENT_NAME" = pull_request ] && [ -n "$BASE_SHA" ] && \
+            git diff --quiet "$BASE_SHA...HEAD" -- desktop/ crates/ formal/ .github/workflows/ Cargo.toml Cargo.lock; then
+            echo 'run=false' >> "$GITHUB_OUTPUT"
+          else
+            echo 'run=true' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install Rust toolchain
+        if: steps.affected.outputs.run == 'true'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup Node.js
+        if: steps.affected.outputs.run == 'true'
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Install Linux Tauri prerequisites
+        if: steps.affected.outputs.run == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+
+      - name: Stage CLI sidecar for desktop trace tests
+        if: steps.affected.outputs.run == 'true'
+        run: |
+          mkdir -p desktop/ui/dist
+          npm run sidecar:prepare
+
+      - name: Validate production restore traces
+        if: steps.affected.outputs.run == 'true'
+        run: python3 formal/tla/restore/check_traces.py "$RUNNER_TEMP/tla2tools.jar"
+
+  tla-session:
+    name: TLA+ session protocol
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install pinned TLC
+        run: bash formal/tla/install-tool.sh "$RUNNER_TEMP/tla2tools.jar"
+
+      - name: Check session reachability, inductiveness, and coverage
+        working-directory: formal/tla/session
+        run: |
+          java -XX:+UseParallelGC -jar "$RUNNER_TEMP/tla2tools.jar" \
+            -metadir "$RUNNER_TEMP/tlc-session" -workers 1 -config Session.cfg Session.tla
+          java -XX:+UseParallelGC -jar "$RUNNER_TEMP/tla2tools.jar" \
+            -metadir "$RUNNER_TEMP/tlc-session-inductive" -workers 1 -config Inductive.cfg SessionInduction.tla
+          bash ../check-witnesses.sh "$RUNNER_TEMP/tla2tools.jar" Session Session \
+            NoOrphanDialog NotStaleEventDropped NotStaleRequestRefused NotPromotedDialogQueued \
+            NotDisconnectedReadOnly NotAliveFailureRetained NotStagedAnswer \
+            NotStagedDialogCancelled NotTurnEndedBusy
+
+      - name: Check dialog liveness and stalled delivery
+        working-directory: formal/tla/session
+        run: |
+          java -XX:+UseParallelGC -jar "$RUNNER_TEMP/tla2tools.jar" \
+            -metadir "$RUNNER_TEMP/tlc-dialog-liveness" -workers 1 -config DialogLiveness.cfg SessionLiveness.tla
+          bash ../check-witnesses.sh "$RUNNER_TEMP/tla2tools.jar" SessionLiveness DialogLiveness NotBlockingDialogQueued
+          tr -d '\r' < DialogLiveness.cfg | sed 's/^SPECIFICATION FairSpec$/SPECIFICATION Spec/' \
+            > "$RUNNER_TEMP/dialog-no-fairness.cfg"
+          grep -Fx 'SPECIFICATION Spec' "$RUNNER_TEMP/dialog-no-fairness.cfg"
+          status=0
+          java -XX:+UseParallelGC -jar "$RUNNER_TEMP/tla2tools.jar" \
+            -metadir "$RUNNER_TEMP/tlc-dialog-no-fairness" -workers 1 \
+            -config "$RUNNER_TEMP/dialog-no-fairness.cfg" SessionLiveness.tla \
+            > "$RUNNER_TEMP/tlc-dialog-no-fairness.log" 2>&1 || status=$?
+          cat "$RUNNER_TEMP/tlc-dialog-no-fairness.log"
+          test "$status" -ne 0
+          grep -F 'Error: Temporal properties were violated.' "$RUNNER_TEMP/tlc-dialog-no-fairness.log"
+
+      - name: Check delegation coordination and idempotent cleanup
+        working-directory: formal/tla/delegation
+        run: |
+          java -XX:+UseParallelGC -jar "$RUNNER_TEMP/tla2tools.jar" \
+            -metadir "$RUNNER_TEMP/tlc-delegation" -workers 1 -config Delegation.cfg Delegation.tla
+          bash ../check-witnesses.sh "$RUNNER_TEMP/tla2tools.jar" Delegation Delegation NotIdempotentCleanupAfterCrash
+
+  kani:
+    name: Kani proofs (formal/)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Select Kani verification
+        id: affected
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          paths="crates/verity-core/ crates/verity-runtime/ formal/ .github/workflows/formal.yml Cargo.toml Cargo.lock"
+          if [ "$EVENT_NAME" = pull_request ] && [ -n "$BASE_SHA" ] &&             git diff --quiet "$BASE_SHA...HEAD" -- $paths; then
+            echo 'run=false' >> "$GITHUB_OUTPUT"
+          elif [ "$EVENT_NAME" = push ] && [ -n "$BEFORE_SHA" ] && [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ] &&             git cat-file -e "$BEFORE_SHA^{commit}" 2>/dev/null &&             git diff --quiet "$BEFORE_SHA..HEAD" -- $paths; then
+            echo 'run=false' >> "$GITHUB_OUTPUT"
+          else
+            echo 'run=true' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install Rust toolchain
+        if: steps.affected.outputs.run == 'true'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo and Kani
+        if: steps.affected.outputs.run == 'true'
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/bin/cargo-kani
+            ~/.cargo/bin/kani
+            ~/.kani
+            target
+          key: kani-0.68.0-${{ runner.os }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'crates/verity-core/Cargo.toml', 'crates/verity-runtime/Cargo.toml', 'formal/Cargo.toml') }}
+
+      - name: Install Kani 0.68.0
+        if: steps.affected.outputs.run == 'true'
+        run: |
+          if ! command -v cargo-kani >/dev/null 2>&1; then
+            cargo install --locked kani-verifier --version 0.68.0
+          fi
+          toolchain_file="$HOME/.kani/kani-0.68.0/rust-toolchain-version"
+          if [ ! -f "$toolchain_file" ]; then
+            cargo kani setup
+          fi
+          toolchain="$(cat "$toolchain_file")"
+          if ! rustup which --toolchain "$toolchain" rustc >/dev/null 2>&1; then
+            rustup toolchain install "$toolchain" --profile minimal
+          fi
+
+      - name: Run Kani proofs on verity-formal
+        if: steps.affected.outputs.run == 'true'
+        run: cargo kani -p verity-formal
+
+      - name: Qualify standalone and Cargo Kani delegation checks
+        if: steps.affected.outputs.run == 'true'
+        run: |
+          checkers="$RUNNER_TEMP/verity-checkers"
+          mkdir -p "$checkers"
+          toolchain="$(cat "$HOME/.kani/kani-0.68.0/rust-toolchain-version")"
+          rust_bin="$(dirname "$(rustup which --toolchain "$toolchain" rustc)")"
+          for tool in kani cargo-kani; do
+            cat > "$checkers/$tool" <<EOF
+          #!/bin/sh
+          export KANI_HOME="$HOME/.kani"
+          export RUSTUP_HOME="$HOME/.rustup"
+          export PATH="$HOME/.cargo/bin:$rust_bin:\$PATH"
+          exec "$HOME/.cargo/bin/$tool" "\$@"
+          EOF
+            chmod +x "$checkers/$tool"
+          done
+          VERITY_KANI="$checkers/kani" VERITY_CARGO_KANI="$checkers/cargo-kani" \
+            cargo test --locked -p verity-runtime --test delegation_formal_live \
+              live_formal_kani_checks_candidate_and_rejects_invalid_controls -- --exact --ignored --nocapture
