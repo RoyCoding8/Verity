@@ -1,6 +1,7 @@
 pub mod attachments;
 pub mod extension_ui;
 pub mod fs_util;
+pub mod mcp_servers;
 pub mod pi_ipc;
 pub mod pi_session;
 pub mod projects;

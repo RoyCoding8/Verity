@@ -1179,3 +1179,336 @@ pub async fn verity_read_subagent_transcript(
 ) -> Result<SubagentTranscriptView, String> {
     run_blocking(move || read_subagent_transcript(Path::new(project_path.trim()), &task_id)).await
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fs_util::unique_temp_dir;
+    use verity_core::{CheckerVerdict, CommitOid, RelPath, VerifierKind};
+    use verity_runtime::handoff::build_spec_handoff;
+    use verity_runtime::orchestrator::{handoff_path_for, handoff_to_json};
+
+    fn git(repo: &Path, args: &[&str]) -> String {
+        let output = verity_runtime::git::run_git(repo, args).unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim().to_string()
+    }
+
+    fn merge_fixture(scenario: &str) -> (PathBuf, String, String) {
+        let repo = unique_temp_dir("bridge-merge-head");
+        git(&repo, &["init", "-b", "develop"]);
+        git(&repo, &["config", "user.email", "fixture@example.test"]);
+        git(&repo, &["config", "user.name", "Fixture"]);
+        fs::write(repo.join(".gitignore"), ".verity/\nignored.txt\n").unwrap();
+        fs::write(repo.join("unchanged.txt"), "preserve tracked content\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-m", "base"]);
+        let base = git(&repo, &["rev-parse", "HEAD"]);
+        git(&repo, &["branch", "main"]);
+        git(&repo, &["checkout", "-b", "candidate"]);
+        let code = if scenario == "hygiene" {
+            "pub fn value() -> u32 { 2 }\nkani::assume(false);\nassert!(true);\n"
+        } else {
+            "pub fn value() -> u32 { 2 }\nassert!(true);\n"
+        };
+        fs::write(repo.join("candidate.rs"), code).unwrap();
+        git(&repo, &["add", "candidate.rs"]);
+        git(&repo, &["commit", "-m", "candidate"]);
+        let candidate = git(&repo, &["rev-parse", "HEAD"]);
+        git(&repo, &["checkout", "develop"]);
+        fs::write(repo.join("notes.txt"), "preserve untracked content\n").unwrap();
+        fs::write(repo.join("ignored.txt"), "preserve ignored content\n").unwrap();
+        let id = TaskId::parse("merge-head").unwrap();
+        let handoff = build_spec_handoff(
+            CommitOid::parse(&candidate).unwrap(),
+            &[(RelPath::parse("candidate.rs").unwrap(), code.to_string())],
+            VerifierKind::RustKani,
+            CheckerVerdict {
+                status: if scenario == "verdict" {
+                    VerdictStatus::Inconclusive
+                } else {
+                    VerdictStatus::Pass
+                },
+                reason: "fixture".into(),
+                checks_passed: 1,
+                probes_satisfied: 1,
+            },
+            None,
+        );
+        let digest = handoff.spec_digest.to_hex();
+        let record = PersistedHandoff {
+            task_id: id.clone(),
+            base_commit: CommitOid::parse(&base).unwrap(),
+            verifier: VerifierKind::RustKani,
+            handoff,
+        };
+        let path = handoff_path_for(&repo, &id);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, handoff_to_json(&record)).unwrap();
+        (repo, base, digest)
+    }
+
+    #[test]
+    fn head_target_merges_checked_out_non_main_branch_and_preserves_other_state() {
+        let (repo, base, digest) = merge_fixture("pass");
+        let result = approve_and_merge_view(&repo, "merge-head", "HEAD", &digest).unwrap();
+        assert_eq!(result.status, "merged");
+        assert!(!result.already_merged);
+        let merged = result.commit.unwrap();
+        assert_ne!(merged, base);
+        assert_eq!(git(&repo, &["rev-parse", "refs/heads/develop"]), merged);
+        assert_eq!(git(&repo, &["symbolic-ref", "HEAD"]), "refs/heads/develop");
+        assert_eq!(git(&repo, &["rev-parse", "refs/heads/main"]), base);
+        git(
+            &repo,
+            &["merge-base", "--is-ancestor", "candidate", "develop"],
+        );
+        assert!(repo.join("candidate.rs").exists());
+        for (path, expected) in [
+            ("unchanged.txt", "preserve tracked content\n"),
+            ("notes.txt", "preserve untracked content\n"),
+            ("ignored.txt", "preserve ignored content\n"),
+        ] {
+            assert_eq!(fs::read_to_string(repo.join(path)).unwrap(), expected);
+        }
+        assert_eq!(
+            git(&repo, &["status", "--porcelain", "--untracked-files=no"]),
+            ""
+        );
+        assert!(
+            approve_and_merge_view(&repo, "merge-head", "HEAD", &digest)
+                .unwrap()
+                .already_merged
+        );
+        fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[test]
+    fn head_target_refuses_detached_moved_dirty_and_unapproved_targets() {
+        for scenario in ["detached", "moved", "dirty", "digest", "verdict", "hygiene"] {
+            let (repo, base, digest) = merge_fixture(scenario);
+            let mut approved = digest;
+            match scenario {
+                "detached" => {
+                    git(&repo, &["checkout", "--detach"]);
+                }
+                "moved" => {
+                    git(&repo, &["commit", "--allow-empty", "-m", "moved"]);
+                }
+                "dirty" => {
+                    fs::write(repo.join("unchanged.txt"), "user edit\n").unwrap();
+                }
+                "digest" => {
+                    approved = "f".repeat(64);
+                }
+                "verdict" | "hygiene" => {}
+                _ => unreachable!(),
+            }
+            let before = git(&repo, &["rev-parse", "refs/heads/develop"]);
+            let error = approve_and_merge_view(&repo, "merge-head", "HEAD", &approved).unwrap_err();
+            let expected = match scenario {
+                "detached" => "checked-out local branch",
+                "moved" => "differs from the verified base",
+                "dirty" => "contains tracked changes",
+                "digest" => "approved digest mismatch",
+                "verdict" => "machine checker verdict",
+                "hygiene" => "spec hygiene check failed",
+                _ => unreachable!(),
+            };
+            assert!(error.contains(expected), "{scenario}: {error}");
+            assert_eq!(
+                git(&repo, &["rev-parse", "refs/heads/develop"]),
+                before,
+                "{scenario}"
+            );
+            assert_eq!(
+                git(&repo, &["rev-parse", "refs/heads/main"]),
+                base,
+                "{scenario}"
+            );
+            if scenario == "dirty" {
+                assert_eq!(
+                    fs::read_to_string(repo.join("unchanged.txt")).unwrap(),
+                    "user edit\n"
+                );
+            }
+            fs::remove_dir_all(repo).unwrap();
+        }
+    }
+
+    fn write_sample_handoff(repo_dir: &Path, task_id: &str, path: &str, code: &str) -> String {
+        let id = TaskId::parse(task_id).unwrap();
+        let base = CommitOid::parse(&"1".repeat(40)).unwrap();
+        let candidate = CommitOid::parse(&"2".repeat(40)).unwrap();
+        let rel = RelPath::parse(path).unwrap();
+        let handoff = build_spec_handoff(
+            candidate,
+            &[(rel, code.to_string())],
+            VerifierKind::RustKani,
+            CheckerVerdict {
+                status: VerdictStatus::Pass,
+                reason: "all checks passed".to_string(),
+                checks_passed: 2,
+                probes_satisfied: 1,
+            },
+            Some("Safe addition checked.".to_string()),
+        );
+        let digest = handoff.spec_digest.to_hex();
+        let record = PersistedHandoff {
+            task_id: id.clone(),
+            base_commit: base,
+            verifier: VerifierKind::RustKani,
+            handoff,
+        };
+        let target = handoff_path_for(repo_dir, &id);
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::write(&target, handoff_to_json(&record)).unwrap();
+        digest
+    }
+
+    #[test]
+    fn lists_complete_persisted_handoffs_and_skips_temp_corrupt_and_invalid_files() {
+        let repo = unique_temp_dir("bridge-handoffs");
+
+        assert!(list_persisted_handoffs(&repo).unwrap().is_empty());
+
+        let digest_b = write_sample_handoff(
+            &repo,
+            "task-b",
+            "src/b.rs",
+            "pub fn b() -> u32 { 1 }\nassert!(true);\n",
+        );
+        let digest_a = write_sample_handoff(
+            &repo,
+            "task-a",
+            "src/a.rs",
+            "pub fn a() -> u32 { 2 }\nkani::cover!(true);\n",
+        );
+
+        let handoffs_dir = repo.join(".verity").join("handoffs");
+        fs::write(handoffs_dir.join("task-c.json.tmp.9999"), "{half written").unwrap();
+        fs::write(handoffs_dir.join("task-corrupt.json"), "{not valid json").unwrap();
+        fs::write(handoffs_dir.join("bad name!.json"), "{}").unwrap();
+
+        let listed = list_persisted_handoffs(&repo).unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].task_id, "task-a");
+        assert_eq!(listed[0].spec_digest, digest_a);
+        assert_eq!(listed[1].task_id, "task-b");
+        assert_eq!(listed[1].spec_digest, digest_b);
+
+        assert_eq!(listed[0].verifier, "kani");
+        assert!(listed[0].hygiene_clean);
+        assert_eq!(listed[0].verdict.status, "pass");
+        assert_eq!(listed[0].changed_paths, vec!["src/a.rs"]);
+        assert_eq!(
+            listed[0].back_translation.as_deref(),
+            Some("Safe addition checked.")
+        );
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn delegation_keys_normalize_paths_and_shutdown_is_bounded() {
+        let repo = unique_temp_dir("bridge-deleg-key");
+        let k1 = normalize_delegation_key(&repo.to_string_lossy(), "task-1");
+        let k2 = normalize_delegation_key(&repo.join(".").to_string_lossy(), " task-1 ");
+        assert_eq!(k1, k2);
+
+        let active = ActiveDelegations::default();
+        let token = Arc::new(AtomicBool::new(false));
+        active.tasks.lock().unwrap().insert(k1, Arc::clone(&token));
+
+        let start = Instant::now();
+        active.shutdown_with_timeout(Duration::from_millis(120));
+        assert!(token.load(Ordering::Acquire));
+        assert!(active.closing.load(Ordering::Acquire));
+        assert!(start.elapsed() < Duration::from_secs(2));
+
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn purge_session_subagents_removes_only_owned_delegations() {
+        let repo = unique_temp_dir("bridge-purge-session-subagents");
+        let deleg_root = repo.join(".git").join("verity-delegations");
+        fs::create_dir_all(deleg_root.join("task-owned")).unwrap();
+        fs::create_dir_all(deleg_root.join("task-other")).unwrap();
+        fs::create_dir_all(deleg_root.join("task-legacy")).unwrap();
+        record_session_subagent_link(&repo, "task-owned", "sess-a");
+        record_session_subagent_link(&repo, "task-other", "sess-b");
+
+        let purged_scoped = purge_session_subagents(&repo, "sess-a");
+        assert_eq!(purged_scoped, vec!["task-owned".to_string()]);
+        assert!(!deleg_root.join("task-owned").exists());
+        assert!(deleg_root.join("task-other").exists());
+        assert!(deleg_root.join("task-legacy").exists());
+
+        let purged_last = purge_session_subagents(&repo, "sess-b");
+        assert_eq!(purged_last, vec!["task-other".to_string()]);
+        assert!(!deleg_root.join("task-other").exists());
+        assert!(deleg_root.join("task-legacy").exists());
+        assert!(load_session_subagent_links(&repo).is_empty());
+
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn reads_subagent_transcript_jsonl_and_synthesizes_summary_fallback() {
+        let repo = unique_temp_dir("bridge-subagent-transcript");
+        let task_dir = repo.join(".verity").join("delegations").join("task-alpha");
+        fs::create_dir_all(&task_dir).unwrap();
+        fs::write(
+            task_dir.join("request.json"),
+            r#"{"goal":"Audit parser edge cases"}"#,
+        )
+        .unwrap();
+        fs::write(
+            task_dir.join("result.json"),
+            r#"{"summary":"Found 2 edge cases","elapsedMs":4500}"#,
+        )
+        .unwrap();
+
+        let fallback = read_subagent_transcript(&repo, "task-alpha").unwrap();
+        assert_eq!(fallback.task_id, "task-alpha");
+        assert_eq!(fallback.prompt, "Audit parser edge cases");
+        assert_eq!(fallback.summary, "Found 2 edge cases");
+        assert_eq!(fallback.worked_duration_secs, Some(4.5));
+        assert_eq!(fallback.entries.len(), 1);
+        assert_eq!(fallback.entries[0].role, "assistant");
+        assert_eq!(fallback.entries[0].text, "Found 2 edge cases");
+
+        fs::write(
+            task_dir.join("worker.jsonl"),
+            concat!(
+                r#"{"type":"message_end","id":"e1","message":{"role":"assistant","timestamp":1700000001000,"content":[{"type":"thinking","thinking":"Checking bounds"},{"type":"toolCall","name":"read"},{"type":"text","text":"Inspecting parser.rs"}]}}"#,
+                "\n",
+                r#"{"id":"e2","role":"toolResult","text":"ok","thinking":null,"toolName":"read","timestampMs":1700000002000}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        let detailed = read_subagent_transcript(&repo, "task-alpha").unwrap();
+        assert_eq!(detailed.entries.len(), 2);
+        assert_eq!(detailed.entries[0].id, "e1");
+        assert_eq!(detailed.entries[0].role, "assistant");
+        assert_eq!(detailed.entries[0].text, "Inspecting parser.rs");
+        assert_eq!(
+            detailed.entries[0].thinking.as_deref(),
+            Some("Checking bounds")
+        );
+        assert_eq!(detailed.entries[0].tool_name.as_deref(), Some("read"));
+        assert_eq!(detailed.entries[0].timestamp_ms, Some(1700000001000));
+        assert_eq!(detailed.entries[1].role, "tool");
+        assert_eq!(detailed.entries[1].tool_name.as_deref(), Some("read"));
+        assert_eq!(detailed.entries[1].tool_result.as_deref(), Some("ok"));
+
+        assert!(read_subagent_transcript(&repo, "missing-task").is_err());
+
+        let _ = fs::remove_dir_all(&repo);
+    }
+}
