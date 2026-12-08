@@ -8,6 +8,7 @@ pub mod git_parse;
 pub mod handoff;
 pub mod hygiene;
 pub mod json;
+pub mod kani_discover;
 pub mod mcp;
 pub mod sha256;
 pub mod types;
