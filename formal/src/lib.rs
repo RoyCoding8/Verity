@@ -11,3 +11,7 @@ mod check_policy_laws;
 mod desktop_core_laws;
 #[cfg(kani)]
 mod json_laws;
+#[cfg(kani)]
+mod provider_laws;
+#[cfg(kani)]
+mod runtime_core_laws;
