@@ -3,8 +3,8 @@ use crate::fs_util::{
     read_json_or_default_typed, JsonReadError,
 };
 use serde::{Deserialize, Serialize};
-use std::env;
 use std::collections::HashSet;
+use std::env;
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};

@@ -1,7 +1,7 @@
 use super::journal::RestoreJournal;
 use super::{shadow_git_dir_for_project, validate_rel_path, validate_tree_oid, SNAPSHOT_GIT_LOCK};
-use std::collections::HashMap;
 use crate::projects::normalize_project_path;
+use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};

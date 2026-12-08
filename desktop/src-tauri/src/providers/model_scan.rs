@@ -1,6 +1,6 @@
 use super::store::{parse_provider_api, ProviderApi, ProviderModelScanInput, ProviderStore};
-use serde::Deserialize;
 use super::STORE_WRITE_LOCK;
+use serde::Deserialize;
 use std::io::Read;
 use std::path::Path;
 use std::time::Duration;
