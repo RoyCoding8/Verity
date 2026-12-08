@@ -14,6 +14,7 @@ pub mod mcp;
 pub mod mcp_config;
 pub mod pi_wire;
 pub mod provider;
+pub mod restore_policy;
 pub mod sha256;
 pub mod types;
 pub mod url;
@@ -53,6 +54,10 @@ pub use provider::{
     provider_env_key_name, validate_external_open_url, validate_external_open_url_bytes,
     validate_external_sign_in_url, validate_provider_id, validate_provider_id_bytes,
     validate_provider_url, validate_provider_url_bytes, ProviderError,
+};
+pub use restore_policy::{
+    classify_restore_entry, select_checkpoint_index, CheckpointCandidate, CheckpointMatch,
+    RestoreDiffStatus, RestoreEntryAction,
 };
 pub use types::{sha256_bytes, CommitOid, RelPath, SpecDigest, TaskId, TypeError, VerifierKind};
 pub use verdict::{
