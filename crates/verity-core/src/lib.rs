@@ -5,6 +5,7 @@ pub mod check_policy;
 pub mod delegation;
 pub mod extension_ui_core;
 pub mod git_parse;
+pub mod handoff;
 pub mod hygiene;
 pub mod json;
 pub mod mcp;
@@ -26,6 +27,13 @@ pub use git_parse::{
     parse_merge_tree_z, parse_porcelain_v2_branch, parse_raw_diff_z, GitPorcelainSummary,
     MergeAction, MergeOutcome,
 };
+pub use handoff::{
+    build_spec_handoff, can_approve_with_digest, can_approve_with_digest_core,
+    candidate_spec_digest, extract_spec_only, parse_verdict_status, parse_verifier_kind,
+    verdict_status_str, verifier_kind_str, HandoffApprovalError, PersistedHandoff, SpecHandoff,
+};
+#[cfg(not(verus_only))]
+pub use handoff::{handoff_to_json, parse_handoff_json};
 pub use mcp::{
     is_valid_jsonrpc_number_id, parse_mcp_envelope, validate_jsonrpc_id, McpEnvelope,
     McpEnvelopeError,
