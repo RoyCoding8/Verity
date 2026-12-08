@@ -1,2 +1,5 @@
 target/
+/.verity/
+.worktrees/
+tmp/
 .DS_Store
