@@ -359,3 +359,152 @@ pub fn validate_external_open_url(raw: &str) -> Result<String, ProviderError> {
     validate_external_open_url_bytes(trimmed.as_bytes())?;
     Ok(trimmed.to_string())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_ipv6_bracket_literals_and_ports_beyond_kani_range() {
+        for valid in [
+            "http://[::1]:8080/v1",
+            "https://[::1]:443/v1",
+            "https://[2001:db8::1]/v1",
+            "https://[2001:db8:85a3:0:0:8a2e:370:7334]:8443/v1",
+            "https://[::ffff:127.0.0.1]:8080/v1",
+            "https://[1:2:3:4:5:6:192.0.2.1]/v1",
+            "https://[1::]/v1",
+            "https://[::]/v1",
+        ] {
+            assert!(
+                validate_provider_url(valid).is_ok(),
+                "expected valid IPv6 URL: {valid}"
+            );
+        }
+
+        for invalid in [
+            "https://[:]/v1",
+            "https://[:::]/v1",
+            "https://[:1]/v1",
+            "https://[1:]/v1",
+            "https://[1::2::3]/v1",
+            "https://[12345::1]/v1",
+            "https://[1:2:3:4:5:6:7:8:9]/v1",
+            "https://[1:2:3:4:5:6:7::8]/v1",
+            "https://[1:2:3:4:5:6:7:1.2.3.4]/v1",
+            "https://[::ffff:999.0.0.1]/v1",
+            "https://[::1.2.3]/v1",
+            "https://[::1.2.3.4:5]/v1",
+            "https://[192.168.1.1::]/v1",
+            "https://[::1]:/v1",
+            "https://[::1]:0/v1",
+            "https://[::1]:65536/v1",
+            "https://[::1]:080/v1",
+            "https://[::1]extra/v1",
+            "https://[::1/v1",
+            "https://[]/v1",
+        ] {
+            assert!(
+                validate_provider_url(invalid).is_err(),
+                "expected invalid IPv6 URL: {invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn enforces_reg_host_label_and_documented_at_policy() {
+        assert!(validate_provider_url("https://api-1.example.com:8443/v1").is_ok());
+        assert!(validate_provider_url("https://192.168.1.10:8080/v1").is_ok());
+        assert_eq!(
+            validate_provider_url("https://a.-b.com/v1"),
+            Err(ProviderError::InvalidHost)
+        );
+        assert_eq!(
+            validate_provider_url("https://a-.b.com/v1"),
+            Err(ProviderError::InvalidHost)
+        );
+        assert_eq!(
+            validate_provider_url("https://api.example.com/@org/v1"),
+            Err(ProviderError::EmbeddedCredentials)
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_all_numeric_dotted_hosts_and_accepts_valid_ipv4() {
+        assert!(validate_provider_url("https://127.0.0.1/v1").is_ok());
+        assert!(validate_provider_url("http://127.0.0.1/v1").is_ok());
+        for invalid in [
+            "https://999.999.999.999/v1",
+            "https://1.2.3/v1",
+            "https://1.2.3.4.5/v1",
+            "https://01.2.3.4/v1",
+            "https://127.0.0.256/v1",
+        ] {
+            assert_eq!(
+                validate_provider_url(invalid),
+                Err(ProviderError::InvalidHost),
+                "expected InvalidHost for {invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn external_open_url_allows_query_and_fragment_and_rejects_credentials() {
+        assert_eq!(
+            validate_external_open_url("  https://example.com/docs?q=1&b=2#top  "),
+            Ok("https://example.com/docs?q=1&b=2#top".to_string())
+        );
+        assert_eq!(
+            validate_external_open_url("http://localhost:3000/?foo=bar#sec"),
+            Ok("http://localhost:3000/?foo=bar#sec".to_string())
+        );
+        assert_eq!(
+            validate_external_open_url("https://example.com/@user?email=a@b.com"),
+            Ok("https://example.com/@user?email=a@b.com".to_string())
+        );
+        assert_eq!(
+            validate_external_open_url("https://user:pass@example.com/"),
+            Err(ProviderError::EmbeddedCredentials)
+        );
+        assert_eq!(
+            validate_external_open_url("http://example.com/"),
+            Err(ProviderError::HttpsRequired)
+        );
+        assert_eq!(
+            validate_external_open_url("javascript:alert(1)"),
+            Err(ProviderError::InvalidScheme)
+        );
+        assert_eq!(
+            validate_external_open_url("https://example.com/a b"),
+            Err(ProviderError::WhitespaceNotAllowed)
+        );
+        assert_eq!(
+            validate_external_open_url("https://example.com/\x00"),
+            Err(ProviderError::ControlCharNotAllowed)
+        );
+    }
+
+    #[test]
+    fn accepts_ascii_case_insensitive_http_and_https_schemes() {
+        assert_eq!(
+            validate_external_open_url("HTTPS://example.test/report"),
+            Ok("HTTPS://example.test/report".to_string())
+        );
+        assert!(validate_provider_url("HTTPS://example.test/report").is_ok());
+        assert!(validate_provider_url("HtTpS://example.test/v1").is_ok());
+        assert!(validate_provider_url("HTTP://127.0.0.1:8080/v1").is_ok());
+        assert_eq!(
+            validate_external_open_url("HTTP://127.0.0.1:8080/v1"),
+            Ok("HTTP://127.0.0.1:8080/v1".to_string())
+        );
+        assert!(validate_external_sign_in_url("HTTPS://example.test/auth").is_ok());
+        assert_eq!(
+            validate_external_sign_in_url("HTTP://127.0.0.1:8080/v1"),
+            Err(ProviderError::HttpsRequired)
+        );
+        assert_eq!(
+            validate_provider_url("HTTP://example.test/v1"),
+            Err(ProviderError::HttpsRequired)
+        );
+    }
+}
