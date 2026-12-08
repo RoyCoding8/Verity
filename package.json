@@ -5,8 +5,12 @@
   "license": "Apache-2.0",
   "description": "Verity: local-first desktop app and CLI for verified Pi coding-agent delegation",
   "scripts": {
-    "setup": "npm --prefix desktop/ui install",
+    "setup": "npm --prefix desktop install && npm --prefix desktop/ui install",
     "dev": "npm --prefix desktop/ui run dev",
-    "build": "npm --prefix desktop/ui run build"
+    "build": "npm --prefix desktop/ui run build",
+    "tauri": "npm --prefix desktop run tauri --",
+    "tauri:dev": "npm --prefix desktop run tauri:dev",
+    "tauri:build": "npm --prefix desktop run tauri:build",
+    "sidecar:prepare": "node desktop/scripts/prepare-sidecar.mjs"
   }
 }
