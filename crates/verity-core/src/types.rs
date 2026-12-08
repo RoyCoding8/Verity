@@ -340,3 +340,91 @@ pub enum VerifierKind {
     RustKani,
     Lean4Comparator,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn task_id_rejects_windows_reserved_and_unsafe_names_beyond_kani_range() {
+        for bad in [
+            "CON",
+            "con",
+            "prn.txt",
+            "AUX.json",
+            "nul.",
+            "COM1",
+            "com9.log",
+            "LPT1",
+            "lpt9.json",
+            ".git",
+            ".GIT",
+            ".git.",
+            "task.",
+        ] {
+            assert!(
+                TaskId::parse(bad).is_err(),
+                "expected TaskId rejection for {bad}"
+            );
+        }
+        assert_eq!(TaskId::parse("CON"), Err(TypeError::ReservedDeviceName));
+        assert_eq!(
+            TaskId::parse("com1.json"),
+            Err(TypeError::ReservedDeviceName)
+        );
+        assert_eq!(TaskId::parse(".git"), Err(TypeError::DotGitSegment));
+        assert_eq!(TaskId::parse(&"a".repeat(129)), Err(TypeError::EmptyTaskId));
+
+        assert!(TaskId::parse("task-1.v2_alpha").is_ok());
+        assert!(TaskId::parse(&"a".repeat(128)).is_ok());
+    }
+
+    #[test]
+    fn rel_path_rejects_unsafe_windows_and_root_classifications_beyond_kani_range() {
+        assert_eq!(RelPath::parse("/"), Err(TypeError::AbsolutePath));
+        assert_eq!(RelPath::parse("///"), Err(TypeError::AbsolutePath));
+        assert_eq!(
+            RelPath::parse("src/CON.txt"),
+            Err(TypeError::ReservedDeviceName)
+        );
+        assert_eq!(
+            RelPath::parse("src/CON .txt"),
+            Err(TypeError::ReservedDeviceName)
+        );
+        assert_eq!(
+            RelPath::parse("src/CONIN$"),
+            Err(TypeError::ReservedDeviceName)
+        );
+        assert_eq!(
+            RelPath::parse("src/conout$.log"),
+            Err(TypeError::ReservedDeviceName)
+        );
+        assert_eq!(
+            RelPath::parse("src/lpt³.txt"),
+            Err(TypeError::ReservedDeviceName)
+        );
+        assert_eq!(
+            RelPath::parse("src/.git./config"),
+            Err(TypeError::DotGitSegment)
+        );
+        assert_eq!(
+            RelPath::parse("src/.git /config"),
+            Err(TypeError::DotGitSegment)
+        );
+        assert_eq!(
+            RelPath::parse("src/file.txt:stream"),
+            Err(TypeError::AbsolutePath)
+        );
+        assert_eq!(
+            RelPath::parse("Cargo.toml."),
+            Err(TypeError::TraversalSegment)
+        );
+        assert_eq!(
+            RelPath::parse("Cargo.toml "),
+            Err(TypeError::TraversalSegment)
+        );
+
+        assert_eq!(RelPath::parse("src/").unwrap().as_str(), "src");
+        assert!(RelPath::parse(".github/workflows/ci.yml").is_ok());
+    }
+}
