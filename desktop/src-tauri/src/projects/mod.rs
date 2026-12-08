@@ -1,5 +1,11 @@
+pub mod inspector;
 mod registry;
 mod scanner;
+
+pub use inspector::{
+    git_init_repo, git_repo_status, open_in_file_explorer, parse_git_status_porcelain_v2,
+    GitRepoStatus,
+};
 
 pub use crate::fs_util::default_verity_home;
 pub(crate) use registry::try_load_archived_session_ids_from;

@@ -1,5 +1,8 @@
+mod parsers;
+mod workspace_stream;
 
 pub use crate::projects::{PiProject, PiSessionSummary};
+pub use parsers::*;
 
 use crate::attachments::{validate_pending_attachments, PendingAttachment};
 use crate::extension_ui::{
@@ -27,6 +30,12 @@ use crate::snapshots::{
     recover_project_restore, redo_last_revert, redo_targeted_revert_checked,
     revert_to_snapshot_for_session, save_last_redo,
 };
+use parsers::{
+    fallback_model, fork_candidate_items, has_transcript, models_from_providers,
+    normalize_session_stats_value, opt_bool, parse_data_json, require_non_empty,
+    resolve_export_html_path, resolve_model_label, rpc_response_to_serde_value,
+    validate_queue_mode,
+};
 use std::collections::{HashMap, HashSet};
 use std::env;
 #[cfg(test)]
@@ -40,6 +49,7 @@ use tauri::{AppHandle, Emitter, Runtime, State};
 #[cfg(test)]
 use verity_core::json::parse_json;
 use verity_core::json::JsonValue;
+use workspace_stream::{WorkspaceEmitter, WorkspacePhase, WorkspaceStream};
 
 pub const PI_EVENT_NAME: &str = "pi:event";
 

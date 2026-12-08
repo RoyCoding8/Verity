@@ -1,9 +1,24 @@
+mod checkpoints;
+mod git;
+mod journal;
 
+pub use checkpoints::*;
+pub use git::capture_snapshot;
+pub use journal::{
+    discard_interrupted_restore, recover_project_restore, redo_targeted_revert,
+    redo_targeted_revert_checked, revert_to_snapshot, revert_to_snapshot_for_session,
+};
 
 use crate::fs_util::default_verity_home;
 #[cfg(test)]
 use crate::fs_util::read_json_or_default;
 use crate::projects::normalize_project_path;
+#[cfg(test)]
+use checkpoints::CHECKPOINT_TMP_COUNTER;
+#[cfg(test)]
+use git::{clean_git_command, run_git};
+#[cfg(test)]
+use journal::RestoreJournal;
 use serde::{Deserialize, Serialize};
 #[cfg(test)]
 use std::fs;
