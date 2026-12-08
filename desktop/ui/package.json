@@ -1,0 +1,29 @@
+{
+  "name": "verity-desktop-ui",
+  "version": "0.2.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "description": "React 19 Material Design 3 frontend for Verity Desktop",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc --noEmit && vite build",
+    "test": "node --test src/verify/piStore.laws.mjs src/verify/verificationViews.test.mjs src/verify/delegation.test.mjs"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "^2.2.0",
+    "micromark": "^4.0.3",
+    "micromark-extension-gfm": "^3.0.0",
+    "micromark-util-sanitize-uri": "^2.0.1",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  },
+  "devDependencies": {
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@vitejs/plugin-react": "^4.3.4",
+    "typescript": "^5.7.3",
+    "vite": "^6.1.0"
+  }
+}
