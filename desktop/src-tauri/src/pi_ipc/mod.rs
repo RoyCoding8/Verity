@@ -2490,4 +2490,1401 @@ impl PiAppState {
         }
         self.bootstrap_with_sink(event_sink)
     }
+
+    pub fn delete_session_with_sink(
+        &self,
+        event_sink: EventSink,
+        session_id: String,
+    ) -> Result<PiBootstrapData, String> {
+        let _workspace = self.lock_workspace();
+        let session_id = require_non_empty("sessionId", &session_id)?;
+        let (projects, active_project) = self.snapshot_projects();
+        let archived_ids = try_load_archived_session_ids_from(&self.inner.session_meta_path)?;
+        let disk_sessions = self.scan_all_project_sessions(&projects, &archived_ids);
+
+        let target_disk = disk_sessions.iter().find(|s| s.id == session_id);
+        let target_project_path = target_disk
+            .and_then(|s| projects.iter().find(|p| p.id == s.project_id))
+            .map(|p| PathBuf::from(&p.path))
+            .unwrap_or_else(|| PathBuf::from(&active_project.path));
+        let mut target_path = target_disk.map(|s| s.path.clone()).unwrap_or_default();
+
+        let tracked_active_id = self
+            .inner
+            .active_session_id
+            .lock()
+            .expect("active_session_id lock poisoned")
+            .clone();
+
+        let workspace_stream_mode = self.stream().emit.is_some();
+        let need_live_probe = tracked_active_id.as_deref() == Some(session_id.as_str())
+            || tracked_active_id.is_none();
+        let live_sup = if need_live_probe && !workspace_stream_mode {
+            self.live_supervisor().or_else(|| {
+                self.ensure_supervisor_with_sink(Arc::clone(&event_sink))
+                    .ok()
+            })
+        } else {
+            self.live_supervisor()
+        };
+        let live_session = if need_live_probe {
+            live_sup.as_ref().and_then(|sup| {
+                sup.rpc(PiRpcCommand::GetState)
+                    .ok()
+                    .and_then(|r| parse_data_json(&r))
+                    .map(|v| parse_session_summary(&v, &active_project.id, "session-1", "Untitled"))
+            })
+        } else {
+            None
+        };
+
+        if target_path.trim().is_empty() {
+            if let Some(ref live) = live_session {
+                if live.id == session_id && !live.path.trim().is_empty() {
+                    target_path = live.path.clone();
+                }
+            }
+        }
+
+        let is_active = live_sup.is_some()
+            && (tracked_active_id.as_deref() == Some(session_id.as_str())
+                || live_session
+                    .as_ref()
+                    .is_some_and(|live| live.id == session_id));
+
+        let registry = ProjectRegistry {
+            projects,
+            active_project_path: Some(active_project.path.clone()),
+        };
+
+        if !is_active {
+            if let Some(pooled) = self
+                .inner
+                .session_pool
+                .lock()
+                .expect("session_pool lock poisoned")
+                .take(&session_id)
+            {
+                let is_current_active = self
+                    .live_supervisor()
+                    .is_some_and(|active| Arc::ptr_eq(&active, &pooled));
+                if !is_current_active {
+                    pooled.shutdown();
+                }
+            }
+            if !target_path.trim().is_empty() {
+                let removed = delete_session_file_with_root(
+                    &target_path,
+                    default_pi_sessions_root().as_deref(),
+                    Some(&registry),
+                )?;
+                if !removed && target_disk.is_some() {
+                    return Err(format!(
+                        "Session file was not found on disk: {}",
+                        target_path
+                    ));
+                }
+            } else if target_disk.is_some() {
+                return Err(format!(
+                    "Session '{}' has no file path to delete.",
+                    session_id
+                ));
+            }
+            crate::verity_bridge::purge_session_subagents(&target_project_path, &session_id);
+            if tracked_active_id.as_deref() == Some(session_id.as_str()) {
+                *self
+                    .inner
+                    .active_session_id
+                    .lock()
+                    .expect("active_session_id lock poisoned") = None;
+            }
+            if let Some(owner_project_id) = target_disk.map(|s| s.project_id.clone()) {
+                let is_last = self
+                    .inner
+                    .registry
+                    .lock()
+                    .expect("registry lock poisoned")
+                    .projects
+                    .iter()
+                    .any(|p| {
+                        p.id == owner_project_id
+                            && p.last_session_id.as_deref() == Some(session_id.as_str())
+                    });
+                if is_last {
+                    self.record_project_last_session(&owner_project_id, None);
+                }
+            }
+            set_session_archived_at(&self.inner.session_meta_path, &session_id, false)?;
+            if self.live_supervisor().is_none() && workspace_stream_mode {
+                let err = self.stream().last_error.clone();
+                return Ok(self.disconnected_bootstrap_snapshot(err));
+            }
+            return self.bootstrap_with_sink(event_sink);
+        }
+
+        let replacement = disk_sessions.iter().find(|session| {
+            session.project_id == active_project.id
+                && session.id != session_id
+                && !session.archived
+                && !session.path.trim().is_empty()
+        });
+
+        let sup = live_sup
+            .as_ref()
+            .ok_or("Cannot leave the active chat while Pi is unavailable.")?;
+
+        if !sup.activity().is_idle() {
+            {
+                let _transition = self.inner.lock_supervisors()?;
+                let mut active_slot = self
+                    .inner
+                    .supervisor
+                    .lock()
+                    .expect("supervisor lock poisoned");
+                if active_slot
+                    .as_ref()
+                    .is_some_and(|cur| Arc::ptr_eq(cur, sup))
+                {
+                    active_slot.take();
+                }
+                let mut pool = self
+                    .inner
+                    .session_pool
+                    .lock()
+                    .expect("session_pool lock poisoned");
+                pool.take(&session_id);
+                pool.remove_ptr(sup);
+            }
+            sup.shutdown();
+            if !target_path.trim().is_empty() {
+                delete_session_file_with_root(
+                    &target_path,
+                    default_pi_sessions_root().as_deref(),
+                    Some(&registry),
+                )?;
+            }
+            crate::verity_bridge::purge_session_subagents(&target_project_path, &session_id);
+            *self
+                .inner
+                .active_session_id
+                .lock()
+                .expect("active_session_id lock poisoned") = None;
+            set_session_archived_at(&self.inner.session_meta_path, &session_id, false)?;
+            if let Some(next) = replacement {
+                let pooled_next = self
+                    .inner
+                    .session_pool
+                    .lock()
+                    .expect("session_pool lock poisoned")
+                    .get_live(&next.id, &active_project.id);
+                if let Some(next_sup) = pooled_next {
+                    let _transition = self.inner.lock_supervisors()?;
+                    *self
+                        .inner
+                        .supervisor
+                        .lock()
+                        .expect("supervisor lock poisoned") = Some(Arc::clone(&next_sup));
+                    *self
+                        .inner
+                        .active_session_id
+                        .lock()
+                        .expect("active_session_id lock poisoned") = Some(next.id.clone());
+                } else if let Ok(fresh_sup) =
+                    self.ensure_supervisor_with_sink(Arc::clone(&event_sink))
+                {
+                    let _ = fresh_sup.rpc(PiRpcCommand::SwitchSession {
+                        session_path: next.path.clone(),
+                    });
+                    if let Ok(confirmed) =
+                        self.active_session_summary(&fresh_sup, &active_project.id)
+                    {
+                        *self
+                            .inner
+                            .active_session_id
+                            .lock()
+                            .expect("active_session_id lock poisoned") = Some(confirmed.id.clone());
+                        self.register_session_supervisor(
+                            &confirmed.id,
+                            &active_project.id,
+                            &fresh_sup,
+                        );
+                    }
+                }
+            }
+            return self.bootstrap_with_sink(event_sink);
+        }
+
+        let pooled_replacement = replacement.and_then(|next| {
+            self.inner
+                .session_pool
+                .lock()
+                .expect("session_pool lock poisoned")
+                .get_live(&next.id, &active_project.id)
+                .filter(|next_sup| !Arc::ptr_eq(next_sup, sup))
+                .map(|next_sup| (next.id.clone(), next_sup))
+        });
+        if let Some((next_id, next_sup)) = pooled_replacement {
+            let old_sup = {
+                let _transition = self.inner.lock_supervisors()?;
+                let mut pool = self
+                    .inner
+                    .session_pool
+                    .lock()
+                    .expect("session_pool lock poisoned");
+                pool.take(&session_id);
+                pool.remove_ptr(sup);
+                let mut active_slot = self
+                    .inner
+                    .supervisor
+                    .lock()
+                    .expect("supervisor lock poisoned");
+                active_slot.replace(Arc::clone(&next_sup))
+            };
+            if let Some(old_sup) = old_sup {
+                old_sup.shutdown();
+            }
+            if !target_path.trim().is_empty() {
+                delete_session_file_with_root(
+                    &target_path,
+                    default_pi_sessions_root().as_deref(),
+                    Some(&registry),
+                )?;
+            }
+            *self
+                .inner
+                .active_session_id
+                .lock()
+                .expect("active_session_id lock poisoned") = Some(next_id.clone());
+            crate::verity_bridge::purge_session_subagents(&target_project_path, &session_id);
+            self.register_session_supervisor(&next_id, &active_project.id, &next_sup);
+            set_session_archived_at(&self.inner.session_meta_path, &session_id, false)?;
+            return self.bootstrap_with_sink(event_sink);
+        }
+
+        let response = if let Some(next) = replacement {
+            sup.rpc(PiRpcCommand::SwitchSession {
+                session_path: next.path.clone(),
+            })
+        } else {
+            sup.rpc(PiRpcCommand::NewSession {
+                parent_session: None,
+            })
+        }
+        .map_err(|e| e.to_string())?;
+        if activation_cancelled(&response) {
+            return Err("Pi cancelled leaving the active chat.".to_string());
+        }
+        let confirmed = self.active_session_summary(sup, &active_project.id)?;
+        if confirmed.id == session_id || replacement.is_some_and(|next| next.id != confirmed.id) {
+            return Err("Pi did not leave the active chat.".to_string());
+        }
+
+        if let Some(stale_pooled) = self
+            .inner
+            .session_pool
+            .lock()
+            .expect("session_pool lock poisoned")
+            .take(&session_id)
+        {
+            if !Arc::ptr_eq(&stale_pooled, sup) {
+                stale_pooled.shutdown();
+            }
+        }
+
+        if !target_path.trim().is_empty() {
+            let first_attempt = delete_session_file_with_root(
+                &target_path,
+                default_pi_sessions_root().as_deref(),
+                Some(&registry),
+            );
+            if let Err(first_err) = first_attempt {
+                // On Windows, the running Pi process can still hold an open file handle on the
+                // old session JSONL even after SwitchSession/NewSession. Shut down the supervisor
+                // cleanly, retry unlink once, and let bootstrap respawn on demand.
+                {
+                    let _transition = self.inner.lock_supervisors()?;
+                    let mut active_slot = self
+                        .inner
+                        .supervisor
+                        .lock()
+                        .expect("supervisor lock poisoned");
+                    if active_slot
+                        .as_ref()
+                        .is_some_and(|cur| Arc::ptr_eq(cur, sup))
+                    {
+                        active_slot.take();
+                    }
+                    let mut pool = self
+                        .inner
+                        .session_pool
+                        .lock()
+                        .expect("session_pool lock poisoned");
+                    pool.take(&session_id);
+                    pool.remove_ptr(sup);
+                }
+                sup.shutdown();
+                if let Err(retry_err) = delete_session_file_with_root(
+                    &target_path,
+                    default_pi_sessions_root().as_deref(),
+                    Some(&registry),
+                ) {
+                    return Err(format!(
+                        "{first_err}; retry after shutdown failed: {retry_err}"
+                    ));
+                }
+                crate::verity_bridge::purge_session_subagents(&target_project_path, &session_id);
+                *self
+                    .inner
+                    .active_session_id
+                    .lock()
+                    .expect("active_session_id lock poisoned") = None;
+                set_session_archived_at(&self.inner.session_meta_path, &session_id, false)?;
+                return self.bootstrap_with_sink(event_sink);
+            }
+        }
+        crate::verity_bridge::purge_session_subagents(&target_project_path, &session_id);
+        *self
+            .inner
+            .active_session_id
+            .lock()
+            .expect("active_session_id lock poisoned") = Some(confirmed.id.clone());
+        self.register_session_supervisor(&confirmed.id, &active_project.id, sup);
+        set_session_archived_at(&self.inner.session_meta_path, &session_id, false)?;
+
+        self.bootstrap_with_sink(event_sink)
+    }
+
+    fn active_session_summary(
+        &self,
+        sup: &PiSessionSupervisor,
+        project_id: &str,
+    ) -> Result<PiSessionSummary, String> {
+        let state = sup.rpc(PiRpcCommand::GetState).map_err(|e| e.to_string())?;
+        let data = parse_data_json(&state).ok_or("Pi did not return its active session.")?;
+        let mut session = parse_session_summary(&data, project_id, "", "");
+        if session.id.is_empty() || session.project_id != project_id {
+            return Err(
+                "Pi did not confirm the active session for the selected project.".to_string(),
+            );
+        }
+        let archived = load_archived_session_ids_from(&self.inner.session_meta_path);
+        if session.name.trim().is_empty() {
+            let (projects, _) = self.snapshot_projects();
+            let proj_sessions = projects
+                .iter()
+                .find(|p| p.id == project_id)
+                .map(|p| {
+                    scan_project_sessions_with_archived(project_id, Path::new(&p.path), &archived)
+                })
+                .unwrap_or_default();
+            session.name = resolve_fallback_session_name(
+                &proj_sessions,
+                project_id,
+                &session.id,
+                &session.path,
+            );
+        }
+        session.archived = archived.contains(&session.id);
+        Ok(session)
+    }
+
+    fn confirmed_session(
+        &self,
+        sup: &PiSessionSupervisor,
+        project_id: &str,
+    ) -> Result<SessionWithMessages, String> {
+        let mut session = self.active_session_summary(sup, project_id)?;
+        let response = sup
+            .rpc(PiRpcCommand::GetMessages)
+            .map_err(|e| e.to_string())?;
+        let mut messages = parse_data_json(&response)
+            .filter(has_transcript)
+            .map(|data| parse_chat_messages(&data))
+            .ok_or("Pi did not return its active transcript.")?;
+        self.reconcile_hydrated_messages(sup, &session.path, &mut messages);
+        session.message_count = messages.len();
+        Ok(SessionWithMessages { session, messages })
+    }
+
+    fn staged_supervisor(
+        &self,
+        project: &PiProject,
+        event_sink: EventSink,
+    ) -> Result<(Arc<PiSessionSupervisor>, Arc<AtomicBool>), String> {
+        let project_path = PathBuf::from(&project.path);
+        recover_project_restore(&project_path)?;
+        let _transition = self.inner.lock_supervisors()?;
+        if self
+            .inner
+            .pending_supervisor
+            .lock()
+            .expect("pending supervisor lock poisoned")
+            .is_some()
+        {
+            return Err(
+                "Another Pi session is still owned. Retry shutdown before continuing.".to_string(),
+            );
+        }
+        let current = self
+            .inner
+            .supervisor
+            .lock()
+            .expect("supervisor lock poisoned")
+            .clone();
+        if let Some(current) = current {
+            if current.shutdown_status() != ShutdownState::Running || !current.is_alive() {
+                PiAppStateInner::stop_supervisor(&self.inner.supervisor)?;
+            }
+        }
+        let committed = Arc::new(AtomicBool::new(false));
+        let route_events = Arc::clone(&committed);
+        let sink: EventSink = Arc::new(move |event| {
+            if route_events.load(Ordering::Acquire)
+                || matches!(event, PiUiEvent::ExtensionUiRequest { .. })
+            {
+                event_sink(event);
+            }
+        });
+        let sup = self.spawn_supervisor(project_path, sink)?;
+        *self
+            .inner
+            .pending_supervisor
+            .lock()
+            .expect("pending supervisor lock poisoned") = Some(Arc::clone(&sup));
+        Ok((sup, committed))
+    }
+
+    fn finish_staged<R>(
+        &self,
+        candidate: &Arc<PiSessionSupervisor>,
+        result: Result<R, String>,
+    ) -> Result<R, String> {
+        let still_pending = self
+            .inner
+            .pending_supervisor
+            .lock()
+            .expect("pending supervisor lock poisoned")
+            .as_ref()
+            .is_some_and(|pending| Arc::ptr_eq(pending, candidate));
+        if still_pending {
+            PiAppStateInner::stop_supervisor(&self.inner.pending_supervisor)?;
+        }
+        result
+    }
+
+    fn promote_staged(
+        &self,
+        candidate: &Arc<PiSessionSupervisor>,
+        committed: &AtomicBool,
+        updated: Option<ProjectRegistry>,
+        old_project_id: &str,
+    ) -> Result<(), String> {
+        let _transition = self.inner.lock_supervisors()?;
+        if candidate.shutdown_status() != ShutdownState::Running
+            || !candidate.is_alive()
+            || !self
+                .inner
+                .pending_supervisor
+                .lock()
+                .expect("pending supervisor lock poisoned")
+                .as_ref()
+                .is_some_and(|pending| Arc::ptr_eq(pending, candidate))
+        {
+            return Err(
+                "Pi session preparation was interrupted. Retry the session change.".to_string(),
+            );
+        }
+        self.persist_registry_and_park_locked(old_project_id, true, updated)?;
+        *self
+            .inner
+            .supervisor
+            .lock()
+            .expect("supervisor lock poisoned") = Some(Arc::clone(candidate));
+        self.inner
+            .pending_supervisor
+            .lock()
+            .expect("pending supervisor lock poisoned")
+            .take();
+        committed.store(true, Ordering::Release);
+        drop(_transition);
+        self.replay_pending_preferences(candidate);
+        Ok(())
+    }
+
+    fn stage_active_mutation<T>(
+        &self,
+        active: &PiSessionSupervisor,
+        project: &PiProject,
+        parent: &PiSessionSummary,
+        sink: EventSink,
+        operation: impl FnOnce(&PiSessionSupervisor) -> Result<T, String>,
+    ) -> Result<T, String> {
+        if self.stream().emit.is_none() {
+            return operation(active);
+        }
+        if parent.path.trim().is_empty() {
+            return Err("Pi did not return the session file needed to branch this chat.".into());
+        }
+        let (candidate, committed) = self.staged_supervisor(project, sink)?;
+        let result = (|| {
+            let response = candidate
+                .rpc(PiRpcCommand::SwitchSession {
+                    session_path: parent.path.clone(),
+                })
+                .map_err(|error| error.to_string())?;
+            if activation_cancelled(&response)
+                || self.active_session_summary(&candidate, &project.id)?.id != parent.id
+            {
+                return Err("Pi did not open the active chat for the replacement.".into());
+            }
+            let result = operation(&candidate)?;
+            self.promote_staged(&candidate, &committed, None, &project.id)?;
+            Ok(result)
+        })();
+        self.finish_staged(&candidate, result)
+    }
+
+    fn select_workspace_session(
+        &self,
+        event_sink: EventSink,
+        project_id: Option<&str>,
+        expected_session_id: Option<&str>,
+        operation: impl FnOnce(&PiSessionSupervisor, &PiProject) -> Result<PiRpcResponse, String>,
+    ) -> Result<Option<SessionWithMessages>, String> {
+        let _workspace = self.lock_workspace();
+        let (projects, current_project) = self.snapshot_projects();
+        let target = match project_id {
+            Some(id) => projects
+                .iter()
+                .find(|project| project.id == id)
+                .ok_or("Unknown project.")?,
+            None => &current_project,
+        };
+        self.require_no_draining_supervisor()?;
+
+        if let Some(target_sid) = expected_session_id {
+            let current_rev = self.inner.provider_config_rev.load(Ordering::Acquire);
+            let pooled = self
+                .inner
+                .session_pool
+                .lock()
+                .expect("session_pool lock poisoned")
+                .get_live(target_sid, &target.id);
+            let pooled = match pooled {
+                Some(reused)
+                    if reused.provider_config_rev() != current_rev
+                        && reused.activity().is_idle() =>
+                {
+                    self.inner
+                        .session_pool
+                        .lock()
+                        .expect("session_pool lock poisoned")
+                        .remove_ptr(&reused);
+                    let is_active = self
+                        .live_supervisor()
+                        .is_some_and(|cur| Arc::ptr_eq(&cur, &reused));
+                    if is_active {
+                        let _ = PiAppStateInner::stop_supervisor(&self.inner.supervisor);
+                    } else {
+                        reused.shutdown();
+                    }
+                    None
+                }
+                other => other,
+            };
+            if let Some(reused) = pooled {
+                let confirmed = self.confirmed_session(&reused, &target.id)?;
+                if confirmed.session.id == target_sid {
+                    let is_same = self
+                        .live_supervisor()
+                        .is_some_and(|cur| Arc::ptr_eq(&cur, &reused));
+                    if !is_same {
+                        let _transition = self.inner.lock_supervisors()?;
+                        let updated = if current_project.id != target.id {
+                            let mut registry = self
+                                .inner
+                                .registry
+                                .lock()
+                                .expect("registry lock poisoned")
+                                .clone();
+                            registry.set_active_project(Path::new(&target.path))?;
+                            Some(registry)
+                        } else {
+                            None
+                        };
+                        self.persist_registry_and_park_locked(&current_project.id, true, updated)?;
+                        *self
+                            .inner
+                            .supervisor
+                            .lock()
+                            .expect("supervisor lock poisoned") = Some(Arc::clone(&reused));
+                    }
+                    *self
+                        .inner
+                        .active_session_id
+                        .lock()
+                        .expect("active_session_id lock poisoned") =
+                        Some(confirmed.session.id.clone());
+                    self.register_session_supervisor(&confirmed.session.id, &target.id, &reused);
+                    self.record_pooled_session_summary(&confirmed.session);
+                    self.record_project_last_session(&target.id, Some(&confirmed.session.id));
+                    self.replay_pending_preferences(&reused);
+                    return Ok(Some(confirmed));
+                }
+            }
+        }
+
+        let active_streaming = self
+            .live_supervisor()
+            .is_some_and(|sup| !sup.activity().is_idle());
+        let stage = current_project.id != target.id
+            || expected_session_id.is_some()
+            || active_streaming
+            || self.stream().emit.is_some();
+        let (candidate, staged) = if stage {
+            let (candidate, committed) = self.staged_supervisor(target, event_sink)?;
+            (candidate, Some(committed))
+        } else {
+            (self.ensure_supervisor_with_sink(event_sink)?, None)
+        };
+        let result = (|| {
+            let response = operation(&candidate, target)?;
+            if activation_cancelled(&response) {
+                return Ok(None);
+            }
+            let confirmed = self.confirmed_session(&candidate, &target.id)?;
+            if expected_session_id.is_some_and(|expected| expected != confirmed.session.id) {
+                return Err("Pi did not open the selected chat.".to_string());
+            }
+            if let Some(committed) = staged.as_ref() {
+                let updated = if current_project.id != target.id {
+                    let mut registry = self
+                        .inner
+                        .registry
+                        .lock()
+                        .expect("registry lock poisoned")
+                        .clone();
+                    registry.set_active_project(Path::new(&target.path))?;
+                    Some(registry)
+                } else {
+                    None
+                };
+                self.promote_staged(&candidate, committed, updated, &current_project.id)?;
+            }
+            *self
+                .inner
+                .active_session_id
+                .lock()
+                .expect("active_session_id lock poisoned") = Some(confirmed.session.id.clone());
+            self.register_session_supervisor(&confirmed.session.id, &target.id, &candidate);
+            self.record_pooled_session_summary(&confirmed.session);
+            self.record_project_last_session(&target.id, Some(&confirmed.session.id));
+            Ok(Some(confirmed))
+        })();
+        if staged.is_some() {
+            self.finish_staged(&candidate, result)
+        } else {
+            result
+        }
+    }
+
+    fn saved_session(
+        &self,
+        project: &PiProject,
+        session_id: &str,
+    ) -> Result<PiSessionSummary, String> {
+        let archived = load_archived_session_ids_from(&self.inner.session_meta_path);
+        scan_project_sessions_with_archived(&project.id, Path::new(&project.path), &archived)
+            .into_iter()
+            .find(|session| session.id == session_id)
+            .ok_or_else(|| "The selected chat is unavailable in this project.".to_string())
+    }
+
+    pub fn switch_session_with_sink(
+        &self,
+        event_sink: EventSink,
+        project_id: String,
+        session_id: String,
+    ) -> Result<Option<SessionWithMessages>, String> {
+        let session_id = require_non_empty("sessionId", &session_id)?;
+        self.select_workspace_session(
+            event_sink,
+            Some(&project_id),
+            Some(&session_id),
+            |sup, project| {
+                let session = self.saved_session(project, &session_id)?;
+                sup.rpc(PiRpcCommand::SwitchSession {
+                    session_path: session.path,
+                })
+                .map_err(|e| e.to_string())
+            },
+        )
+    }
+
+    pub fn new_session_with_sink(
+        &self,
+        event_sink: EventSink,
+        project_id: Option<String>,
+        parent_session: Option<String>,
+    ) -> Result<Option<SessionWithMessages>, String> {
+        let mut result =
+            self.select_workspace_session(event_sink, project_id.as_deref(), None, |sup, _| {
+                sup.rpc(PiRpcCommand::NewSession {
+                    parent_session: parent_session.clone(),
+                })
+                .map_err(|e| e.to_string())
+            })?;
+        if let Some(confirmed) = result.as_mut() {
+            if let Some(ref parent_id) = parent_session {
+                let (projects, active_project) = self.snapshot_projects();
+                let project_dir = projects
+                    .iter()
+                    .find(|p| p.id == confirmed.session.project_id)
+                    .map(|p| PathBuf::from(&p.path))
+                    .unwrap_or_else(|| PathBuf::from(&active_project.path));
+                self.record_session_parent(&project_dir, &confirmed.session.id, parent_id);
+            }
+            confirmed.session.parent_session_id = parent_session;
+        }
+        Ok(result)
+    }
+
+    pub fn set_session_name_with_sink(
+        &self,
+        event_sink: EventSink,
+        project_id: String,
+        session_id: String,
+        name: String,
+    ) -> Result<PiSessionSummary, String> {
+        let _workspace = self.lock_workspace();
+        let session_id = require_non_empty("sessionId", &session_id)?;
+        let name = require_non_empty("name", &name)?;
+        let (projects, active_project) = self.snapshot_projects();
+        let project = projects
+            .iter()
+            .find(|project| project.id == project_id)
+            .ok_or("Unknown project.")?;
+
+        let pooled_sup = self
+            .inner
+            .session_pool
+            .lock()
+            .expect("session_pool lock poisoned")
+            .get_live(&session_id, &project_id);
+        if let Some(sup) = pooled_sup {
+            sup.rpc(PiRpcCommand::SetSessionName { name: name.clone() })
+                .map_err(|e| e.to_string())?;
+            let summary = self.active_session_summary(&sup, &project_id)?;
+            self.record_pooled_session_summary(&summary);
+            return Ok(summary);
+        }
+
+        if active_project.id == project_id {
+            let sup = self.ensure_supervisor_with_sink(Arc::clone(&event_sink))?;
+            if self.active_session_summary(&sup, &project_id)?.id == session_id {
+                sup.rpc(PiRpcCommand::SetSessionName { name: name.clone() })
+                    .map_err(|e| e.to_string())?;
+                let summary = self.active_session_summary(&sup, &project_id)?;
+                self.record_pooled_session_summary(&summary);
+                return Ok(summary);
+            }
+        }
+
+        let mut saved = self.saved_session(project, &session_id)?;
+        let (candidate, _) = self.staged_supervisor(project, event_sink)?;
+        let result = (|| {
+            let sup = &candidate;
+            let response = sup
+                .rpc(PiRpcCommand::SwitchSession {
+                    session_path: saved.path.clone(),
+                })
+                .map_err(|e| e.to_string())?;
+            if activation_cancelled(&response) {
+                return Err("Pi cancelled opening the selected chat.".to_string());
+            }
+            if self.active_session_summary(sup, &project_id)?.id != session_id {
+                return Err("Pi did not open the selected chat.".to_string());
+            }
+            sup.rpc(PiRpcCommand::SetSessionName { name: name.clone() })
+                .map_err(|e| e.to_string())?;
+            saved.name = self.active_session_summary(sup, &project_id)?.name;
+            Ok(saved)
+        })();
+        self.finish_staged(&candidate, result)
+    }
+
+    fn resolve_supervisor(
+        &self,
+        sup: Option<Arc<PiSessionSupervisor>>,
+        event_sink: EventSink,
+    ) -> Result<Arc<PiSessionSupervisor>, String> {
+        match sup {
+            Some(sup) => Ok(sup),
+            None => self.ensure_supervisor_with_sink(event_sink),
+        }
+    }
+
+    pub fn get_tree_on_supervisor(
+        &self,
+        sup: Option<Arc<PiSessionSupervisor>>,
+        event_sink: EventSink,
+    ) -> Result<Vec<HistoryTreeNode>, String> {
+        let sup = self.resolve_supervisor(sup, event_sink)?;
+        let resp = sup.rpc(PiRpcCommand::GetTree).map_err(|e| e.to_string())?;
+        Ok(resp
+            .data_json
+            .as_deref()
+            .map(parse_history_tree_raw)
+            .unwrap_or_default())
+    }
+
+    pub fn get_tree_with_sink(
+        &self,
+        event_sink: EventSink,
+    ) -> Result<Vec<HistoryTreeNode>, String> {
+        self.get_tree_on_supervisor(None, event_sink)
+    }
+
+    pub fn get_fork_messages_on_supervisor(
+        &self,
+        sup: Option<Arc<PiSessionSupervisor>>,
+        event_sink: EventSink,
+    ) -> Result<Vec<ForkCandidate>, String> {
+        let sup = self.resolve_supervisor(sup, event_sink)?;
+        let resp = sup
+            .rpc(PiRpcCommand::GetForkMessages)
+            .map_err(|e| e.to_string())?;
+        Ok(parse_data_json(&resp)
+            .map(|v| parse_fork_candidates(&v))
+            .unwrap_or_default())
+    }
+
+    pub fn get_fork_messages_with_sink(
+        &self,
+        event_sink: EventSink,
+    ) -> Result<Vec<ForkCandidate>, String> {
+        self.get_fork_messages_on_supervisor(None, event_sink)
+    }
+
+    fn branch_session_with_sink(
+        &self,
+        event_sink: EventSink,
+        op: impl FnOnce(&PiSessionSupervisor) -> Result<PiRpcResponse, PiSessionError>,
+    ) -> Result<SessionWithMessages, String> {
+        let _workspace = self.lock_workspace();
+        self.require_active_supervisor_idle()?;
+        let sup = self.ensure_supervisor_with_sink(Arc::clone(&event_sink))?;
+        let project = self.snapshot_projects().1;
+        let parent = self.active_session_summary(&sup, &project.id)?;
+        self.require_confirmed_parent(&parent)?;
+        let result =
+            self.stage_active_mutation(&sup, &project, &parent, event_sink, |candidate| {
+                let resp = op(candidate).map_err(|e| e.to_string())?;
+                if activation_cancelled(&resp) {
+                    return Err("Pi cancelled the chat operation.".to_string());
+                }
+                self.confirm_replacement(candidate, &resp, &parent)
+            })?;
+        *self
+            .inner
+            .active_session_id
+            .lock()
+            .expect("active_session_id lock poisoned") = Some(result.session.id.clone());
+        if let Some(active_sup) = self.live_supervisor() {
+            self.register_session_supervisor(&result.session.id, &project.id, &active_sup);
+            self.record_pooled_session_summary(&result.session);
+        }
+        self.record_project_last_session(&project.id, Some(&result.session.id));
+        let parent_id = match result.session.parent_session_id.as_deref().map(str::trim) {
+            Some(p) if !p.is_empty() && p != parent.path.trim() => p,
+            _ => &parent.id,
+        };
+        self.record_session_parent(Path::new(&project.path), &result.session.id, parent_id);
+        Ok(result)
+    }
+
+    pub fn fork_with_sink(
+        &self,
+        event_sink: EventSink,
+        entry_id: String,
+    ) -> Result<SessionWithMessages, String> {
+        let entry_id = require_non_empty("entryId", &entry_id)?;
+        self.branch_session_with_sink(event_sink, |sup| sup.rpc(PiRpcCommand::Fork { entry_id }))
+    }
+
+    pub fn clone_with_sink(
+        &self,
+        event_sink: EventSink,
+        entry_id: Option<String>,
+    ) -> Result<SessionWithMessages, String> {
+        self.branch_session_with_sink(event_sink, |sup| sup.rpc(PiRpcCommand::Clone { entry_id }))
+    }
+
+    pub fn export_html_on_supervisor(
+        &self,
+        sup: Option<Arc<PiSessionSupervisor>>,
+        event_sink: EventSink,
+        output_path: Option<String>,
+    ) -> Result<ExportHtmlResult, String> {
+        let sup = self.resolve_supervisor(sup, event_sink)?;
+        let project_root = sup.cwd().to_path_buf();
+        let resolved_output_path = output_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|raw| {
+                resolve_export_html_path(raw, Some(&project_root))
+                    .to_string_lossy()
+                    .to_string()
+            });
+        let resp = sup
+            .rpc(PiRpcCommand::ExportHtml {
+                output_path: resolved_output_path.clone(),
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(parse_data_json(&resp)
+            .map(|v| parse_export_html(&v, resolved_output_path.as_deref(), Some(&project_root)))
+            .unwrap_or_else(|| ExportHtmlResult {
+                path: resolved_output_path.unwrap_or_default(),
+                html: String::new(),
+            }))
+    }
+
+    pub fn export_html_with_sink(
+        &self,
+        event_sink: EventSink,
+        output_path: Option<String>,
+    ) -> Result<ExportHtmlResult, String> {
+        self.export_html_on_supervisor(None, event_sink, output_path)
+    }
+
+    pub fn set_model_on_supervisor(
+        &self,
+        sup: Option<Arc<PiSessionSupervisor>>,
+        event_sink: EventSink,
+        provider: String,
+        model_id: String,
+    ) -> Result<ModelOption, String> {
+        let provider = require_non_empty("provider", &provider)?;
+        let model_id = require_non_empty("modelId", &model_id)?;
+        let updated_model = ModelOption {
+            label: resolve_model_label(&provider, &model_id),
+            provider: provider.clone(),
+            model_id: model_id.clone(),
+        };
+
+        let Ok(sup) = self.resolve_supervisor(sup, event_sink) else {
+            let mut prefs = self.prefs();
+            prefs.selected_model = Some(updated_model.clone());
+            prefs.model_pending_sync = true;
+            return Ok(updated_model);
+        };
+
+        let resp = sup
+            .rpc(PiRpcCommand::SetModel {
+                provider: provider.clone(),
+                model_id: model_id.clone(),
+            })
+            .map_err(|e| e.to_string())?;
+        let confirmed = parse_data_json(&resp)
+            .map(|v| parse_model_option(&v, &provider, &model_id))
+            .unwrap_or(updated_model);
+        let mut prefs = self.prefs();
+        prefs.selected_model = Some(confirmed.clone());
+        prefs.model_pending_sync = false;
+        Ok(confirmed)
+    }
+
+    pub fn set_model_with_sink(
+        &self,
+        event_sink: EventSink,
+        provider: String,
+        model_id: String,
+    ) -> Result<ModelOption, String> {
+        self.set_model_on_supervisor(None, event_sink, provider, model_id)
+    }
+
+    pub fn set_thinking_level_on_supervisor(
+        &self,
+        sup: Option<Arc<PiSessionSupervisor>>,
+        event_sink: EventSink,
+        level: ThinkingLevel,
+    ) -> Result<ThinkingLevel, String> {
+        let Ok(sup) = self.resolve_supervisor(sup, event_sink) else {
+            let mut prefs = self.prefs();
+            prefs.thinking_level = level;
+            prefs.thinking_level_pending_sync = true;
+            return Ok(level);
+        };
+
+        let resp = sup
+            .rpc(PiRpcCommand::SetThinkingLevel {
+                level: level.as_str().to_string(),
+            })
+            .map_err(|e| e.to_string())?;
+        let confirmed = parse_data_json(&resp)
+            .and_then(|v| opt_str(&v, &["level", "thinkingLevel", "thinking_level"]))
+            .and_then(|raw| ThinkingLevel::parse(&raw))
+            .unwrap_or(level);
+        let mut prefs = self.prefs();
+        prefs.thinking_level = confirmed;
+        prefs.thinking_level_pending_sync = false;
+        Ok(confirmed)
+    }
+
+    pub fn set_thinking_level_with_sink(
+        &self,
+        event_sink: EventSink,
+        level: ThinkingLevel,
+    ) -> Result<ThinkingLevel, String> {
+        self.set_thinking_level_on_supervisor(None, event_sink, level)
+    }
+
+    pub fn prompt_with_sink(
+        &self,
+        event_sink: EventSink,
+        message: String,
+        images: Vec<PendingAttachment>,
+        project_id: String,
+        session_id: String,
+    ) -> Result<(), String> {
+        validate_pending_attachments(&images)?;
+        let workspace = self.lock_workspace();
+        let (_, current_project) = self.snapshot_projects();
+        let sup = self.ensure_supervisor_with_sink(Arc::clone(&event_sink))?;
+        let response = sup.rpc(PiRpcCommand::GetState).map_err(|e| e.to_string())?;
+        let current_session = parse_data_json(&response)
+            .and_then(|data| opt_str(&data, &["sessionId", "id", "session_id"]));
+        if current_project.id != project_id || current_session.as_deref() != Some(&session_id) {
+            return Err("The active chat changed. Reopen the chat before sending.".to_string());
+        }
+        let project_dir = PathBuf::from(current_project.path);
+        let abort_epoch_before = self.inner.abort_epoch.load(Ordering::Acquire);
+        let tree_oid = match capture_snapshot(&project_dir) {
+            Ok(oid) => Some(oid),
+            Err(err) => {
+                emit_warning_notification(
+                    &event_sink,
+                    format!("Could not capture code undo snapshot before this turn: {err}"),
+                );
+                None
+            }
+        };
+        let history = checkpoint_candidates(&sup);
+        if self.inner.abort_epoch.load(Ordering::Acquire) != abort_epoch_before {
+            return Err("Prompt was aborted before being sent.".to_string());
+        }
+        let response = sup
+            .rpc(PiRpcCommand::Prompt {
+                message: message.clone(),
+                images,
+            })
+            .map_err(|e| e.to_string())?;
+        // Release workspace lock before polling history so immediate steer/follow_up does not stall.
+        drop(workspace);
+        let disposition = parse_data_json(&response).and_then(|v| opt_str(&v, &["disposition"]));
+        if disposition.as_deref() == Some("handled") {
+            sup.settle_handled_prompt();
+            event_sink(PiUiEvent::AgentSettled {
+                summary: Some("handled".to_string()),
+                raw_json: r#"{"type":"agent_settled","summary":"handled"}"#.to_string(),
+            });
+            return Ok(());
+        }
+        if let (Some(tree_oid), Some(before)) = (tree_oid, history) {
+            if !matches!(disposition.as_deref(), Some("queued" | "handled")) {
+                if let Some(turn) = submitted_turn(&sup, &before, &message) {
+                    if let Err(err) = record_turn_checkpoint(
+                        &project_dir,
+                        session_id,
+                        turn.entry_id,
+                        None,
+                        message,
+                        tree_oid,
+                    ) {
+                        emit_warning_notification(
+                            &event_sink,
+                            format!("Could not record code undo checkpoint for this turn: {err}"),
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn revert_turn_with_sink(
+        &self,
+        event_sink: EventSink,
+        entry_id: String,
+        revert_code: bool,
+        user_turn_index: Option<usize>,
+        prompt_text: Option<String>,
+    ) -> Result<RevertTurnResult, String> {
+        let entry_id = require_non_empty("entryId", &entry_id)?;
+        let _workspace = self.lock_workspace();
+        self.require_active_supervisor_idle()?;
+        let project = self.snapshot_projects().1;
+        let project_dir = PathBuf::from(&project.path);
+        if revert_code {
+            self.require_no_other_busy_supervisor_in_project(&project.id, &project_dir)?;
+        }
+        let checkpoint_store = revert_code
+            .then(|| load_checkpoint_store(&project_dir))
+            .transpose()?;
+        let sup = self.ensure_supervisor_with_sink(Arc::clone(&event_sink))?;
+        let parent = self.active_session_summary(&sup, &project.id)?;
+        self.require_confirmed_parent(&parent)?;
+
+        let fork_candidates = checkpoint_candidates(&sup).unwrap_or_default();
+
+        let mut ambiguous_prompt = false;
+        let resolved: Option<(usize, &ForkCandidate)> = fork_candidates
+            .iter()
+            .enumerate()
+            .find(|(_, c)| c.entry_id == entry_id)
+            .or_else(|| {
+                prompt_text
+                    .as_deref()
+                    .map(normalize_prompt_preview)
+                    .filter(|norm| !norm.is_empty())
+                    .and_then(|norm| {
+                        let mut matches = fork_candidates
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, c)| normalize_prompt_preview(&c.preview) == norm);
+                        let first = matches.next()?;
+                        if matches.next().is_some() {
+                            ambiguous_prompt = true;
+                            return None;
+                        }
+                        Some(first)
+                    })
+            });
+
+        enum RevertTargetPlan {
+            Fork {
+                target_idx: usize,
+                target_entry_id: String,
+                target_preview: Option<String>,
+            },
+            FallbackNewSession,
+        }
+
+        let jsonl_target = if resolved.is_none()
+            && !is_synthetic_local_entry_id(&entry_id)
+            && !parent.path.trim().is_empty()
+        {
+            extract_jsonl_active_user_entries(Path::new(&parent.path))
+                .into_iter()
+                .enumerate()
+                .find(|(_, (cid, _))| cid == &entry_id)
+        } else {
+            None
+        };
+
+        let plan = if let Some((target_idx, target)) = resolved {
+            if is_synthetic_local_entry_id(&target.entry_id) {
+                return Err(format!(
+                    "Refusing to fork synthetic entry ID '{}'",
+                    target.entry_id
+                ));
+            }
+            RevertTargetPlan::Fork {
+                target_idx,
+                target_entry_id: target.entry_id.clone(),
+                target_preview: (!target.preview.trim().is_empty()).then(|| target.preview.clone()),
+            }
+        } else if let Some((target_idx, (target_entry_id, target_text))) = jsonl_target {
+            RevertTargetPlan::Fork {
+                target_idx,
+                target_entry_id,
+                target_preview: (!target_text.trim().is_empty()).then_some(target_text),
+            }
+        } else if fork_candidates.is_empty() && user_turn_index.unwrap_or(0) == 0 {
+            RevertTargetPlan::FallbackNewSession
+        } else if ambiguous_prompt {
+            return Err(format!(
+                "Unable to resolve entry ID '{}': multiple user turns match the prompt text.",
+                entry_id
+            ));
+        } else {
+            return Err(format!(
+                "Unable to resolve entry ID '{}' to a valid user turn for forking.",
+                entry_id
+            ));
+        };
+
+        let pending_code_outcome = if let (
+            Some(store),
+            RevertTargetPlan::Fork {
+                target_entry_id,
+                target_preview,
+                ..
+            },
+        ) = (checkpoint_store, &plan)
+        {
+            let lineage = self.session_lineage(&project_dir, Some(&parent.id));
+            let preview = target_preview
+                .as_deref()
+                .or(prompt_text.as_deref())
+                .map(normalize_prompt_preview);
+            find_checkpoint_with_lineage(&store, &lineage, target_entry_id, preview.as_deref())?
+                .map(|checkpoint| {
+                    revert_to_snapshot_for_session(
+                        &project_dir,
+                        &checkpoint.tree_oid,
+                        Some(&parent.id),
+                    )
+                })
+                .transpose()?
+        } else {
+            None
+        };
+
+        let fallback_new_session =
+            |sup: &PiSessionSupervisor| -> Result<SessionWithMessages, String> {
+                let resp = sup
+                    .rpc(PiRpcCommand::NewSession {
+                        parent_session: None,
+                    })
+                    .map_err(|e| e.to_string())?;
+                if activation_cancelled(&resp) {
+                    return Err("Revert was cancelled.".to_string());
+                }
+                self.confirm_replacement(sup, &resp, &parent)
+            };
+
+        let chat_result =
+            self.stage_active_mutation(&sup, &project, &parent, event_sink, |sup| match plan {
+                RevertTargetPlan::Fork {
+                    target_idx,
+                    target_entry_id,
+                    target_preview,
+                } => match sup.rpc(PiRpcCommand::Fork {
+                    entry_id: target_entry_id,
+                }) {
+                    Ok(resp) => {
+                        let fork_data = parse_data_json(&resp);
+                        if fork_data.as_ref().and_then(|v| opt_bool(v, &["cancelled"]))
+                            == Some(true)
+                        {
+                            Err("Revert was cancelled.".to_string())
+                        } else {
+                            let fork_text = fork_data
+                                .as_ref()
+                                .and_then(|v| opt_str(v, &["text"]))
+                                .filter(|s| !s.trim().is_empty());
+                            let prompt = fork_text.or(target_preview).or_else(|| {
+                                prompt_text
+                                    .as_deref()
+                                    .filter(|s| !s.trim().is_empty())
+                                    .map(ToString::to_string)
+                            });
+                            self.confirm_replacement(sup, &resp, &parent)
+                                .map(|swm| (swm, prompt, true))
+                        }
+                    }
+                    Err(_) if target_idx == 0 => {
+                        let prompt = target_preview.or_else(|| {
+                            prompt_text
+                                .as_deref()
+                                .filter(|s| !s.trim().is_empty())
+                                .map(ToString::to_string)
+                        });
+                        fallback_new_session(sup).map(|swm| (swm, prompt, false))
+                    }
+                    Err(err) => Err(err.to_string()),
+                },
+                RevertTargetPlan::FallbackNewSession => {
+                    let prompt = prompt_text
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(ToString::to_string);
+                    fallback_new_session(sup).map(|swm| (swm, prompt, false))
+                }
+            });
+
+        let (SessionWithMessages { session, messages }, restored_prompt, forked_from_parent) =
+            match chat_result {
+                Ok(ok) => ok,
+                Err(err) => {
+                    if let Some(outcome) = pending_code_outcome {
+                        if let Err(rollback) = redo_targeted_revert_checked(
+                            &project_dir,
+                            &outcome.redo_tree_oid,
+                            &outcome.reverted_files,
+                            Some(&outcome.target_tree_oid),
+                        ) {
+                            return Err(format!(
+                                "{err}. Could not undo the code restore after Pi failed: {rollback}"
+                            ));
+                        }
+                    }
+                    return Err(err);
+                }
+            };
+
+        if forked_from_parent {
+            let parent_id = match session.parent_session_id.as_deref().map(str::trim) {
+                Some(p) if !p.is_empty() && p != parent.path.trim() => p,
+                _ => &parent.id,
+            };
+            self.record_session_parent(&project_dir, &session.id, parent_id);
+        }
+
+        *self
+            .inner
+            .active_session_id
+            .lock()
+            .expect("active_session_id lock poisoned") = Some(session.id.clone());
+
+        let (code_reverted, reverted_files, can_redo, code_revert_note) = if revert_code {
+            if let Some(outcome) = pending_code_outcome {
+                let save_result = save_last_redo(
+                    &project_dir,
+                    outcome.redo_tree_oid,
+                    outcome.reverted_files.clone(),
+                    outcome.target_tree_oid,
+                    &session.id,
+                );
+                let note = save_result.err().map(|err| {
+                    format!("Reverted chat and code. The redo checkpoint could not be saved. {err}")
+                });
+                (true, outcome.reverted_files, note.is_none(), note)
+            } else {
+                (
+                    false,
+                    Vec::new(),
+                    false,
+                    Some("No code snapshot was recorded for this turn.".to_string()),
+                )
+            }
+        } else {
+            (false, Vec::new(), false, None)
+        };
+
+        Ok(RevertTurnResult {
+            session,
+            messages,
+            restored_prompt,
+            code_reverted,
+            reverted_files,
+            can_redo,
+            code_revert_note,
+        })
+    }
+
+    pub fn redo_revert_with_sink(&self) -> Result<RedoRevertResult, String> {
+        let _workspace = self.lock_workspace();
+        self.require_active_supervisor_idle()?;
+        let project = self.snapshot_projects().1;
+        let project_dir = PathBuf::from(&project.path);
+        self.require_no_other_busy_supervisor_in_project(&project.id, &project_dir)?;
+        let sup = self.ensure_supervisor_with_sink(Arc::new(|_| {}))?;
+        let session = self.active_session_summary(&sup, &project.id)?;
+        self.require_confirmed_parent(&session)?;
+        let restored_files = redo_last_revert(&project_dir, Some(&session.id))?;
+        Ok(RedoRevertResult { restored_files })
+    }
 }
