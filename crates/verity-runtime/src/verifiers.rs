@@ -280,3 +280,142 @@ pub(crate) fn configured_checker_path(
         .ok_or_else(|| VerifierError::NotAvailable(format!("{variable} is unset")))?;
     independent_checker_file(Path::new(&path), worktree_dir, variable)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checker_files_require_independent_absolute_paths() {
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let worktree = canonical_path(&manifest_dir.join("src")).unwrap();
+        assert!(independent_checker_file(Path::new("Cargo.toml"), &worktree, "checker").is_err());
+        assert!(
+            independent_checker_file(&worktree.join("verifiers.rs"), &worktree, "checker").is_err()
+        );
+        let independent = manifest_dir.join("Cargo.toml");
+        assert_eq!(
+            independent_checker_file(&independent, &worktree, "checker").unwrap(),
+            canonical_path(&independent).unwrap(),
+        );
+    }
+
+    #[test]
+    fn kani_invocation_selects_cargo_or_standalone_mode() {
+        let base = env::temp_dir().join(format!("verity-kani-inv-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let wt = base.join("wt");
+        let bin_dir = base.join("bin");
+        fs::create_dir_all(wt.join("src")).unwrap();
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::write(wt.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+        let src_file = wt.join("src/lib.rs");
+        fs::write(&src_file, "#[kani::proof] fn verify_ok() {}\n").unwrap();
+        let root_file = wt.join("proof.rs");
+        fs::write(&root_file, "#[kani::proof] fn verify_ok() {}\n").unwrap();
+        let fake_cargo = bin_dir.join("cargo");
+        fs::write(&fake_cargo, "#!/bin/sh\n").unwrap();
+
+        let run_dir = wt.join(".verity-kani-0");
+        let report_path = run_dir.join("report.json");
+        let src_target = KaniTarget {
+            name: "verify_ok".to_string(),
+            source: RelPath::parse("src/lib.rs").unwrap(),
+            line: 1,
+            probes: Vec::new(),
+        };
+        let root_target = KaniTarget {
+            name: "verify_ok".to_string(),
+            source: RelPath::parse("proof.rs").unwrap(),
+            line: 1,
+            probes: Vec::new(),
+        };
+
+        let standalone = build_kani_invocation(
+            &wt,
+            &src_file,
+            &run_dir,
+            &report_path,
+            &src_target,
+            Path::new("/usr/local/bin/kani"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(standalone.mode, KaniMode::Standalone);
+        assert!(standalone.args.contains(&"--crate-name".to_string()));
+        assert!(standalone
+            .args
+            .contains(&src_file.to_string_lossy().into_owned()));
+
+        let cargo_bin = build_kani_invocation(
+            &wt,
+            &src_file,
+            &run_dir,
+            &report_path,
+            &src_target,
+            Path::new("/usr/local/bin/cargo-kani"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(cargo_bin.mode, KaniMode::Cargo);
+        assert_eq!(
+            cargo_bin.program,
+            PathBuf::from("/usr/local/bin/cargo-kani")
+        );
+        assert!(cargo_bin.args.contains(&"--manifest-path".to_string()));
+        assert!(!cargo_bin.args.contains(&"--crate-name".to_string()));
+        assert!(!cargo_bin.args.contains(&"kani".to_string()));
+
+        let cargo_env = build_kani_invocation(
+            &wt,
+            &src_file,
+            &run_dir,
+            &report_path,
+            &src_target,
+            Path::new("/usr/local/bin/kani"),
+            Some(fake_cargo.to_str().unwrap()),
+        )
+        .unwrap();
+        assert_eq!(cargo_env.mode, KaniMode::Cargo);
+        assert_eq!(cargo_env.args.first().map(String::as_str), Some("kani"));
+        assert!(cargo_env.args.contains(&"--manifest-path".to_string()));
+
+        let non_abs = build_kani_invocation(
+            &wt,
+            &src_file,
+            &run_dir,
+            &report_path,
+            &src_target,
+            Path::new("/usr/local/bin/kani"),
+            Some("cargo"),
+        );
+        assert!(non_abs.is_err());
+
+        let outside_src = build_kani_invocation(
+            &wt,
+            &root_file,
+            &run_dir,
+            &report_path,
+            &root_target,
+            Path::new("/usr/local/bin/cargo-kani"),
+            Some("1"),
+        )
+        .unwrap();
+        assert_eq!(outside_src.mode, KaniMode::Standalone);
+
+        fs::remove_file(wt.join("Cargo.toml")).unwrap();
+        let no_manifest = build_kani_invocation(
+            &wt,
+            &src_file,
+            &run_dir,
+            &report_path,
+            &src_target,
+            Path::new("/usr/local/bin/cargo-kani"),
+            Some("1"),
+        )
+        .unwrap();
+        assert_eq!(no_manifest.mode, KaniMode::Standalone);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+}
