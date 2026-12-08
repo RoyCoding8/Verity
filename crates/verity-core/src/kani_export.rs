@@ -396,3 +396,185 @@ pub fn classify_kani_export_with_crate(
     }
     verdict
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::RelPath;
+
+    const KANI_CRATE: &str = "verity_candidate";
+    const KANI_PASS: &str = include_str!("../tests/fixtures/kani-0.68.0-pass.json");
+
+    fn classify_kani_export(
+        raw: &str,
+        exit_code: Option<i32>,
+        worktree_dir: &str,
+        target: &KaniProofTarget,
+    ) -> CheckerVerdict {
+        classify_kani_export_with_crate(raw, exit_code, worktree_dir, target, Some(KANI_CRATE))
+    }
+
+    #[test]
+    fn pinned_kani_exports_distinguish_assertion_failure_from_insufficient_unwind() {
+        let cases = [
+            (
+                include_str!("../tests/fixtures/kani-0.68.0-failure.json"),
+                "verify_failure",
+                10,
+                VerdictStatus::Counterexample,
+            ),
+            (
+                include_str!("../tests/fixtures/kani-0.68.0-bound.json"),
+                "verify_bound",
+                18,
+                VerdictStatus::Inconclusive,
+            ),
+        ];
+        for (raw, name, line, expected) in cases {
+            let target = KaniProofTarget {
+                name: name.to_string(),
+                source: RelPath::parse("proof.rs").unwrap(),
+                line,
+                probes: Vec::new(),
+            };
+            let verdict = classify_kani_export(raw, Some(1), "/worktree", &target);
+            assert_eq!(verdict.status, expected, "{}", verdict.reason);
+        }
+    }
+
+    #[test]
+    fn pinned_kani_export_requires_requested_source_and_successful_process() {
+        let mut target = KaniProofTarget {
+            name: "verify_pass".to_string(),
+            source: RelPath::parse("proof.rs").unwrap(),
+            line: 3,
+            probes: vec!["forty_two".to_string()],
+        };
+        let classify = |raw, exit_code, target: &KaniProofTarget| {
+            classify_kani_export(raw, exit_code, "/worktree", target).status
+        };
+        assert_eq!(classify(KANI_PASS, Some(0), &target), VerdictStatus::Pass);
+        let dot_prefixed = KANI_PASS.replace(r#""file": "proof.rs""#, r#""file": "./proof.rs""#);
+        assert_eq!(
+            classify(&dot_prefixed, Some(0), &target),
+            VerdictStatus::Pass
+        );
+        assert_eq!(
+            classify(KANI_PASS, Some(1), &target),
+            VerdictStatus::Inconclusive
+        );
+        let other_crate = KANI_PASS.replace(
+            r#""crate_name": "verity_candidate""#,
+            r#""crate_name": "other_crate""#,
+        );
+        assert_eq!(
+            classify(&other_crate, Some(0), &target),
+            VerdictStatus::InvalidReport
+        );
+        target.name = "pass".to_string();
+        assert_eq!(
+            classify(KANI_PASS, Some(0), &target),
+            VerdictStatus::InvalidReport
+        );
+        target.name = "verify_pass".to_string();
+        target.line = 8;
+        assert_eq!(
+            classify(KANI_PASS, Some(0), &target),
+            VerdictStatus::InvalidReport
+        );
+        target.line = 3;
+        target.source = RelPath::parse("src/other.rs").unwrap();
+        assert_eq!(
+            classify(KANI_PASS, Some(0), &target),
+            VerdictStatus::InvalidReport
+        );
+        target.source = RelPath::parse("proof.rs").unwrap();
+        target.probes.push("missing_probe".to_string());
+        assert_eq!(
+            classify(KANI_PASS, Some(0), &target),
+            VerdictStatus::InvalidReport
+        );
+    }
+
+    #[test]
+    fn pinned_kani_export_requires_consistent_completed_harness_evidence() {
+        assert!(parse_kani_export(r#"{"harness":"verify_pass","checks":[]}"#).is_err());
+        for (from, to) in [
+            (r#""executed": 1"#, r#""executed": 0"#),
+            (r#""total_properties": 2"#, r#""total_properties": 3"#),
+            (r#""status": "completed""#, r#""status": "incomplete""#),
+            (
+                r#""harness_id": "proofs::verify_pass""#,
+                r#""harness_id": "proofs::other""#,
+            ),
+            (r#""kani_version": "0.68.0""#, r#""kani_version": "0.67.0""#),
+        ] {
+            let raw = KANI_PASS.replacen(from, to, 1);
+            assert_ne!(raw, KANI_PASS, "fixture field {from} is missing");
+            assert!(parse_kani_export(&raw).is_err(), "accepted {to}");
+        }
+    }
+
+    #[test]
+    fn candidate_kani_report_requires_more_than_implicit_safety_and_cover_checks() {
+        let target = KaniProofTarget {
+            name: "verify_pass".into(),
+            source: RelPath::parse("proof.rs").unwrap(),
+            line: 3,
+            probes: vec!["forty_two".into()],
+        };
+        let safety_only =
+            KANI_PASS.replace(r#""category": "assertion""#, r#""category": "overflow""#);
+        assert_ne!(safety_only, KANI_PASS);
+        let verdict = classify_kani_export(&safety_only, Some(0), "/worktree", &target);
+        assert_eq!(verdict.status, VerdictStatus::InvalidReport);
+        assert!(verdict.reason.contains("successful assertion"));
+    }
+
+    #[test]
+    fn normalize_kani_source_path_handles_dot_segments_and_separators() {
+        assert_eq!(
+            normalize_kani_source_path("/worktree", "./proof.rs"),
+            "/worktree/proof.rs"
+        );
+        assert_eq!(
+            normalize_kani_source_path("/worktree/", "src/./lib.rs"),
+            "/worktree/src/lib.rs"
+        );
+        assert_eq!(
+            normalize_kani_source_path("/worktree", "/worktree/proof.rs"),
+            "/worktree/proof.rs"
+        );
+        assert_eq!(
+            normalize_kani_source_path(r"\\?\C:\worktree", r".\src\lib.rs"),
+            "C:/worktree/src/lib.rs"
+        );
+        assert_eq!(
+            normalize_kani_source_path("/worktree", "src/../proof.rs"),
+            "/worktree/proof.rs"
+        );
+        assert_eq!(
+            normalize_kani_source_path("/worktree", "../../proof.rs"),
+            "/proof.rs"
+        );
+        assert_eq!(
+            normalize_kani_source_path(r"\\?\C:\worktree", r"..\..\lib.rs"),
+            "C:/lib.rs"
+        );
+        assert_eq!(normalize_kani_source_path("", "a/../../b.rs"), "../b.rs");
+    }
+
+    #[test]
+    fn validate_kani_export_summary_core_enforces_fail_closed_gate() {
+        assert!(validate_kani_export_summary_core(true, 2, 2, 2, 0, 0, 0, true, false).is_ok());
+        assert!(validate_kani_export_summary_core(true, 3, 3, 2, 0, 0, 1, true, false).is_ok());
+        assert!(validate_kani_export_summary_core(false, 2, 2, 2, 0, 0, 0, true, false).is_err());
+        assert!(validate_kani_export_summary_core(true, 3, 2, 2, 0, 0, 0, true, false).is_err());
+        assert!(validate_kani_export_summary_core(true, 2, 2, 1, 0, 0, 0, true, false).is_err());
+        assert!(validate_kani_export_summary_core(true, 2, 2, 1, 1, 0, 0, true, false).is_err());
+        assert!(validate_kani_export_summary_core(true, 2, 2, 1, 0, 1, 0, true, false).is_err());
+        assert!(validate_kani_export_summary_core(true, 2, 2, 2, 0, 0, 0, false, false).is_err());
+        assert!(validate_kani_export_summary_core(true, 2, 2, 2, 0, 0, 0, true, true).is_err());
+        assert!(validate_kani_export_summary_core(true, 0, 0, 0, 0, 0, 0, true, false).is_err());
+    }
+}
