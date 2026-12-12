@@ -673,6 +673,7 @@ fn formal_evidence_rejects_unenforced_assumptions_and_mismatched_bounds(
     let result = fixture.run(&bound);
     assert_rejected(&result, "declared bound disagrees");
     assert_checker_ran(&result);
+    assert_eq!((result.executed, result.failed), (1, 1), "{result:?}");
     assert!(result.bounds.is_empty());
 
     let mut assumed = check.clone();

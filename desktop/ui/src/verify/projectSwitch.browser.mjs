@@ -3,6 +3,7 @@ import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { App } from "../App";
+import { ProvidersPane } from "../components/settings/ProvidersPane";
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -311,7 +312,54 @@ async function latePollAfterCleanup() {
   });
 }
 
+async function providerModelSettings() {
+  const saved = [];
+  const otherSettings = { context_window: 262144, max_tokens: 32768 };
+  let provider = { id: "local", name: "Local", api: "openai-completions",
+    base_url: "http://localhost:1234/v1", models: ["legacy", "other"], has_api_key: true,
+    model_overrides: { other: otherSettings } };
+  const root = createRoot(element("#app"));
+  const render = () => act(async () => root.render(createElement(ProvidersPane, {
+    open: true, providers: [provider], onSave: async input => { saved.push(input); }, onDelete: async () => {},
+  })));
+  const limits = () => [...document.querySelectorAll('.vo-model-overrides input[type="number"]')];
+  const flags = () => [...document.querySelectorAll('.vo-model-overrides input[type="checkbox"]')];
+  const submit = () => act(async () => element("form").requestSubmit());
+  try {
+    await render();
+    await click(button("Edit"));
+    expect(limits().map(input => input.value), ["", ""]);
+    expect(flags().map(input => input.checked), [true, true]);
+    await act(async () => { fill(limits()[0], "8192"); fill(limits()[1], "8193"); });
+    await submit();
+    expect(saved.length, 0);
+    await act(async () => { fill(limits()[0], "1000000"); fill(limits()[1], "65536"); });
+    await click(flags()[0]);
+    await click(flags()[1]);
+    await submit();
+    expect(saved[0].model_overrides, { other: otherSettings,
+      legacy: { context_window: 1000000, max_tokens: 65536, reasoning: false, image_input: false } });
+    expect(saved[0].api_key, undefined);
+    provider = { ...provider, ...saved[0] };
+    await render();
+    await click(button("Edit"));
+    expect(limits().map(input => input.value), ["1000000", "65536"]);
+    expect(flags().map(input => input.checked), [false, false]);
+    await click(button("Reset model defaults"));
+    await submit();
+    expect(saved[1].model_overrides, { other: otherSettings });
+    await click(button("Edit"));
+    await click(button("Remove"));
+    await submit();
+    expect(saved[2].models, ["other"]);
+    expect(saved[2].model_overrides, { other: otherSettings });
+  } finally {
+    await act(async () => root.unmount());
+  }
+}
+
 const cases = [
+  ["provider model limits validate, save, reload and reset independently without clearing credentials", providerModelSettings],
   ["stale spawn success leaves the active project's delegation busy and cancellable", () => spawnAcrossProjects(false)],
   ["stale spawn rejection leaves the active project's delegation busy and shows no stale error", () => spawnAcrossProjects(true)],
   ["stale spawn success after leaving and returning does not restore the previous view's result", spawnAfterReturn],

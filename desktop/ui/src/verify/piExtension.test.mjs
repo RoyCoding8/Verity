@@ -24,7 +24,7 @@ const piCli = process.env.VERITY_PI_CLI || (process.env.PATH || "").split(delimi
 ]).find(existsSync);
 assert.ok(piCli, "Install Pi or set VERITY_PI_CLI to its dist/cli.js");
 
-async function readPiRegistration({ enabled, cliConfigured, cliPath = stagedCli, resolutionError = "", listResults = false, executeCliTool = false, recovery = false }) {
+async function readPiRegistration({ enabled, cliConfigured, cliPath = stagedCli, resolutionError = "", listResults = false, executeCliTool = false, recovery = false, modelOverrides }) {
   const dir = await mkdtemp(join(tmpdir(), "verity-pi-test-"));
   const probe = join(dir, "probe.ts");
   const resultPath = join(dir, "tools.json");
@@ -83,6 +83,7 @@ export default function probe(pi) {
           api: "openai-completions",
           base_url: "http://127.0.0.1:11434/v1",
           models: ["fixture-model"],
+          model_overrides: modelOverrides,
         }]),
       },
     });
@@ -140,6 +141,7 @@ export default function probe(pi) {
         return { snapshots, diagnostics };
       }
       const result = JSON.parse(await readFile(resultPath, "utf8"));
+      result.model = model;
       result.tools = result.tools.filter((name) => name.startsWith("verity_")).sort();
       result.builtinTools = result.activeTools.filter((name) => !name.startsWith("verity_")).sort();
       result.activeTools = result.activeTools.filter((name) => name.startsWith("verity_")).sort();
@@ -158,6 +160,17 @@ export default function probe(pi) {
 
 test("offline Pi loads the embedded extension, custom model, and configured tool set", async () => {
   const ready = await readPiRegistration({ enabled: true, cliConfigured: true });
+  assert.equal(ready.model.contextWindow, 128000);
+  assert.equal(ready.model.maxTokens, 16384);
+  for (const [settings, contextWindow, maxTokens, reasoning, input] of [
+    [{ context_window: 1000000, max_tokens: 65536, reasoning: false, image_input: false }, 1000000, 65536, false, ["text"]],
+    [{ context_window: 8192 }, 8192, 8192, true, ["text", "image"]],
+  ]) {
+    const { model } = await readPiRegistration({ enabled: true, cliConfigured: true,
+      modelOverrides: { "fixture-model": settings } });
+    assert.deepEqual({ contextWindow: model.contextWindow, maxTokens: model.maxTokens,
+      reasoning: model.reasoning, input: model.input }, { contextWindow, maxTokens, reasoning, input });
+  }
   assert.deepEqual(ready.tools, verityTools);
   assert.deepEqual(ready.activeTools, verityTools);
   assert.equal(ready.diagnostics.some((event) => event.method === "notify"), false, JSON.stringify(ready.diagnostics));
@@ -249,7 +262,7 @@ test("result listing executes the staged runtime CLI without inventing checked o
   assert.deepEqual(JSON.parse(result.listing.content[0].text), []);
 });
 
-test("autoBackgroundAfterSecs settings, one-way background handoff, and idempotent batched wakes", async () => {
+test("autoBackgroundAfterSecs settings, one-way background handoff, and batched wake recovery", async () => {
   const dir = await mkdtemp(join(tmpdir(), "verity-pi-bg-test-"));
   const probe = join(dir, "probe-bg.ts");
   const resultPath = join(dir, "bg-results.json");
@@ -276,12 +289,14 @@ export default function probe(pi) {
       out.settings.push({ name: sc.name, actual: await readAutoBackgroundAfterSecs(repo), expected: sc.expected });
     }
 
-    // 2. Table-driven handoff + abort-detach + idempotent batched wake checks
-    const makeHarness = ({ sendThrows = false, idle = true } = {}) => {
+    const makeHarness = (failure, rejectOn = 0) => {
       const tools = new Map();
       const pending = new Map();
       const cancelCalls = [];
+      const attempts = [];
       const wakes = [];
+      let blocked = failure === "persistent";
+      let rejectPending;
       const mockPi = {
         ...pi,
         on() {},
@@ -299,8 +314,18 @@ export default function probe(pi) {
           return p;
         },
         sendMessage(msg, opts) {
-          wakes.push({ msg, opts });
-          if (sendThrows) throw new Error("transient sendMessage error");
+          attempts.push({ msg, opts });
+          if (blocked || attempts.length < rejectOn || (attempts.length === 1 && failure === "throw")) {
+            throw new Error("sender unavailable");
+          }
+          if (attempts.length === rejectOn) {
+            return new Promise((_, reject) => {
+              rejectPending = () => reject(new Error("transient sendMessage error"));
+            });
+          }
+          const accept = () => { wakes.push({ msg, opts }); };
+          if (rejectOn > 0) return Promise.resolve().then(accept);
+          accept();
         },
       };
       verityExtension(mockPi);
@@ -308,17 +333,15 @@ export default function probe(pi) {
         cwd,
         model: { provider: "verity-fixture", id: "fixture-model" },
         thinkingLevel: "off",
-        isIdle: () => idle,
       });
-      return { delegate: tools.get("verity_delegate"), pending, cancelCalls, wakes, makeCtx };
+      return { delegate: tools.get("verity_delegate"), pending, cancelCalls, attempts, wakes, makeCtx,
+        rejectPending: () => rejectPending?.(), restoreSender: () => { blocked = false; } };
     };
 
-    const waitForWakes = async (wakes, expectedCount, timeoutMs = 2000) => {
-      const deadline = Date.now() + timeoutMs;
-      while (wakes.length < expectedCount && Date.now() < deadline) {
-        await new Promise((r) => setTimeout(r, 20));
-      }
-      await new Promise((r) => setTimeout(r, 50));
+    const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    const waitFor = async (condition) => {
+      const deadline = Date.now() + 2000;
+      while (!condition() && Date.now() < deadline) await pause(20);
     };
 
     const okResult = (taskId, summary) => ({
@@ -334,7 +357,7 @@ export default function probe(pi) {
     // Case A: timer-triggered one-way handoff detaches parent abort and wakes once on completion
     {
       const repo = join(${JSON.stringify(dir.replaceAll("\\", "/"))}, "repo-custom_value");
-      const h = makeHarness({ idle: true });
+      const h = makeHarness();
       const ac = new AbortController();
       const receipt = await h.delegate.execute("c1", {
         task_id: "bg-timer", goal: "audit", timeout_secs: 60, max_tool_calls: 2, mode: { kind: "audit" },
@@ -342,7 +365,7 @@ export default function probe(pi) {
       ac.abort();
       await new Promise((r) => setTimeout(r, 20));
       h.pending.get(0).resolve(okResult("bg-timer", "timer done"));
-      await waitForWakes(h.wakes, 1);
+      await waitFor(() => h.wakes.length > 0);
       out.handoff.push({
         name: "timer_handoff_detaches_abort",
         receipt: JSON.parse(receipt.content[0].text),
@@ -351,25 +374,44 @@ export default function probe(pi) {
       });
     }
 
-    // Case B: explicit background=true batches two FIFO completions into one idempotent wake (even when sendMessage throws)
-    {
-      const repo = join(${JSON.stringify(dir.replaceAll("\\", "/"))}, "repo-disabled_zero");
-      const h = makeHarness({ sendThrows: true, idle: true });
-      const r1 = await h.delegate.execute("c2", {
-        task_id: "bg-1", goal: "audit 1", background: true, timeout_secs: 60, max_tool_calls: 2, mode: { kind: "audit" },
+    const repo = join(${JSON.stringify(dir.replaceAll("\\", "/"))}, "repo-disabled_zero");
+    const recover = async ({ failure, rejectOn = 0 }) => {
+      const h = makeHarness(failure, rejectOn);
+      const launch = taskId => h.delegate.execute(taskId, {
+        task_id: taskId, goal: "audit", background: true, timeout_secs: 60, max_tool_calls: 2, mode: { kind: "audit" },
       }, undefined, undefined, h.makeCtx(repo));
-      const r2 = await h.delegate.execute("c3", {
-        task_id: "bg-2", goal: "audit 2", background: true, timeout_secs: 60, max_tool_calls: 2, mode: { kind: "audit" },
-      }, undefined, undefined, h.makeCtx(repo));
+      const receipts = [await launch("bg-1"), await launch("bg-2"), await launch("bg-later")];
       h.pending.get(0).resolve(okResult("bg-1", "first finished"));
       h.pending.get(1).resolve(okResult("bg-2", "second finished"));
-      await waitForWakes(h.wakes, 1);
-      out.handoff.push({
-        name: "explicit_bg_fifo_batched_wake",
-        receipts: [JSON.parse(r1.content[0].text), JSON.parse(r2.content[0].text)],
-        wakes: h.wakes,
-      });
-    }
+      await waitFor(() => h.attempts.length >= (rejectOn || 1));
+      h.pending.get(2).resolve(okResult("bg-later", "later finished"));
+      let attemptsBeforeRecovery;
+      if (rejectOn > 0) {
+        if (rejectOn === 1) await pause(450);
+        else await new Promise((resolve) => setImmediate(resolve));
+        attemptsBeforeRecovery = h.attempts.length;
+        h.rejectPending();
+      } else if (failure === "persistent") {
+        await waitFor(() => h.attempts.length >= 4);
+        await pause(500);
+        attemptsBeforeRecovery = h.attempts.length;
+        h.restoreSender();
+        await launch("bg-rearm");
+        h.pending.get(3).resolve(okResult("bg-rearm", "rearm finished"));
+      }
+      const batchIds = sends => sends.map(({ msg }) => msg.details.notices.map(({ taskId }) => taskId));
+      const lastId = failure === "persistent" ? "bg-rearm" : "bg-later";
+      await waitFor(() => batchIds(h.wakes).flat().includes(lastId));
+      return { failure, statuses: receipts.map(receipt => JSON.parse(receipt.content[0].text).status),
+        attemptsBeforeRecovery, attempted: batchIds(h.attempts), accepted: batchIds(h.wakes),
+        rendered: h.wakes[0]?.msg.content };
+    };
+    out.recovery = await Promise.all([
+      { failure: "throw" },
+      { failure: "reject", rejectOn: 1 },
+      { failure: "final-reject", rejectOn: 3 },
+      { failure: "persistent" },
+    ].map(recover));
 
     // Case C: autoBackgroundAfterSecs=0 stays foreground and returns final result directly
     {
@@ -428,7 +470,7 @@ export default function probe(pi) {
       for (const row of out.settings) {
         assert.equal(row.actual, row.expected, `ui-settings case ${row.name}`);
       }
-      const [timerCase, batchCase, fgCase] = out.handoff;
+      const [timerCase, fgCase] = out.handoff;
       assert.equal(timerCase.receipt.task_id, "bg-timer");
       assert.equal(timerCase.receipt.status, "backgrounded");
       assert.equal(typeof timerCase.receipt.elapsed_secs, "number");
@@ -439,11 +481,25 @@ export default function probe(pi) {
       assert.deepEqual(timerCase.wakes[0].opts, { deliverAs: "followUp", triggerTurn: true });
       assert.match(timerCase.wakes[0].msg.content, /bg-timer.*timer done/s);
 
-      assert.equal(batchCase.receipts[0].status, "backgrounded");
-      assert.equal(batchCase.receipts[1].status, "backgrounded");
-      assert.equal(batchCase.wakes.length, 1);
-      const batchContent = batchCase.wakes[0].msg.content;
-      assert.ok(batchContent.indexOf("bg-1") < batchContent.indexOf("bg-2"), "FIFO order preserved");
+      for (const { failure, statuses, attemptsBeforeRecovery, attempted, accepted, rendered } of out.recovery) {
+        assert.deepEqual(statuses, ["backgrounded", "backgrounded", "backgrounded"], failure);
+        assert.deepEqual(attempted[0], ["bg-1", "bg-2"], failure);
+        const expectedIds = ["bg-1", "bg-2", "bg-later"];
+        const failedAttempts = { throw: 1, reject: 1, "final-reject": 3, persistent: 4 }[failure];
+        if (failure !== "throw") assert.equal(attemptsBeforeRecovery, failedAttempts, failure);
+        if (failure === "final-reject") {
+          assert.deepEqual(attempted, [
+            ["bg-1", "bg-2"], ["bg-1", "bg-2"], ["bg-1", "bg-2"], expectedIds,
+          ], failure);
+        }
+        if (failure === "persistent") {
+          assert.deepEqual(attempted.slice(1, 4), [expectedIds, expectedIds, expectedIds], failure);
+          expectedIds.push("bg-rearm");
+        }
+        assert.deepEqual(accepted.flat(), expectedIds, failure);
+        assert.deepEqual(attempted.slice(failedAttempts), accepted, failure);
+        assert.match(rendered, /bg-1.*first finished.*bg-2.*second finished/s, failure);
+      }
 
       assert.equal(fgCase.result.task_id, "fg-zero");
       assert.equal(fgCase.result.lifecycle, "completed");

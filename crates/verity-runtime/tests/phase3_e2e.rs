@@ -169,7 +169,7 @@ fn approval_rejects_changed_candidate_and_advances_clean_checkout_once() {
     let candidate = repo.commit_candidate(&task_id, "src/math.rs", source);
     let (mut verified, handoff_path) = repo.handoff(
         &task_id,
-        candidate,
+        candidate.clone(),
         "src/math.rs",
         source,
         VerdictStatus::Pass,
@@ -204,6 +204,27 @@ fn approval_rejects_changed_candidate_and_advances_clean_checkout_once() {
         .unwrap()
         .status
         .success());
+    let replacement_source = "pub fn local_replacement() -> u32 { 7 }\n";
+    let replacement = repo.commit_candidate(
+        &TaskId::parse("replacement").unwrap(),
+        "src/math.rs",
+        replacement_source,
+    );
+    let plain_git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .current_dir(repo.path())
+            .env_remove("GIT_NO_REPLACE_OBJECTS")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        output.stdout
+    };
+    plain_git(&["replace", candidate.as_str(), replacement.as_str()]);
+    assert_eq!(
+        plain_git(&["show", &format!("{}:src/math.rs", candidate.as_str())]),
+        replacement_source.as_bytes()
+    );
     let MergeResult::Merged {
         commit,
         already_merged: false,
@@ -211,16 +232,18 @@ fn approval_rejects_changed_candidate_and_advances_clean_checkout_once() {
     else {
         panic!("expected clean merge");
     };
-    let show = run_git(repo.path(), &["show", "refs/heads/main:src/math.rs"]).unwrap();
-    assert!(show.status.success());
-    assert!(String::from_utf8_lossy(&show.stdout).contains("pub fn safe_add"));
     assert_eq!(
-        fs::read_to_string(repo.path().join("src/math.rs"))
-            .unwrap()
-            .lines()
-            .next()
-            .unwrap(),
-        source.trim_end()
+        read_ref(repo.path(), "refs/heads/main").unwrap().as_ref(),
+        Some(&commit)
+    );
+    for revision in ["refs/heads/main:src/math.rs", ":src/math.rs"] {
+        let show = run_git(repo.path(), &["show", revision]).unwrap();
+        assert!(show.status.success(), "{revision}");
+        assert_eq!(show.stdout, source.as_bytes(), "{revision}");
+    }
+    assert_eq!(
+        fs::read(repo.path().join("src/math.rs")).unwrap(),
+        source.as_bytes()
     );
     assert_eq!(
         approve_and_merge(repo.path(), &task_id, "refs/heads/main", &digest_hex).unwrap(),

@@ -36,6 +36,7 @@ interface RawProviderEntry {
   api?: unknown;
   base_url?: unknown;
   models?: unknown;
+  model_overrides?: unknown;
   api_key_env?: unknown;
 }
 
@@ -54,7 +55,7 @@ function resolvePiApi(rawApi: unknown): string {
   return API_MAP[normalized] || normalized;
 }
 
-function buildModels(rawModels: unknown) {
+function buildModels(rawModels: unknown, rawOverrides: unknown) {
   if (!Array.isArray(rawModels)) {
     return [];
   }
@@ -82,14 +83,24 @@ function buildModels(rawModels: unknown) {
       continue;
     }
     seen.add(id);
+    const settings = isRecord(rawOverrides) && Object.hasOwn(rawOverrides, id) ? rawOverrides[id] : undefined;
+    const overrides = isRecord(settings) ? settings : {};
+    const contextWindow = overrides.context_window ?? DEFAULT_CONTEXT_WINDOW;
+    const maxTokens = overrides.max_tokens ?? Math.min(DEFAULT_MAX_TOKENS, Number(contextWindow));
+    if (typeof contextWindow !== "number" || !Number.isInteger(contextWindow) || contextWindow <= 0 || contextWindow > 0xffffffff ||
+        typeof maxTokens !== "number" || !Number.isInteger(maxTokens) || maxTokens <= 0 || maxTokens > contextWindow ||
+        (overrides.reasoning !== undefined && typeof overrides.reasoning !== "boolean") ||
+        (overrides.image_input !== undefined && typeof overrides.image_input !== "boolean")) {
+      throw new Error(`Invalid model overrides for ${id}`);
+    }
     models.push({
       id,
       name: id,
-      reasoning: true,
-      input: ["text", "image"],
+      reasoning: overrides.reasoning !== false,
+      input: overrides.image_input === false ? ["text"] : ["text", "image"],
       cost: { ...DEFAULT_COST },
-      contextWindow: DEFAULT_CONTEXT_WINDOW,
-      maxTokens: DEFAULT_MAX_TOKENS,
+      contextWindow,
+      maxTokens,
     });
   }
   return models;
@@ -168,7 +179,13 @@ function registerConfiguredProviders(pi: ExtensionAPI): void {
       typeof entry.name === "string" && entry.name.trim()
         ? entry.name.trim()
         : id;
-    const models = buildModels(entry.models);
+    let models: ReturnType<typeof buildModels>;
+    try {
+      models = buildModels(entry.models, entry.model_overrides);
+    } catch (err) {
+      console.error(`[verity-providers] invalid models for provider "${id}":`, err);
+      continue;
+    }
 
     const config: Parameters<ExtensionAPI["registerProvider"]>[1] = {
       name,
@@ -430,7 +447,8 @@ interface CompletedWake {
   isError: boolean;
 }
 
-const COMPLETION_DEBOUNCE_MS = 350;
+const COMPLETION_FLUSH_DELAY_MS = 350;
+const MAX_COMPLETION_SEND_ATTEMPTS = 3;
 
 function readNonEmptyString(value: unknown): string | undefined {
   return typeof value === "string" && value.trim() ? value.trim() : undefined;
@@ -509,39 +527,41 @@ function registerVeritySubagentTools(pi: ExtensionAPI): void {
   const completionQueue: CompletedWake[] = [];
   let flushTimer: ReturnType<typeof setTimeout> | undefined;
   let flushing = false;
+  let failedAttempts = 0;
 
-  const scheduleFlush = (ctx: { isIdle?: () => boolean }): void => {
-    if (flushTimer !== undefined) {
-      clearTimeout(flushTimer);
-    }
+  const scheduleFlush = (): void => {
+    if (flushing || flushTimer !== undefined || completionQueue.length === 0 ||
+        failedAttempts >= MAX_COMPLETION_SEND_ATTEMPTS) return;
     flushTimer = setTimeout(() => {
       flushTimer = undefined;
-      flushCompletions(ctx);
-    }, COMPLETION_DEBOUNCE_MS);
+      flushCompletions();
+    }, COMPLETION_FLUSH_DELAY_MS);
   };
 
-  const flushCompletions = (ctx: { isIdle?: () => boolean }): void => {
-    if (flushing || completionQueue.length === 0) return;
-    if (typeof pi.sendMessage !== "function") {
-      completionQueue.length = 0;
-      return;
-    }
+  const flushCompletions = (): void => {
+    if (flushing || completionQueue.length === 0 || typeof pi.sendMessage !== "function") return;
     flushing = true;
-    const batch = completionQueue.splice(0, completionQueue.length);
-    const content = formatWakeBatch(batch);
-    const isIdle = typeof ctx.isIdle === "function" ? Boolean(ctx.isIdle()) : false;
-    void isIdle;
+    const batchSize = completionQueue.length;
+    const batch = completionQueue.slice(0, batchSize);
     const finish = () => {
       flushing = false;
-      if (completionQueue.length > 0 && flushTimer === undefined) {
-        scheduleFlush(ctx);
-      }
+      scheduleFlush();
+    };
+    const accept = () => {
+      completionQueue.splice(0, batchSize);
+      failedAttempts = 0;
+      finish();
+    };
+    const fail = (error: unknown) => {
+      console.error("[verity-subagent] failed to deliver completion wake:", error);
+      failedAttempts++;
+      finish();
     };
     try {
       const maybePromise: unknown = pi.sendMessage(
         {
           customType: "verity-subagent-complete",
-          content,
+          content: formatWakeBatch(batch),
           display: true,
           details: { notices: batch },
         },
@@ -552,35 +572,26 @@ function registerVeritySubagentTools(pi: ExtensionAPI): void {
       );
       if (
         maybePromise !== null &&
-        typeof maybePromise === "object" &&
+        (typeof maybePromise === "object" || typeof maybePromise === "function") &&
         "then" in maybePromise &&
-        typeof (maybePromise as { then: unknown }).then === "function"
+        typeof maybePromise.then === "function"
       ) {
-        Promise.resolve(maybePromise)
-          .catch((error) => {
-            console.error("[verity-subagent] failed to deliver completion wake:", error);
-          })
-          .finally(finish);
+        void Promise.resolve(maybePromise).then(accept, fail);
         return;
       }
+      accept();
     } catch (error) {
-      console.error("[verity-subagent] failed to deliver completion wake:", error);
+      fail(error);
     }
-    finish();
   };
 
-  const enqueueCompletion = (
-    job: BackgroundJob,
-    wake: CompletedWake,
-    ctx: { isIdle?: () => boolean },
-  ): void => {
+  const enqueueCompletion = (job: BackgroundJob, wake: CompletedWake): void => {
     if (job.notified) return;
     job.notified = true;
     backgroundJobs.delete(job.taskId);
     completionQueue.push(wake);
-    if (!flushing) {
-      scheduleFlush(ctx);
-    }
+    failedAttempts = 0;
+    scheduleFlush();
   };
 
   const finalizeDelegationResult = (
@@ -749,7 +760,6 @@ ${response.stderr}`.includes("task is not active")) {
                   summary: typeof delegated?.summary === "string" ? delegated.summary.trim() : "",
                   isError: Boolean(finalized.isError),
                 },
-                ctx,
               );
             } catch (error) {
               enqueueCompletion(
@@ -763,7 +773,6 @@ ${response.stderr}`.includes("task is not active")) {
                   summary: "",
                   isError: true,
                 },
-                ctx,
               );
             }
           },
@@ -783,7 +792,6 @@ ${response.stderr}`.includes("task is not active")) {
                 summary: "",
                 isError: true,
               },
-              ctx,
             );
           },
         );

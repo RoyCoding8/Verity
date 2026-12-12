@@ -1,5 +1,5 @@
 use super::parsers::PiBootstrapData;
-use crate::pi_session::{PiSessionSupervisor, PiUiEvent};
+use crate::pi_session::{PiSessionSupervisor, PiUiEvent, ShutdownState};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Weak};
@@ -17,6 +17,7 @@ pub(super) struct WorkspaceStream {
     pub(super) confirmed: Option<PiBootstrapData>,
     pub(super) last_error: Option<String>,
     pub(super) active_source: Option<u64>,
+    pending_bash: Option<WorkspaceEpoch>,
     pub(super) children: HashMap<u64, Weak<PiSessionSupervisor>>,
     pub(super) source_sessions: HashMap<u64, String>,
     pub(super) streaming_sources: HashSet<u64>,
@@ -40,6 +41,17 @@ pub(super) struct WorkspaceDialog {
     pub(super) source: u64,
     pub(super) id: String,
     pub(super) attempt: Option<u64>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct WorkspaceEpoch {
+    generation: u64,
+    pub(super) source: u64,
+}
+
+pub(super) struct WorkspaceRequestOwner {
+    pub(super) epoch: WorkspaceEpoch,
+    pub(super) child: Arc<PiSessionSupervisor>,
 }
 
 fn format_process_exit_error(exit_code: Option<i32>, stderr_tail: Option<&str>) -> String {
@@ -137,6 +149,83 @@ impl WorkspaceStream {
             return Err("StaleGeneration".to_string());
         }
         Ok(())
+    }
+
+    pub(super) fn request_owner(
+        &self,
+        expected: u64,
+    ) -> Result<Option<WorkspaceRequestOwner>, String> {
+        self.check(expected)?;
+        match self.phase {
+            WorkspacePhase::Connected => Ok(self.active_source.and_then(|source| {
+                let child = self.children.get(&source)?.upgrade()?;
+                (child.shutdown_status() == ShutdownState::Running && child.is_alive()).then_some(
+                    WorkspaceRequestOwner {
+                        epoch: WorkspaceEpoch {
+                            generation: self.generation,
+                            source,
+                        },
+                        child,
+                    },
+                )
+            })),
+            WorkspacePhase::Switching { .. } => Err("Pi is switching workspaces.".into()),
+            WorkspacePhase::Disconnected => Err("Reconnect Pi before retrying.".into()),
+        }
+    }
+
+    pub(super) fn owns(&self, epoch: WorkspaceEpoch) -> bool {
+        self.generation == epoch.generation && self.active_source == Some(epoch.source)
+    }
+
+    pub(super) fn promote(&mut self, source: u64) {
+        self.generation += 1;
+        self.active_source = Some(source);
+        self.pending_bash = None;
+    }
+
+    pub(super) fn replace_active_source(&mut self, source: Option<u64>) {
+        if self.active_source != source {
+            self.active_source = source;
+            if self.pending_bash.take().is_some() {
+                self.send("bash_aborted", ());
+            }
+        }
+    }
+
+    pub(super) fn start_bash(
+        &mut self,
+        epoch: WorkspaceEpoch,
+        command: &str,
+    ) -> Result<(), String> {
+        if !self.owns(epoch) {
+            return Err("StaleGeneration".into());
+        }
+        if self.pending_bash.is_some() {
+            return Err("Bash is already running.".into());
+        }
+        self.pending_bash = Some(epoch);
+        self.send("bash_started", command);
+        Ok(())
+    }
+
+    pub(super) fn finish_bash(
+        &mut self,
+        epoch: WorkspaceEpoch,
+        command: String,
+        result: &Result<serde_json::Value, String>,
+    ) {
+        if self.pending_bash != Some(epoch) {
+            return;
+        }
+        self.pending_bash = None;
+        match result {
+            Ok(response) => self.send(
+                "bash_finished",
+                serde_json::json!({ "command": command, "response": response }),
+            ),
+            Err(_) => self.send("bash_aborted", ()),
+        }
     }
 
     pub(super) fn bind_source_session(&mut self, source: u64, session_id: &str) {
@@ -266,7 +355,7 @@ impl WorkspaceStream {
                 self.children.remove(&source);
                 if active {
                     self.streaming = false;
-                    self.active_source = None;
+                    self.replace_active_source(None);
                     self.phase = WorkspacePhase::Disconnected;
                     self.last_error = Some(format_process_exit_error(
                         *exit_code,

@@ -21,7 +21,7 @@ const candidates = process.platform === "win32"
     ];
 const browser = process.env.VERITY_TEST_BROWSER || candidates.find(path => existsSync(path));
 
-test("delegation and merge across project switches", {
+test("provider settings and delegation across project switches", {
   skip: browser || process.env.CI ? false : "Install Chrome or set VERITY_TEST_BROWSER to a Chromium executable",
 }, async t => {
   assert.ok(browser, "CI requires Chrome or VERITY_TEST_BROWSER pointing to a Chromium executable");

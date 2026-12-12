@@ -202,14 +202,14 @@ pub fn run_test(context: &CheckContext<'_>, check: &TestCheck, index: usize) -> 
                 let script = context.evidence.join("test-python.py");
                 fs::write(&script, include_str!("../../resources/test-python.py"))
                     .map_err(|e| e.to_string())?;
-                let mut cmd = command(&python, &project);
-                cmd.arg(script)
+                let mut cmd = command(&python, &external_native_path(&project));
+                cmd.arg(external_native_path(&script))
                     .arg(if check.adapter == TestAdapter::Pytest {
                         "pytest"
                     } else {
                         "unittest"
                     })
-                    .args(&targets);
+                    .args(targets.iter().map(|target| external_native_path(target)));
                 let output = run(context, &deadline, &mut cmd, &stem)?;
                 let report = python_report(&output)?;
                 (output, report)
@@ -266,6 +266,9 @@ pub fn run_test(context: &CheckContext<'_>, check: &TestCheck, index: usize) -> 
             TestAdapter::Cargo => return Err("unsupported Cargo runner dispatch".into()),
         };
         let observed = counts(&report)?;
+        result.executed = observed.0;
+        result.failed = observed.1;
+        result.skipped = observed.2;
         result.case_ids = report["case_ids"]
             .as_array()
             .ok_or("runner omitted case identities")?
@@ -276,18 +279,6 @@ pub fn run_test(context: &CheckContext<'_>, check: &TestCheck, index: usize) -> 
                     .ok_or_else(|| "malformed case identity".to_string())
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let identities: BTreeSet<_> = result.case_ids.iter().collect();
-        if identities.len() != result.case_ids.len()
-            || result.case_ids.len() != observed.0 + observed.2
-        {
-            return Err(
-                "runner case identities/counts do not match; ambiguous or unsupported layout"
-                    .into(),
-            );
-        }
-        result.executed = observed.0;
-        result.failed = observed.1;
-        result.skipped = observed.2;
         if let Some(synthetic) = report.get("synthetic_files").and_then(Value::as_array) {
             for (target_rel, target_canon) in check.targets.iter().zip(targets.iter()) {
                 if synthetic
@@ -302,8 +293,17 @@ pub fn run_test(context: &CheckContext<'_>, check: &TestCheck, index: usize) -> 
                 }
             }
         }
-        accept_files(&report, &targets)?;
-        accept_counts(observed.0, observed.1, observed.2, output.status.success())
+        accept_counts(observed.0, observed.1, observed.2, output.status.success())?;
+        let identities: BTreeSet<_> = result.case_ids.iter().collect();
+        if identities.len() != result.case_ids.len()
+            || result.case_ids.len() != observed.0 + observed.2
+        {
+            return Err(
+                "runner case identities/counts do not match; ambiguous or unsupported layout"
+                    .into(),
+            );
+        }
+        accept_files(&report, &targets)
     })();
     result.evidence = evidence_files(context.evidence, &stem);
     match finalize_check_outcome(&deadline, context.cancelled, outcome) {

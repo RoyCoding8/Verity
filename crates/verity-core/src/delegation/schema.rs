@@ -2,6 +2,7 @@ use super::{CheckingOutcome, Lifecycle, ModeKind};
 use crate::{RelPath, SpecDigest, TaskId};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+use std::num::NonZeroU64;
 
 pub const SCHEMA_VERSION: u32 = 1;
 
@@ -176,6 +177,28 @@ pub struct FormalCheck {
     pub allowed_axioms: Vec<String>,
 }
 
+impl FormalCheck {
+    pub fn expected_tlc_reachable_states(&self) -> Result<Option<NonZeroU64>, String> {
+        match self.bounds.as_slice() {
+            [] => return Ok(None),
+            _ if self.adapter != FormalAdapter::Tlc => {
+                return Err(
+                    "declared formal bounds cannot be reconciled with checker evidence".into(),
+                );
+            }
+            [bound] => bound
+                .strip_prefix("reachable_states=")
+                .filter(|digits| digits.bytes().all(|byte| byte.is_ascii_digit()))
+                .and_then(|digits| digits.parse().ok()),
+            _ => None,
+        }
+        .map(Some)
+        .ok_or_else(|| {
+            "TLC bounds must be empty or contain one reachable_states=<positive u64>".into()
+        })
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct FormalContract {
@@ -294,12 +317,7 @@ impl DelegationRequest {
                                 .into(),
                         );
                     }
-                    if check.adapter != FormalAdapter::Tlc && !check.bounds.is_empty() {
-                        return Err(
-                            "declared formal bounds cannot be reconciled with checker evidence"
-                                .into(),
-                        );
-                    }
+                    check.expected_tlc_reachable_states()?;
                     if check.adapter == FormalAdapter::Tlc {
                         if check.scope != ClaimScope::Model {
                             return Err("TLC adapter establishes model scope only".into());
@@ -712,6 +730,40 @@ mod tests {
                 tlc.validate().unwrap_err().contains(expected),
                 "expected {expected}"
             );
+        }
+
+        for (bounds, valid) in [
+            (&["time=10"][..], false),
+            (&[], true),
+            (&["reachable_states=1"], true),
+            (&["reachable_states=18446744073709551615"], true),
+            (&["reachable_states=2", "reachable_states=2"], false),
+            (&["reachable_states=2", "time=10"], false),
+            (&["reachable_states="], false),
+            (&["reachable_states=0"], false),
+            (&["reachable_states=+2"], false),
+            (&["reachable_states=2 "], false),
+            (&["reachable_states=18446744073709551616"], false),
+        ] {
+            let targets = vec!["M.tla", "M.cfg"];
+            let mut tlc = formal_request(targets.clone(), targets);
+            if let DelegationMode::Formal {
+                ref mut contract, ..
+            } = tlc.mode
+            {
+                contract.checks[0].adapter = FormalAdapter::Tlc;
+                contract.checks[0].scope = ClaimScope::Model;
+                contract.checks[0].bounds = bounds.iter().map(|&value| value.into()).collect();
+            }
+            let result = tlc.validate();
+            if valid {
+                assert_eq!(result, Ok(()), "{bounds:?}");
+            } else {
+                assert!(
+                    matches!(result, Err(ref reason) if reason.contains("TLC bounds")),
+                    "{bounds:?}: {result:?}"
+                );
+            }
         }
 
         for (content, expected) in [

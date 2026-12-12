@@ -166,7 +166,19 @@ export function selectedProvider(env) {
     name: typeof entry.name === "string" && entry.name.trim() ? entry.name.trim() : id,
     baseUrl, api: Object.hasOwn(apiMap, api) ? apiMap[api] : api,
     apiKey: keyName ? `$${keyName}` : "verity-no-key",
-    models: models.map((id) => ({ id, name: id, reasoning: true, input: ["text", "image"],
-      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 128000, maxTokens: 16384 })),
+    models: models.map((id) => {
+      const overrides = entry.model_overrides?.[id] ?? {};
+      const contextWindow = overrides.context_window ?? 128000;
+      const maxTokens = overrides.max_tokens ?? Math.min(16384, contextWindow);
+      if (!Number.isInteger(contextWindow) || contextWindow <= 0 || contextWindow > 0xffffffff ||
+          !Number.isInteger(maxTokens) || maxTokens <= 0 || maxTokens > contextWindow ||
+          (overrides.reasoning !== undefined && typeof overrides.reasoning !== "boolean") ||
+          (overrides.image_input !== undefined && typeof overrides.image_input !== "boolean")) {
+        deny(`invalid model overrides for ${id}`);
+      }
+      return { id, name: id, reasoning: overrides.reasoning !== false,
+        input: overrides.image_input === false ? ["text"] : ["text", "image"],
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow, maxTokens };
+    }),
   } };
 }

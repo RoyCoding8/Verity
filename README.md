@@ -75,6 +75,10 @@ npm run tauri:dev
 Build a native desktop installer with `npm run tauri:build`, or preview only the React frontend in a browser with `npm run dev`.
 
 - **Providers:** Configure model providers in **Settings > Providers** or export API keys in your shell. Use **Scan for models** to discover endpoint catalogs (Google Generative AI uses manual model IDs).
+  - Select a model to set its context window, maximum output tokens, reasoning support, and image-input support. Settings apply to both chat and delegated workers.
+  - Existing providers retain defaults of 128,000 context tokens, 16,384 output tokens, and reasoning/image support enabled. Blank limits use those defaults; default output is capped at the configured context window. Explicit output must not exceed context. **Reset model defaults** clears that model's overrides.
+  - Scanning discovers IDs, not capabilities. Enter limits documented by your provider: declaring a larger window does not increase the backend's actual capacity.
+  - Saved changes reload before the next chat prompt after the session becomes idle. Already-running workers keep their launch configuration.
 - **MCP servers:** Add, toggle, edit, or remove User (`~/.pi/agent/mcp.json`) and Workspace (`.pi/mcp.json`) MCP servers in **Settings > MCP** using either the form editor or `mcpServers` JSON paste.
 
 ### Build the CLI and MCP server

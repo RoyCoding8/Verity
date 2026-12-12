@@ -10,6 +10,7 @@ import {
   tauriApi,
   validateExternalSignInUrl,
   validateProviderBaseUrl,
+  type ModelOverrides,
   type ProviderApiKind,
   type ProviderProfileInput,
   type PublicProviderProfile,
@@ -38,6 +39,7 @@ interface ProviderFormState {
   readonly baseUrl: string;
   readonly signInUrl: string;
   readonly models: readonly string[];
+  readonly modelOverrides: Readonly<Record<string, ModelOverrides>>;
   readonly apiKey: string;
   readonly clearApiKey: boolean;
   readonly isEditing: boolean;
@@ -50,6 +52,7 @@ const EMPTY_FORM: ProviderFormState = {
   baseUrl: "",
   signInUrl: "",
   models: [],
+  modelOverrides: {},
   apiKey: "",
   clearApiKey: false,
   isEditing: false,
@@ -222,6 +225,7 @@ export function ProvidersPane({
       baseUrl: profile.base_url,
       signInUrl: profile.sign_in_url ?? "",
       models: uniqueModels,
+      modelOverrides: profile.model_overrides ?? {},
       apiKey: "",
       clearApiKey: false,
       isEditing: true,
@@ -245,8 +249,19 @@ export function ProvidersPane({
     setForm((prev) => ({
       ...prev,
       models: prev.models.filter((m) => m !== selectedModelId),
+      modelOverrides: Object.fromEntries(Object.entries(prev.modelOverrides).filter(([id]) => id !== selectedModelId)),
     }));
     setSelectedModelId(nextModels[0] ?? "");
+  }
+
+  function updateModelOverrides(patch: Partial<ModelOverrides>) {
+    setForm((prev) => ({
+      ...prev,
+      modelOverrides: {
+        ...prev.modelOverrides,
+        [selectedModelId]: { ...prev.modelOverrides[selectedModelId], ...patch },
+      },
+    }));
   }
 
   function handleDraftModelKeyDown(e: ReactKeyboardEvent<HTMLInputElement>) {
@@ -311,6 +326,7 @@ export function ProvidersPane({
         base_url: form.baseUrl.trim(),
         sign_in_url: form.signInUrl.trim() || null,
         models,
+        model_overrides: form.modelOverrides,
         api_key: apiKeyPayload,
       });
       if (generation === paneGeneration.current) {
@@ -681,6 +697,70 @@ export function ProvidersPane({
               </button>
             </div>
           </div>
+
+          {selectedModelId && (
+            <fieldset className="vo-model-overrides" disabled={isBusy}>
+              <legend>Model capabilities</legend>
+              <p className="vo-model-overrides-help">
+                Limits for {selectedModelId}, shared by chat and subagents. Use your provider's documented limits.
+                Blank fields use the defaults shown below. Scanning model IDs does not discover these limits.
+              </p>
+              <div className="vo-model-limit-fields">
+                <label className="md3-field">
+                  <span className="md3-field-label">Context window (tokens)</span>
+                  <input
+                    type="number"
+                    className="md3-input"
+                    min={1}
+                    max={4294967295}
+                    step={1}
+                    placeholder="128000 (default)"
+                    value={form.modelOverrides[selectedModelId]?.context_window ?? ""}
+                    onChange={(e) => updateModelOverrides({ context_window: e.target.value === "" ? undefined : Number(e.target.value) })}
+                  />
+                </label>
+                <label className="md3-field">
+                  <span className="md3-field-label">Max output tokens</span>
+                  <input
+                    type="number"
+                    className="md3-input"
+                    min={1}
+                    max={form.modelOverrides[selectedModelId]?.context_window ?? 128000}
+                    step={1}
+                    placeholder={`${Math.min(16384, form.modelOverrides[selectedModelId]?.context_window ?? 128000)} (default)`}
+                    value={form.modelOverrides[selectedModelId]?.max_tokens ?? ""}
+                    onChange={(e) => updateModelOverrides({ max_tokens: e.target.value === "" ? undefined : Number(e.target.value) })}
+                  />
+                </label>
+              </div>
+              <label className="vo-checkbox-row">
+                <input
+                  type="checkbox"
+                  checked={form.modelOverrides[selectedModelId]?.reasoning ?? true}
+                  onChange={(e) => updateModelOverrides({ reasoning: e.target.checked })}
+                />
+                <span>Supports reasoning</span>
+              </label>
+              <label className="vo-checkbox-row">
+                <input
+                  type="checkbox"
+                  checked={form.modelOverrides[selectedModelId]?.image_input ?? true}
+                  onChange={(e) => updateModelOverrides({ image_input: e.target.checked })}
+                />
+                <span>Supports image input</span>
+              </label>
+              <button
+                type="button"
+                className="md3-btn-text"
+                onClick={() => setForm((prev) => ({
+                  ...prev,
+                  modelOverrides: Object.fromEntries(Object.entries(prev.modelOverrides).filter(([id]) => id !== selectedModelId)),
+                }))}
+              >
+                Reset model defaults
+              </button>
+            </fieldset>
+          )}
 
           <label className="md3-field vo-models-field">
             <span className="md3-field-label">External Sign-in URL (optional, https://)</span>

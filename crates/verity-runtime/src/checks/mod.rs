@@ -482,32 +482,35 @@ mod tests {
     }
 
     #[test]
-    fn python_unittest_runner_passes_real_test_and_rejects_skipped_case() {
+    fn python_runners_preserve_observed_counts_and_reject_skips() {
         let sb = CheckSandbox::new();
-        sb.write_files(&[(
-            "test_sample.py",
-            "import unittest\nclass S(unittest.TestCase):\n    def test_ok(self):\n        self.assertEqual(2 + 2, 4)\n",
-        )]);
-        let check = test_check(
-            "py-unit",
-            Language::Python,
-            TestAdapter::Unittest,
-            ".",
-            &["test_sample.py"],
-        );
         let cancelled = AtomicBool::new(false);
         let context = sb.context(Duration::from_secs(30), &cancelled);
-        let res = run_test(&context, &check, 0);
-        assert_eq!(res.outcome, CheckingOutcome::Passed, "{res:?}");
-        assert_eq!((res.executed, res.failed, res.skipped), (1, 0, 0));
-
-        sb.write_files(&[(
-            "test_sample.py",
-            "import unittest\nclass S(unittest.TestCase):\n    @unittest.skip('later')\n    def test_skip(self):\n        self.assertTrue(True)\n",
-        )]);
-        let skipped = run_test(&context, &check, 1);
-        assert_eq!(skipped.outcome, CheckingOutcome::Failed, "{skipped:?}");
-        assert_eq!((skipped.executed, skipped.skipped), (0, 1));
+        for (index, (adapter, source, expected)) in [
+            (TestAdapter::Unittest,
+                "import unittest\nclass S(unittest.TestCase):\n    def test_ok(self):\n        self.assertEqual(2 + 2, 4)\n",
+                (1, 0, 0)),
+            (TestAdapter::Unittest,
+                "import unittest\nclass S(unittest.TestCase):\n    @unittest.skip('later')\n    def test_skip(self):\n        self.assertTrue(True)\n",
+                (0, 0, 1)),
+            (TestAdapter::Pytest, "def test_ok():\n    assert 2 + 2 == 4\n", (1, 0, 0)),
+            (TestAdapter::Pytest,
+                "import pytest\n@pytest.fixture\ndef resource():\n    yield\n    pytest.skip('finalizer')\ndef test_ok(resource):\n    pass\n",
+                (1, 0, 1)),
+        ].into_iter().enumerate() {
+            sb.write_files(&[("test_sample.py", source)]);
+            let check = test_check("python", Language::Python, adapter, ".", &["test_sample.py"]);
+            let result = run_test(&context, &check, index);
+            let outcome = if expected.2 == 0 {
+                CheckingOutcome::Passed
+            } else {
+                CheckingOutcome::Failed
+            };
+            assert_eq!(result.outcome, outcome, "{result:?}");
+            assert_eq!((result.executed, result.failed, result.skipped), expected, "{result:?}");
+            assert_eq!(result.case_ids.len(), 1, "{result:?}");
+            assert!(!result.evidence.is_empty());
+        }
     }
 
     #[test]

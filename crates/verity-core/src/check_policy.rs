@@ -1,5 +1,5 @@
 use crate::delegation::Obligation;
-use crate::hygiene::tla_code;
+use crate::hygiene::{rust_tokens_from_stripped, strip_rust_source, tla_code};
 use std::collections::BTreeSet;
 use std::fmt;
 
@@ -11,6 +11,8 @@ pub fn runner_config(path: &str) -> bool {
         "conftest.py",
         "pytest.ini",
         ".pytest.ini",
+        "pytest.toml",
+        ".pytest.toml",
         "pyproject.toml",
         "tox.ini",
         "setup.cfg",
@@ -84,7 +86,8 @@ pub fn baseline_file(path: &str, content: &str) -> bool {
         || name.starts_with("test_")
         || name.ends_with("_test.py")
         || runner_config(path)
-        || ["#[test]", "#[cfg(test)]", "node:test", "unittest.TestCase"]
+        || (name.ends_with(".rs") && rust_test_attribute(content))
+        || ["node:test", "unittest.TestCase"]
             .iter()
             .any(|pattern| content.contains(pattern))
         || content.lines().any(|line| {
@@ -92,6 +95,104 @@ pub fn baseline_file(path: &str, content: &str) -> bool {
                 .iter()
                 .any(|pattern| line.trim_start().starts_with(pattern))
         })
+}
+
+#[derive(Clone, Copy)]
+enum RustMeta {
+    Attribute,
+    Predicate,
+    CfgAttrPredicate,
+    Opaque,
+}
+
+fn rust_meta_path<'a>(tokens: &[(&'a str, usize)]) -> Option<(&'a str, usize)> {
+    let start = if matches!(tokens, [(":", _), (":", _), ..]) {
+        2
+    } else {
+        0
+    };
+    let (mut name, _) = *tokens.get(start)?;
+    if !name.starts_with(|c: char| c == '_' || c.is_alphabetic()) {
+        return None;
+    }
+    let mut end = start + 1;
+    while let [(":", _), (":", _), (segment, _), ..] = &tokens[end..] {
+        name = segment;
+        end += 3;
+    }
+    Some((name, end))
+}
+
+fn rust_test_attribute(content: &str) -> bool {
+    use RustMeta::*;
+
+    if !content.contains('#') || !content.contains("test") {
+        return false;
+    }
+    let stripped = strip_rust_source(content, true);
+    let tokens = rust_tokens_from_stripped(&stripped);
+    let mut groups = Vec::new();
+    let mut found = false;
+    let mut at_item = false;
+    let mut i = 0;
+    while let Some(&(token, _)) = tokens.get(i) {
+        i += 1;
+        let Some(&mut (close, ref mut meta)) = groups.last_mut() else {
+            if token == "#" {
+                if matches!(tokens.get(i), Some(("!", _))) {
+                    i += 1;
+                }
+                if matches!(tokens.get(i), Some(("[", _))) {
+                    i += 1;
+                    groups.push(("]", Attribute));
+                    at_item = true;
+                    found = false;
+                }
+            }
+            continue;
+        };
+        if std::mem::take(&mut at_item) && !matches!(meta, Opaque) {
+            if let Some((name, len)) = rust_meta_path(&tokens[i - 1..]) {
+                i += len - 1;
+                let next = tokens.get(i).map(|&(token, _)| token);
+                let bare = next == Some(close) || next == Some(",");
+                found |= name == "test"
+                    && (bare || matches!(meta, Attribute) && matches!(next, Some("(" | "[" | "{")));
+                if next == Some("(") {
+                    let kind = match (*meta, name, len) {
+                        (Attribute, "cfg", 1) => Predicate,
+                        (Attribute, "cfg_attr", 1) => CfgAttrPredicate,
+                        (Predicate | CfgAttrPredicate, "all" | "any" | "not", 1) => Predicate,
+                        _ => Opaque,
+                    };
+                    i += 1;
+                    groups.push((")", kind));
+                    at_item = true;
+                }
+                continue;
+            }
+        }
+        match token {
+            "(" => groups.push((")", Opaque)),
+            "[" => groups.push(("]", Opaque)),
+            "{" => groups.push(("}", Opaque)),
+            "," => {
+                if matches!(meta, CfgAttrPredicate) {
+                    *meta = Attribute;
+                }
+                at_item = true;
+            }
+            ")" | "]" | "}" if token == close => {
+                groups.pop();
+                if groups.is_empty() && found {
+                    return true;
+                }
+            }
+            ")" | "]" | "}" => groups.clear(),
+            _ => {}
+        }
+    }
+    false
 }
 
 pub fn accept_counts_core(executed: usize, failed: usize, skipped: usize, success: bool) -> bool {
@@ -571,6 +672,8 @@ NEXT Next
             "vitest.config.ts",
             "tsconfig.base.json",
             "tests/__init__.py",
+            "pkg/pytest.toml",
+            "pkg/.pytest.toml",
             "lakefile.lean",
         ] {
             assert!(runner_config(path), "expected runner_config({path})");

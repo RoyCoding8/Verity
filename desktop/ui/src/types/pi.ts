@@ -4,6 +4,13 @@ export type ProviderApiKind =
   | "anthropic-messages"
   | "google-generative-ai";
 
+export interface ModelOverrides {
+  readonly context_window?: number;
+  readonly max_tokens?: number;
+  readonly reasoning?: boolean;
+  readonly image_input?: boolean;
+}
+
 export interface PublicProviderProfile {
   readonly id: string;
   readonly name: string;
@@ -11,6 +18,7 @@ export interface PublicProviderProfile {
   readonly base_url: string;
   readonly sign_in_url: string | null;
   readonly models: readonly string[];
+  readonly model_overrides?: Readonly<Record<string, ModelOverrides>>;
   readonly has_api_key: boolean;
 }
 
@@ -21,6 +29,8 @@ export interface ProviderProfileInput {
   readonly base_url: string;
   readonly sign_in_url?: string | null;
   readonly models: readonly string[];
+  /** Omitted preserves settings for retained models; an empty object clears all overrides. */
+  readonly model_overrides?: Readonly<Record<string, ModelOverrides>>;
   /** `undefined` preserves existing key, `""` clears it, non-empty replaces it. */
   readonly api_key?: string;
 }

@@ -215,6 +215,7 @@ pub(crate) fn run_formal_with_phase(
     let stem = format!("formal-{index}");
     let mut result = failure(&check.id, "formal adapter did not complete");
     result.scope = Some(check.scope);
+    let mut confirmed_bound = None;
     let outcome = (|| -> Result<(), String> {
         let project = inside(context.checkout, &check.project_dir, true)?;
         let checkout_root = context.checkout.canonicalize().map_err(|e| e.to_string())?;
@@ -227,9 +228,7 @@ pub(crate) fn run_formal_with_phase(
                 "declared formal assumptions cannot be reconciled with checker evidence".into(),
             );
         }
-        if check.adapter != FormalAdapter::Tlc && !check.bounds.is_empty() {
-            return Err("declared formal bounds cannot be reconciled with checker evidence".into());
-        }
+        let expected_states = check.expected_tlc_reachable_states()?;
         let target_paths: BTreeSet<String> = check
             .targets
             .iter()
@@ -704,16 +703,15 @@ pub(crate) fn run_formal_with_phase(
                     result.failed = check.obligations.len().max(1);
                     return Err(err);
                 }
-                for bound in &check.bounds {
-                    if let Some(raw_count) = bound.strip_prefix("reachable_states=") {
-                        let expected = raw_count.parse::<u64>().ok();
-                        if expected.is_none() || expected != tlc_distinct_states(&output.stdout) {
-                            result.failed = check.obligations.len().max(1);
-                            return Err(format!(
-                                "TLC declared bound disagrees with observed reachable states: {bound}"
-                            ));
-                        }
+                if let Some(expected) = expected_states {
+                    let bound = format!("reachable_states={expected}");
+                    if tlc_distinct_states(&output.stdout) != Some(expected.get()) {
+                        result.failed = check.obligations.len().max(1);
+                        return Err(format!(
+                            "TLC declared bound disagrees with observed reachable states: {bound}"
+                        ));
                     }
+                    confirmed_bound = Some(bound);
                 }
             }
             FormalAdapter::Tlaps => unreachable!("TLAPS adapter rejected before dispatch"),
@@ -727,7 +725,7 @@ pub(crate) fn run_formal_with_phase(
     match finalize_check_outcome(&deadline, context.cancelled, outcome) {
         Ok(()) => {
             result.outcome = CheckingOutcome::Passed;
-            result.bounds.clone_from(&check.bounds);
+            result.bounds.extend(confirmed_bound);
             result.reason =
                 "main-owned obligations checked on the pinned candidate; scope and bounds apply"
                     .into();

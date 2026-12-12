@@ -3,6 +3,7 @@ import json
 import os
 import sys
 import unittest
+from dataclasses import dataclass, field
 
 
 def identity_path(path):
@@ -19,59 +20,51 @@ if adapter == "pytest":
     project_root = identity_path(os.getcwd())
     sys.path.insert(0, os.getcwd())
 
+    @dataclass
+    class Case:
+        file: str
+        reports: set = field(default_factory=set)
+
+        def counts(self):
+            setup_failed = ("setup", "failed") in self.reports
+            call_ran = bool(self.reports & {("call", "passed"), ("call", "failed")})
+            teardown_failed = ("teardown", "failed") in self.reports
+            skipped = any(outcome == "skipped" for _, outcome in self.reports)
+            executed = setup_failed or call_ran or (teardown_failed and not skipped)
+            failed = setup_failed or ("call", "failed") in self.reports or teardown_failed
+            return executed, failed, skipped
+
     class Reporter:
         def __init__(self):
-            self.files = {}
-            self.executed_nodes = set()
-            self.failed_nodes = set()
-            self.skipped_nodes = set()
-            self.executed_files = set()
+            self.cases = {}
             self.extra_failures = 0
 
         def pytest_collection_modifyitems(self, items):
-            self.files = {item.nodeid: identity_path(item.path) for item in items}
+            self.cases = {item.nodeid: Case(identity_path(item.path)) for item in items}
             result["case_ids"] = [
-                "::".join([os.path.relpath(self.files[item.nodeid], project_root).replace(os.sep, "/"),
+                "::".join([os.path.relpath(self.cases[item.nodeid].file, project_root).replace(os.sep, "/"),
                             *item.nodeid.split("::")[1:]])
                 for item in items
             ]
 
         def pytest_runtest_logreport(self, report):
-            nodeid = report.nodeid
-            if nodeid not in self.files:
-                if report.failed:
-                    self.extra_failures += 1
+            case = self.cases.get(report.nodeid)
+            if case is None:
+                self.extra_failures += report.failed
                 return
-            is_skipped = report.skipped or hasattr(report, "wasxfail")
-            if report.when == "setup":
-                if report.failed:
-                    self.executed_nodes.add(nodeid)
-                    self.failed_nodes.add(nodeid)
-                    self.executed_files.add(self.files[nodeid])
-                elif is_skipped:
-                    self.skipped_nodes.add(nodeid)
-            elif report.when == "call":
-                if is_skipped:
-                    self.executed_nodes.discard(nodeid)
-                    self.skipped_nodes.add(nodeid)
-                else:
-                    self.executed_nodes.add(nodeid)
-                    self.executed_files.add(self.files[nodeid])
-                    if report.failed:
-                        self.failed_nodes.add(nodeid)
-            elif report.when == "teardown":
-                if report.failed:
-                    self.failed_nodes.add(nodeid)
-                    self.executed_files.add(self.files[nodeid])
-                    if nodeid not in self.executed_nodes and nodeid not in self.skipped_nodes:
-                        self.executed_nodes.add(nodeid)
+            outcome = "skipped" if not report.failed and hasattr(report, "wasxfail") else report.outcome
+            case.reports.add((report.when, outcome))
 
     reporter = Reporter()
     status = int(pytest.main(["-q", *targets], plugins=[reporter]))
-    result["executed"] = len(reporter.executed_nodes)
-    result["failed"] = len(reporter.failed_nodes) + reporter.extra_failures
-    result["skipped"] = len(reporter.skipped_nodes)
-    result["files"] = sorted(reporter.executed_files)
+    result["failed"] = reporter.extra_failures
+    for case in reporter.cases.values():
+        executed, failed, skipped = case.counts()
+        result["executed"] += executed
+        result["failed"] += failed
+        result["skipped"] += skipped
+        if executed or failed:
+            result["files"].append(case.file)
 else:
     sys.path.insert(0, os.getcwd())
     suite = unittest.TestSuite()

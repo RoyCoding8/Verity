@@ -500,9 +500,24 @@ fn cargo_lib_embedded_tests_are_frozen_while_non_test_sources_and_entrypoints_re
             ),
             (
                 "src/lib.rs",
-                "pub fn value() -> u32 { 1 }\n#[cfg(test)]\nmod tests { #[test] fn ok() { assert_eq!(super::value(), 2); } }\n",
+                "pub fn value() -> u32 { 1 }\n# [ test ]\nfn ok() { assert_eq!(value(), 2); }\n",
             ),
-            ("src/helper.rs", "pub fn helper() -> u32 { 1 }\n"),
+            (
+                "src/conditional.rs",
+                "#[ cfg ( all ( unix, not ( test ) ) ) ]\nmod checks {}\n",
+            ),
+            (
+                "src/qualified.rs",
+                "#[ tokio :: test ]\nasync fn check() {}\n",
+            ),
+            (
+                "src/conditional_attr.rs",
+                "#[ cfg_attr ( unix, cfg_attr ( feature = \"checks\", tokio :: test ) ) ]\nasync fn check() {}\n",
+            ),
+            (
+                "src/helper.rs",
+                "// #[test]\nconst MARKER: &str = r#\"#[cfg(test)]\"#;\n#[cfg(feature = \"test\")]\npub fn helper() -> u32 { 1 }\n",
+            ),
             ("helpers/rust_helper.rs", "pub fn check() -> u32 { 1 }\n"),
             (
                 "tests/integration.rs",
@@ -561,6 +576,9 @@ fn cargo_lib_embedded_tests_are_frozen_while_non_test_sources_and_entrypoints_re
     for expected_frozen in [
         "Cargo.toml",
         "src/lib.rs",
+        "src/conditional.rs",
+        "src/qualified.rs",
+        "src/conditional_attr.rs",
         "tests/integration.rs",
         "helpers/rust_helper.rs",
         "package.json",
@@ -782,6 +800,24 @@ fn runner_config_freeze_and_nested_project_boundaries() {
     assert!(validate_baseline(nested.path(), &tampered, &frozen)
         .unwrap_err()
         .contains("packages/pyproject.toml"));
+
+    for path in ["packages/pytest.toml", "packages/value/.pytest.toml"] {
+        let base = nested.head();
+        let added = nested.commit_files(&[(path, "[pytest]\n")], "add pytest config");
+        assert!(
+            validate_added_runner_configs(nested.path(), &base, &added, &checks)
+                .unwrap_err()
+                .contains(path)
+        );
+        let frozen = freeze_baseline(nested.path(), &added, &checks, &[]).unwrap();
+        let changed = nested.commit_files(
+            &[(path, "[pytest]\naddopts = ['-k', 'nothing']\n")],
+            "change pytest config",
+        );
+        assert!(validate_baseline(nested.path(), &changed, &frozen)
+            .unwrap_err()
+            .contains(path));
+    }
 }
 
 #[test]
@@ -1057,6 +1093,15 @@ fn formal_untracked_hygiene_and_unavailable_adapter_boundaries() {
             "hygiene",
         ),
         (
+            "tlc-bound-grammar",
+            FormalAdapter::Tlc,
+            "Counter.tla",
+            "---- MODULE Counter ----\nVARIABLE x\nInit == x = 0\nNext == x' = x\nrequired == x = 0\n====\n",
+            true,
+            false,
+            "TLC bounds",
+        ),
+        (
             "tlaps-unsupported",
             FormalAdapter::Tlaps,
             "fixed.rs",
@@ -1070,7 +1115,7 @@ fn formal_untracked_hygiene_and_unavailable_adapter_boundaries() {
         cases.into_iter().enumerate()
     {
         fs::write(repo.path().join(file), source).unwrap();
-        let check = formal_check_fixture(
+        let mut check = formal_check_fixture(
             id,
             adapter,
             file,
@@ -1078,6 +1123,17 @@ fn formal_untracked_hygiene_and_unavailable_adapter_boundaries() {
             "fixed",
             pin_artifact.then_some(source),
         );
+        if adapter == FormalAdapter::Tlc {
+            let config = "INIT Init\nNEXT Next\nINVARIANT required\n";
+            fs::write(repo.path().join("Counter.cfg"), config).unwrap();
+            check.scope = ClaimScope::Model;
+            check.targets.push("Counter.cfg".into());
+            check.artifacts.push(ContractArtifact {
+                path: "Counter.cfg".into(),
+                content: config.into(),
+            });
+            check.bounds.push("time=10".into());
+        }
         let result = run_formal(&context, &check, idx);
         assert_eq!(result.outcome, CheckingOutcome::Failed, "{id}: {result:?}");
         assert_eq!(result.unavailable, expect_unavail, "{id}: {result:?}");
@@ -1085,9 +1141,10 @@ fn formal_untracked_hygiene_and_unavailable_adapter_boundaries() {
         if !expected_reason.is_empty() {
             assert!(result.reason.contains(expected_reason), "{id}: {result:?}");
         }
-        if adapter == FormalAdapter::Lean {
+        if matches!(adapter, FormalAdapter::Lean | FormalAdapter::Tlc) {
             assert_eq!(result.executed, 0);
             assert!(result.evidence.is_empty());
+            assert!(result.bounds.is_empty(), "{id}: {result:?}");
         }
     }
 }

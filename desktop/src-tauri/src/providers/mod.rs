@@ -113,6 +113,7 @@ mod tests {
             base_url: base_url.to_string(),
             sign_in_url: None,
             models: models.iter().map(|m| (*m).to_string()).collect(),
+            model_overrides: None,
             api_key: api_key.map(str::to_string),
         }
     }
@@ -434,6 +435,9 @@ mod tests {
             Some("sk-super-secret-123"),
         );
         first.sign_in_url = Some("https://auth.example.com/login".to_string());
+        first.model_overrides = Some(serde_json::from_value(serde_json::json!({
+            "qwen-2.5": {"context_window": 1000000, "max_tokens": 65536, "reasoning": false, "image_input": false}
+        })).unwrap());
         let pub_view = store.upsert(first).unwrap();
         assert!(pub_view.has_api_key);
         assert_eq!(pub_view.models, vec!["qwen-2.5"]);
@@ -449,6 +453,34 @@ mod tests {
 
         let mut updated = ProviderStore::load(&path).unwrap();
         assert_eq!(updated, store);
+        let env: serde_json::Value =
+            serde_json::from_str(&build_pi_provider_env(&updated)[0].1).unwrap();
+        assert_eq!(
+            env[0]["model_overrides"]["qwen-2.5"]["context_window"],
+            1000000
+        );
+        assert_eq!(pub_view.model_overrides["qwen-2.5"].max_tokens, Some(65536));
+        let preserved = updated
+            .upsert(profile_input(
+                "local-vllm",
+                "Local vLLM",
+                "openai-completions",
+                "http://127.0.0.1:8000/v1",
+                &["qwen-2.5"],
+                None,
+            ))
+            .unwrap();
+        assert_eq!(preserved.model_overrides, pub_view.model_overrides);
+        let mut reset = profile_input(
+            "local-vllm",
+            "Local vLLM",
+            "openai-completions",
+            "http://127.0.0.1:8000/v1",
+            &["qwen-2.5"],
+            None,
+        );
+        reset.model_overrides = Some(Default::default());
+        assert!(updated.upsert(reset).unwrap().model_overrides.is_empty());
 
         let pub2 = updated
             .upsert(profile_input(
@@ -461,6 +493,7 @@ mod tests {
             ))
             .unwrap();
         assert!(pub2.has_api_key);
+        assert!(pub2.model_overrides.is_empty());
         updated.save_atomic(&path).unwrap();
 
         let reloaded2 = ProviderStore::load(&path).unwrap();
@@ -489,6 +522,44 @@ mod tests {
             ))
             .unwrap();
         assert_eq!(google.api, "google-generative-ai");
+        for settings in [
+            serde_json::json!({"context_window": 0}),
+            serde_json::json!({"max_tokens": 0}),
+            serde_json::json!({"context_window": 8192, "max_tokens": 8193}),
+            serde_json::json!({"context_window": -1}),
+            serde_json::json!({"max_tokens": 1.5}),
+            serde_json::json!({"context_window": 4294967296u64}),
+            serde_json::json!({"reasoning": "yes"}),
+            serde_json::json!({"contextWindow": 1000000}),
+        ] {
+            let raw = serde_json::json!({"profiles": [{
+                "id": "limits", "name": "Limits", "api": "openai-completions", "base_url": "http://localhost:1/v1",
+                "models": ["model"], "model_overrides": {"model": settings.clone()}
+            }]});
+            assert!(
+                ProviderStore::from_json(&raw.to_string()).is_err(),
+                "{settings}"
+            );
+            let input = serde_json::from_value::<ProviderProfileInput>(raw["profiles"][0].clone());
+            assert!(
+                input
+                    .and_then(|input| store.upsert(input).map_err(serde::de::Error::custom))
+                    .is_err(),
+                "{settings}"
+            );
+        }
+        let mut unknown = profile_input(
+            "limits",
+            "Limits",
+            "openai-completions",
+            "http://localhost:1",
+            &["model"],
+            None,
+        );
+        unknown.model_overrides = Some(
+            serde_json::from_value(serde_json::json!({"other": {"context_window": 8192}})).unwrap(),
+        );
+        assert!(store.upsert(unknown).unwrap_err().contains("unknown model"));
 
         for (id, base_url, sign_in_url, expected) in [
             (

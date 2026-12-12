@@ -2061,7 +2061,8 @@ mod tests {
             }
         });
         let sup = PiSessionSupervisor::spawn(cfg, sink, noop_reload()).expect("spawn mock pi");
-        sup.rpc(prompt_cmd("hang")).expect("prompt");
+        sup.rpc_with_timeout(prompt_cmd("hang"), Duration::from_secs(5))
+            .expect("prompt");
         assert!(sup.activity().is_streaming());
 
         sup.rpc(PiRpcCommand::Abort)

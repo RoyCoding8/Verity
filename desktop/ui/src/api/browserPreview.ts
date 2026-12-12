@@ -603,13 +603,27 @@ export class BrowserPreviewRuntime {
       if (signErr) throw new Error(signErr);
     }
     const existing = this.providers.find((p) => p.id === input.id);
+    const models = Array.from(new Set(input.models.map((model) => model.trim()).filter(Boolean)));
+    const modelOverrides = input.model_overrides ?? Object.fromEntries(
+      Object.entries(existing?.model_overrides ?? {}).filter(([model]) => models.includes(model)),
+    );
+    for (const [model, settings] of Object.entries(modelOverrides)) {
+      if (!models.includes(model)) throw new Error(`model overrides reference unknown model '${model}'`);
+      const context = settings.context_window ?? 128000;
+      const output = settings.max_tokens ?? Math.min(16384, context);
+      if (!Number.isInteger(context) || context <= 0 || context > 4294967295 ||
+          !Number.isInteger(output) || output <= 0 || output > context) {
+        throw new Error(`model '${model}' requires positive token limits and max output tokens <= context window`);
+      }
+    }
     const saved: PublicProviderProfile = {
       id: input.id.trim(),
       name: input.name.trim(),
       api: input.api,
       base_url: input.base_url.trim(),
       sign_in_url: input.sign_in_url?.trim() || null,
-      models: input.models.map((m) => m.trim()).filter(Boolean),
+      models,
+      model_overrides: modelOverrides,
       has_api_key: input.api_key === undefined ? (existing?.has_api_key ?? false) : input.api_key.length > 0,
     };
     this.providers = existing

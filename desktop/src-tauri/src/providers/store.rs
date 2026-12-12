@@ -2,6 +2,7 @@ use super::model_scan::models_url_for;
 use super::{VERITY_PI_EXTENSION_FILENAME, VERITY_PI_EXTENSION_SOURCE};
 use crate::fs_util::{atomic_write_bytes, default_verity_home};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
 use std::io;
@@ -18,6 +19,35 @@ pub enum ProviderApi {
     GoogleGenerativeAi,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelOverrides {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_input: Option<bool>,
+}
+
+type ModelOverrideMap = BTreeMap<String, ModelOverrides>;
+
+fn validate_model_overrides(overrides: &ModelOverrideMap, models: &[String]) -> Result<(), String> {
+    for (id, settings) in overrides {
+        if !models.contains(id) {
+            return Err(format!("model overrides reference unknown model '{id}'"));
+        }
+        let context = settings.context_window.unwrap_or(128000);
+        let output = settings.max_tokens.unwrap_or(16384.min(context));
+        if context == 0 || output == 0 || output > context {
+            return Err(format!("model '{id}' requires positive token limits and max output tokens <= context window"));
+        }
+    }
+    Ok(())
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct StoredProviderProfile {
     pub id: String,
@@ -26,6 +56,7 @@ pub struct StoredProviderProfile {
     pub base_url: String,
     pub sign_in_url: Option<String>,
     pub models: Vec<String>,
+    pub model_overrides: ModelOverrideMap,
     pub api_key: Option<String>,
 }
 
@@ -38,6 +69,7 @@ impl fmt::Debug for StoredProviderProfile {
             .field("base_url", &self.base_url)
             .field("sign_in_url", &self.sign_in_url)
             .field("models", &self.models)
+            .field("model_overrides", &self.model_overrides)
             .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
             .finish()
     }
@@ -51,6 +83,8 @@ pub struct PublicProviderProfile {
     pub base_url: String,
     pub sign_in_url: Option<String>,
     pub models: Vec<String>,
+    #[serde(default)]
+    pub model_overrides: ModelOverrideMap,
     pub has_api_key: bool,
 }
 
@@ -63,6 +97,7 @@ impl From<&StoredProviderProfile> for PublicProviderProfile {
             base_url: profile.base_url.clone(),
             sign_in_url: profile.sign_in_url.clone(),
             models: profile.models.clone(),
+            model_overrides: profile.model_overrides.clone(),
             has_api_key: profile
                 .api_key
                 .as_deref()
@@ -81,6 +116,8 @@ pub struct ProviderProfileInput {
     pub sign_in_url: Option<String>,
     #[serde(default)]
     pub models: Vec<String>,
+    #[serde(default)]
+    pub model_overrides: Option<ModelOverrideMap>,
     #[serde(default)]
     pub api_key: Option<String>,
 }
@@ -207,6 +244,8 @@ struct RawProviderProfile {
     #[serde(default)]
     models: Option<Vec<String>>,
     #[serde(default)]
+    model_overrides: ModelOverrideMap,
+    #[serde(default)]
     api_key: Option<String>,
 }
 
@@ -224,6 +263,7 @@ struct SerializedProviderProfile<'a> {
     base_url: &'a str,
     sign_in_url: Option<&'a str>,
     models: &'a [String],
+    model_overrides: &'a ModelOverrideMap,
     api_key: Option<&'a str>,
 }
 
@@ -234,6 +274,7 @@ struct PiProviderEnvEntry<'a> {
     api: &'static str,
     base_url: &'a str,
     models: &'a [String],
+    model_overrides: &'a ModelOverrideMap,
     api_key_env: Option<String>,
 }
 
@@ -285,6 +326,7 @@ impl ProviderStore {
             let base_url = normalize_provider_base_url(api, &item.base_url);
             let sign_in_url = validate_optional_sign_in_url(item.sign_in_url)?;
             let models = sanitize_models(item.models.unwrap_or_default());
+            validate_model_overrides(&item.model_overrides, &models)?;
             let api_key = item.api_key.filter(|k| !k.is_empty());
 
             profiles.push(StoredProviderProfile {
@@ -294,6 +336,7 @@ impl ProviderStore {
                 base_url,
                 sign_in_url,
                 models,
+                model_overrides: item.model_overrides,
                 api_key,
             });
         }
@@ -315,6 +358,7 @@ impl ProviderStore {
                     base_url: &p.base_url,
                     sign_in_url: p.sign_in_url.as_deref(),
                     models: &p.models,
+                    model_overrides: &p.model_overrides,
                     api_key: p.api_key.as_deref().filter(|k| !k.is_empty()),
                 })
                 .collect(),
@@ -373,6 +417,20 @@ impl ProviderStore {
         let base_url = normalize_provider_base_url(api, &input.base_url);
         let sign_in_url = validate_optional_sign_in_url(input.sign_in_url)?;
         let models = sanitize_models(input.models);
+        let model_overrides = input.model_overrides.unwrap_or_else(|| {
+            self.profiles
+                .iter()
+                .find(|p| p.id == id)
+                .map(|p| {
+                    p.model_overrides
+                        .iter()
+                        .filter(|(model, _)| models.contains(model))
+                        .map(|(model, settings)| (model.clone(), settings.clone()))
+                        .collect()
+                })
+                .unwrap_or_default()
+        });
+        validate_model_overrides(&model_overrides, &models)?;
 
         let api_key = match input.api_key {
             Some(k) if k.is_empty() => None,
@@ -389,6 +447,7 @@ impl ProviderStore {
             base_url,
             sign_in_url,
             models,
+            model_overrides,
             api_key,
         };
 
@@ -430,6 +489,7 @@ pub fn build_pi_provider_env(store: &ProviderStore) -> Vec<(String, String)> {
             api: provider_api_str(profile.api),
             base_url: &profile.base_url,
             models: &profile.models,
+            model_overrides: &profile.model_overrides,
             api_key_env,
         });
     }
