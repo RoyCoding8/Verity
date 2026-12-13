@@ -144,11 +144,57 @@ pub fn inside(root: &Path, relative: &str, directory: bool) -> Result<PathBuf, S
     Ok(path)
 }
 
+pub const CARGO_TARGET_ISOLATION_MODE: &str = "isolated_per_checkout";
+
+pub(super) struct IsolatedCargoTarget {
+    path: PathBuf,
+}
+
+impl IsolatedCargoTarget {
+    pub(super) fn new(checkout: &Path, stem: &str) -> Result<Self, String> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+        let checkout_digest =
+            verity_core::SpecDigest::of_spec(&checkout.to_string_lossy()).to_hex();
+        let safe_stem: String = stem
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' })
+            .collect();
+        let dir = std::env::temp_dir().join(format!(
+            "verity-cargo-target-{}-{safe_stem}-{}-{seq}",
+            std::process::id(),
+            &checkout_digest[..12],
+        ));
+        fs::create_dir_all(&dir)
+            .map_err(|e| format!("failed to create isolated cargo target dir: {e}"))?;
+        let canonical = external_native_path(&dir.canonicalize().unwrap_or(dir));
+        Ok(Self { path: canonical })
+    }
+
+    pub(super) fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for IsolatedCargoTarget {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
 pub(super) fn command(program: &str, cwd: &Path) -> Command {
     let mut command = Command::new(program);
     clean_environment(&mut command);
     command.current_dir(cwd);
     command
+}
+
+pub(super) fn cargo_command(cwd: &Path, target_dir: &Path) -> Command {
+    let mut cmd = command("cargo", cwd);
+    cmd.env("CARGO_TARGET_DIR", target_dir)
+        .env("CARGO_INCREMENTAL", "0");
+    cmd
 }
 
 pub(super) fn checker_program(
@@ -1305,5 +1351,42 @@ exit 1\n",
             files_b[0].clone(),
         ];
         assert_ne!(files_evidence_digest(&diff_name, "fallback"), digest_a);
+    }
+
+    #[test]
+    fn isolated_cargo_target_uses_distinct_dirs_and_cleans_up_on_drop() {
+        let sb = CheckSandbox::new();
+        let checkout_a = sb.root.join("candidate-a");
+        let checkout_b = sb.root.join("candidate-b");
+        fs::create_dir_all(&checkout_a).unwrap();
+        fs::create_dir_all(&checkout_b).unwrap();
+
+        let path_a;
+        let path_b;
+        {
+            let target_a = IsolatedCargoTarget::new(&checkout_a, "test-0").unwrap();
+            let target_b = IsolatedCargoTarget::new(&checkout_b, "test-0").unwrap();
+            path_a = target_a.path().to_path_buf();
+            path_b = target_b.path().to_path_buf();
+            assert_ne!(path_a, path_b);
+            assert!(path_a.is_dir());
+            assert!(path_b.is_dir());
+            if let Ok(host_target) = std::env::var("CARGO_TARGET_DIR") {
+                assert_ne!(path_a, Path::new(&host_target));
+                assert_ne!(path_b, Path::new(&host_target));
+            }
+            let cmd = cargo_command(&checkout_a, target_a.path());
+            let envs: std::collections::BTreeMap<_, _> = cmd
+                .get_envs()
+                .filter_map(|(k, v)| Some((k.to_str()?.to_string(), v?.to_str()?.to_string())))
+                .collect();
+            assert_eq!(
+                envs.get("CARGO_TARGET_DIR").map(String::as_str),
+                Some(path_a.to_str().unwrap())
+            );
+            assert_eq!(envs.get("CARGO_INCREMENTAL").map(String::as_str), Some("0"));
+        }
+        assert!(!path_a.exists());
+        assert!(!path_b.exists());
     }
 }

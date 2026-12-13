@@ -1,4 +1,8 @@
 use super::locks::{controller_active, with_cleanup_git, ActiveTask};
+use super::verification_store::{
+    EdgeEndpoint, EdgeKind, EdgeSpec, EventKind, ObjectKind, ParentBindingRequirement,
+    PublishRequest, VerificationStore,
+};
 use super::{candidate_ref_for, ge, io};
 use crate::checks;
 use crate::git;
@@ -150,6 +154,100 @@ fn reconcile_interrupted(result: &mut DelegationResult) {
     result.reason = "controller interrupted before completion".into();
 }
 
+fn append_store_tombstone(
+    repo: &Path,
+    result: &DelegationResult,
+    tombstone_reason: &str,
+) -> Result<(), String> {
+    let mut store = VerificationStore::open_for_repo(repo).map_err(|e| e.to_string())?;
+    let plan = match store
+        .latest_plan(&result.task_id)
+        .map_err(|e| e.to_string())?
+    {
+        Some(existing) => existing,
+        None => store
+            .register_plan(
+                &result.task_id,
+                None,
+                &serde_json::json!({
+                    "task_id": result.task_id,
+                    "request_digest": result.request_digest,
+                }),
+            )
+            .map_err(|e| e.to_string())?,
+    };
+    let bindings = store
+        .list_bindings(&result.task_id)
+        .map_err(|e| e.to_string())?;
+    let mut previous_receipt: Option<(u32, SpecDigest)> = None;
+    for binding in bindings.iter().rev() {
+        if let Some(obj) = store
+            .get_object(binding.object_digest)
+            .map_err(|e| e.to_string())?
+        {
+            if matches!(obj.kind, ObjectKind::Receipt | ObjectKind::Tombstone) {
+                previous_receipt = Some((binding.slot, binding.object_digest));
+                break;
+            }
+        }
+    }
+    let next_slot = bindings
+        .last()
+        .map(|b| b.slot.checked_add(1).ok_or("tombstone slot overflow"))
+        .transpose()?
+        .unwrap_or(0);
+    let dto = result.to_consumer_dto(Some(u64::from(next_slot)), Vec::new());
+    let tombstone_payload = serde_json::json!({
+        "schema_version": result.schema_version,
+        "plan_id": plan.plan_id,
+        "plan_revision": plan.revision,
+        "ref_slot": next_slot,
+        "tombstone_reason": tombstone_reason,
+        "previous_receipt_slot": previous_receipt.map(|(slot, _)| slot),
+        "consumer_receipt": dto,
+    });
+    let mut edges = vec![EdgeSpec {
+        child: EdgeEndpoint::Primary,
+        parent: plan.plan_digest,
+        kind: EdgeKind::DerivesFrom,
+    }];
+    let mut parent_bindings = Vec::new();
+    if let Some((prev_slot, prev_digest)) = previous_receipt {
+        edges.push(EdgeSpec {
+            child: EdgeEndpoint::Primary,
+            parent: prev_digest,
+            kind: EdgeKind::PreviousReceipt,
+        });
+        parent_bindings.push(ParentBindingRequirement {
+            job_id: result.task_id.clone(),
+            slot: prev_slot,
+            expected_digest: prev_digest,
+        });
+    }
+    store
+        .publish(&PublishRequest {
+            job_id: result.task_id.clone(),
+            plan_id: plan.plan_id,
+            expected_plan_revision: plan.revision,
+            expected_plan_digest: Some(plan.plan_digest),
+            slot: next_slot,
+            primary_kind: ObjectKind::Tombstone,
+            primary_payload: tombstone_payload,
+            extra_objects: Vec::new(),
+            parent_bindings,
+            edges,
+            event_kind: EventKind::Tombstoned,
+            event_detail: serde_json::json!({
+                "role": "tombstone",
+                "reason": tombstone_reason,
+                "ref": next_slot,
+            }),
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+
 pub fn try_load_result(repo: &Path, task_id: &str) -> Result<Option<DelegationResult>, String> {
     let repo = repository(repo)?;
     let directory = task_directory(&repo, task_id)?;
@@ -174,6 +272,7 @@ pub fn try_load_result(repo: &Path, task_id: &str) -> Result<Option<DelegationRe
         if fresh.lifecycle == Lifecycle::Running {
             reconcile_interrupted(&mut fresh);
             let _ = atomic_write(&path, &fresh.to_json());
+            let _ = append_store_tombstone(&repo, &fresh, "controller_interrupted");
         }
         result = fresh;
     }
@@ -496,6 +595,7 @@ pub fn cleanup(
         reconcile_interrupted(&mut result);
     }
     atomic_write(&directory.join("result.json"), &result.to_json())?;
+    append_store_tombstone(&repo, &result, "cleaned_up")?;
     match fs::remove_file(active) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}

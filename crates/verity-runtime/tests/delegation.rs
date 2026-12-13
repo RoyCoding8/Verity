@@ -14,6 +14,7 @@ use verity_runtime::checks::{
 };
 use verity_runtime::delegation::{
     candidate_ref, cleanup, delegate_with_options, list_results, load_result, DelegateOptions,
+    EdgeKind, EventKind, ObjectKind, VerificationStore,
 };
 use verity_runtime::git::{commit_worktree_changes, read_ref, run_git};
 
@@ -1449,4 +1450,235 @@ fn missing_kani_records_formal_phase_and_omits_checked_commit() {
     assert!(result.checked_commit.is_none(), "{result:?}");
     assert_eq!(result.checks.len(), 1);
     assert!(result.checks[0].unavailable, "{result:?}");
+}
+
+#[test]
+fn cargo_checks_isolate_target_dir_catch_negative_control_and_append_immutable_store_slots() {
+    let dir = TempDir::new("verity-cargo-iso");
+    let host_target = std::env::var("CARGO_TARGET_DIR").unwrap_or_default();
+    let test_source = format!(
+        r#"#[test]
+fn cargo_target_dir_is_isolated() {{
+    let actual = std::env::var("CARGO_TARGET_DIR").expect("CARGO_TARGET_DIR must be set");
+    assert!(!actual.is_empty());
+    assert!(
+        !actual.ends_with("shared-host-target"),
+        "expected isolated target dir, got {{actual}}"
+    );
+    let host = {host_target:?};
+    if !host.is_empty() {{
+        assert_ne!(
+            actual, host,
+            "candidate/control Cargo check must not inherit host CARGO_TARGET_DIR"
+        );
+    }}
+}}
+
+#[test]
+fn returns_expected_answer() {{
+    assert_eq!(iso_probe::answer(), 42);
+}}
+"#
+    );
+
+    init_git_repo(
+        dir.path(),
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"iso_probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            ),
+            (
+                "Cargo.lock",
+                "version = 4\n\n[[package]]\nname = \"iso_probe\"\nversion = \"0.1.0\"\n",
+            ),
+            (
+                ".cargo/config.toml",
+                "[build]\ntarget-dir = \"shared-host-target\"\n",
+            ),
+            ("src/lib.rs", "pub fn answer() -> i32 { 42 }\n"),
+            ("tests/check.rs", &test_source),
+        ],
+        "baseline cargo crate",
+    );
+
+    // Inline worker fixture that introduces a wrong-body mutation (negative control).
+    let worker_dir = TempDir::new("verity-cargo-worker");
+    let worker_script = worker_dir.path().join("mutate-worker.mjs");
+    fs::write(
+        &worker_script,
+        r#"import { createInterface } from 'node:readline';
+import { writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+
+const emit = value => process.stdout.write(JSON.stringify(value) + '\n');
+const git = args => {
+  const res = spawnSync('git', args, { cwd: process.cwd(), encoding: 'utf8' });
+  if (res.status !== 0) throw new Error(res.stderr);
+  return res.stdout.trim();
+};
+
+for await (const line of createInterface({ input: process.stdin })) {
+  const req = JSON.parse(line);
+  if (req.type === 'set_model' || req.type === 'set_thinking_level') {
+    emit({ type: 'response', id: req.id, command: req.type, success: true });
+  } else if (req.type === 'get_state') {
+    emit({
+      type: 'response',
+      id: req.id,
+      command: req.type,
+      success: true,
+      data: { model: { provider: 'fixture', id: 'model' }, thinkingLevel: 'off' },
+    });
+  } else if (req.type === 'prompt') {
+    writeFileSync('src/lib.rs', 'pub fn answer() -> i32 { 0 }\n');
+    git(['add', 'src/lib.rs']);
+    git(['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-m', 'wrong body']);
+    const candidate = git(['rev-parse', 'HEAD']);
+    emit({
+      type: 'message_update',
+      delta: JSON.stringify({ candidate_commit: candidate, summary: 'mutated answer to 0' }),
+    });
+    emit({ type: 'agent_settled' });
+  }
+}
+"#,
+    )
+    .unwrap();
+
+    let task_id = "cargo-iso-neg-control";
+    let request = DelegationRequest {
+        repo_path: dir.path().to_string_lossy().into_owned(),
+        task_id: task_id.into(),
+        retry_of: None,
+        goal: "mutate answer to trigger negative control".into(),
+        execution: Execution {
+            provider: "fixture".into(),
+            model: "model".into(),
+            thinking: Some("off".into()),
+            timeout_secs: 60,
+            max_tool_calls: 8,
+        },
+        mode: DelegationMode::Tested {
+            base_ref: "HEAD".into(),
+            write_scope: vec!["src".into()],
+            forbidden: vec![],
+            acceptance: "iso_probe tests pass".into(),
+            checks: vec![test_check(
+                "cargo-iso",
+                Language::Rust,
+                TestAdapter::Cargo,
+                ".",
+                &["test:check"],
+                &[],
+            )],
+        },
+    };
+
+    let opts = DelegateOptions {
+        pi_program: Some("node".into()),
+        pi_args: vec![worker_script.to_string_lossy().into_owned()],
+        providers_json: Some(
+            r#"[{"id":"fixture","base_url":"http://127.0.0.1:1/v1","api":"openai_compatible","models":["model"],"api_key_env":null}]"#
+                .into(),
+        ),
+        provider_keys: BTreeMap::new(),
+        cancelled: Arc::new(AtomicBool::new(false)),
+    };
+
+    let result = delegate_with_options(request, opts).unwrap();
+    assert_eq!(result.lifecycle, Lifecycle::Failed, "{result:?}");
+    assert_eq!(result.checking, CheckingOutcome::Failed, "{result:?}");
+    assert_eq!(result.checks.len(), 1, "{result:?}");
+    assert_eq!(result.checks[0].executed, 2, "{result:?}");
+    assert_eq!(result.checks[0].failed, 1, "{result:?}");
+    assert!(
+        !dir.path().join("shared-host-target").exists(),
+        "shared target-dir from .cargo/config.toml must not be used"
+    );
+
+    let store = VerificationStore::open_for_repo(dir.path()).unwrap();
+    let plan = store.latest_plan(task_id).unwrap().expect("plan registered");
+    assert_eq!(plan.revision, 1);
+
+    let (slot0_binding, slot0_obj) = store
+        .resolve_slot(task_id, 0)
+        .unwrap()
+        .expect("slot 0 receipt");
+    assert_eq!(slot0_obj.kind, ObjectKind::Receipt);
+    assert_eq!(slot0_obj.payload["ref_slot"], 0);
+    assert_eq!(slot0_obj.payload["consumer_receipt"]["ref_slot"], 0);
+    assert_eq!(slot0_obj.payload["consumer_receipt"]["lifecycle"], "failed");
+    assert_eq!(
+        slot0_obj.payload["build_derivation"]["target_isolation"],
+        verity_runtime::checks::CARGO_TARGET_ISOLATION_MODE
+    );
+    let deriv_hex = slot0_obj.payload["build_derivation"]["derivation_digest"]
+        .as_str()
+        .expect("derivation_digest");
+    let deriv_digest = verity_core::SpecDigest::parse_hex(deriv_hex).unwrap();
+    let deriv_obj = store
+        .get_object(deriv_digest)
+        .unwrap()
+        .expect("derivation object stored");
+    assert_eq!(deriv_obj.kind, ObjectKind::Derivation);
+    assert_eq!(
+        deriv_obj.payload["target_isolation"],
+        verity_runtime::checks::CARGO_TARGET_ISOLATION_MODE
+    );
+
+    let receipt_parents = store.parents_of(slot0_binding.object_digest).unwrap();
+    assert!(receipt_parents.iter().any(|e| {
+        e.parent_digest == deriv_digest && e.edge_kind == EdgeKind::DerivesFrom
+    }));
+    assert!(receipt_parents.iter().any(|e| {
+        e.parent_digest == plan.plan_digest && e.edge_kind == EdgeKind::DerivesFrom
+    }));
+
+    let diag_refs = slot0_obj.payload["diagnostic_refs"]
+        .as_array()
+        .expect("diagnostic_refs");
+    assert_eq!(diag_refs.len(), 1, "{diag_refs:?}");
+    assert_eq!(diag_refs[0]["ref"], 1);
+    assert_eq!(diag_refs[0]["check_id"], "cargo-iso");
+
+    let (_, slot1_obj) = store
+        .resolve_slot(task_id, 1)
+        .unwrap()
+        .expect("slot 1 diagnostic");
+    assert_eq!(slot1_obj.kind, ObjectKind::Counterexample);
+    assert_eq!(slot1_obj.payload["kind"], "code_example");
+    assert_eq!(
+        slot1_obj.payload["case_id"],
+        "test:check::returns_expected_answer"
+    );
+
+    // Cleanup appends an immutable tombstone at slot 2 without mutating slot 0.
+    let candidate_commit = result.candidate_commit.as_deref().unwrap();
+    let cleaned = cleanup(dir.path(), task_id, candidate_commit).unwrap();
+    assert!(cleaned.cleaned_up);
+
+    let (slot0_after, slot0_obj_after) = store
+        .resolve_slot(task_id, 0)
+        .unwrap()
+        .expect("slot 0 preserved");
+    assert_eq!(slot0_after.object_digest, slot0_binding.object_digest);
+    assert_eq!(slot0_obj_after.payload["consumer_receipt"]["cleaned_up"], false);
+
+    let (slot2_binding, slot2_obj) = store
+        .resolve_slot(task_id, 2)
+        .unwrap()
+        .expect("slot 2 tombstone");
+    assert_eq!(slot2_obj.kind, ObjectKind::Tombstone);
+    assert_eq!(slot2_obj.payload["tombstone_reason"], "cleaned_up");
+    assert_eq!(slot2_obj.payload["previous_receipt_slot"], 0);
+    assert_eq!(slot2_obj.payload["consumer_receipt"]["cleaned_up"], true);
+
+    let tombstone_parents = store.parents_of(slot2_binding.object_digest).unwrap();
+    assert!(tombstone_parents.iter().any(|e| {
+        e.parent_digest == slot0_binding.object_digest && e.edge_kind == EdgeKind::PreviousReceipt
+    }));
+
+    let events = store.events_for_job(task_id).unwrap();
+    assert!(events.iter().any(|e| e.event_kind == EventKind::Tombstoned));
 }

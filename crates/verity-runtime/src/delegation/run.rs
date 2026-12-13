@@ -3,6 +3,10 @@ use super::storage::{
     atomic_write, private_directory, repository, reserve_task_directory, task_dir,
     TranscriptBuilder,
 };
+use super::verification_store::{
+    EdgeEndpoint, EdgeKind, EdgeSpec, EventKind, ObjectKind, ParentBindingRequirement, PlanVersion,
+    PublishRequest, VerificationStore,
+};
 use super::{candidate_ref_for, ge, io, DelegateOptions};
 use crate::checks::{self, CheckContext};
 use crate::git;
@@ -17,6 +21,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use verity_core::delegation::*;
+use verity_core::sha256::canonical_object_digest;
 use verity_core::{
     check_scope, resolve_delegation_outcome, AbortSignal, CommitOid, RelPath, TaskId,
 };
@@ -82,6 +87,7 @@ pub fn delegate_with_options(
     let _active = reserve_task_directory(&repo, &directory, &task, &candidate_reference)?;
     let cancellation = CancellationMonitor::start(&directory, options.cancelled.clone());
     atomic_write(&directory.join("request.json"), &request.to_json())?;
+    let plan_version = register_delegation_plan(&repo, &task, &request)?;
     let mut result = DelegationResult {
         schema_version: SCHEMA_VERSION,
         task_id: request.task_id.clone(),
@@ -221,6 +227,7 @@ pub fn delegate_with_options(
     }
     result.elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
     atomic_write(&directory.join("result.json"), &result.to_json())?;
+    publish_terminal_receipt(&repo, &plan_version, &request, &result)?;
     record_terminal_run_log(&repo, &result);
     Ok(result)
 }
@@ -798,4 +805,345 @@ fn execute(
             .join("; ");
     }
     Ok(())
+}
+
+fn register_delegation_plan(
+    repo: &Path,
+    task: &TaskId,
+    request: &DelegationRequest,
+) -> Result<PlanVersion, String> {
+    let mut store = VerificationStore::open_for_repo(repo).map_err(|e| e.to_string())?;
+    let plan_payload = serde_json::to_value(request).map_err(|e| e.to_string())?;
+    let expected_digest = canonical_object_digest(ObjectKind::Plan.as_str(), &plan_payload)
+        .map_err(|e| e.to_string())?;
+    if let Some(existing) = store.latest_plan(task.as_str()).map_err(|e| e.to_string())? {
+        if existing.plan_digest == expected_digest {
+            return Ok(existing);
+        }
+        return store
+            .register_plan(task.as_str(), Some(existing.revision), &plan_payload)
+            .map_err(|e| e.to_string());
+    }
+    store
+        .register_plan(task.as_str(), None, &plan_payload)
+        .map_err(|e| e.to_string())
+}
+
+fn publish_terminal_receipt(
+    repo: &Path,
+    plan: &PlanVersion,
+    request: &DelegationRequest,
+    result: &DelegationResult,
+) -> Result<(), String> {
+    let mut store = VerificationStore::open_for_repo(repo).map_err(|e| e.to_string())?;
+    let has_cargo_check = matches!(
+        &request.mode,
+        DelegationMode::Tested { checks, .. }
+            if checks.iter().any(|check| check.adapter == TestAdapter::Cargo)
+    );
+    let target_isolation = if has_cargo_check {
+        checks::CARGO_TARGET_ISOLATION_MODE
+    } else {
+        "not_applicable"
+    };
+    let check_versions: Vec<serde_json::Value> = result
+        .checks
+        .iter()
+        .map(|check| {
+            serde_json::json!({
+                "id": check.id,
+                "outcome": check.outcome,
+                "version": check.version,
+            })
+        })
+        .collect();
+    let derivation_payload = serde_json::json!({
+        "schema_version": SCHEMA_VERSION,
+        "mode": result.mode,
+        "target_isolation": target_isolation,
+        "cargo_incremental": if has_cargo_check { serde_json::json!(0) } else { serde_json::Value::Null },
+        "base_commit": result.base_commit,
+        "candidate_commit": result.candidate_commit,
+        "checked_commit": result.checked_commit,
+        "checks": check_versions,
+    });
+    let derivation_digest = store
+        .put_derivation(&derivation_payload)
+        .map_err(|e| e.to_string())?;
+
+    let mut edges = vec![
+        EdgeSpec {
+            child: EdgeEndpoint::Primary,
+            parent: plan.plan_digest,
+            kind: EdgeKind::DerivesFrom,
+        },
+        EdgeSpec {
+            child: EdgeEndpoint::Primary,
+            parent: derivation_digest.as_spec_digest(),
+            kind: EdgeKind::DerivesFrom,
+        },
+    ];
+
+    for check in &result.checks {
+        let check_dto = ConsumerCheckDto::from(check);
+        let evidence_payload = serde_json::json!({
+            "schema_version": SCHEMA_VERSION,
+            "check": check_dto,
+            "evidence_artifact_count": check.evidence.len(),
+        });
+        let ev_digest = store
+            .put_object(ObjectKind::Evidence, &evidence_payload)
+            .map_err(|e| e.to_string())?;
+        edges.push(EdgeSpec {
+            child: EdgeEndpoint::Primary,
+            parent: ev_digest,
+            kind: EdgeKind::Evidence,
+        });
+    }
+
+    let counterexamples: Vec<&CounterexampleV1> = result
+        .checks
+        .iter()
+        .flat_map(|check| check.counterexamples.iter())
+        .collect();
+    let mut diagnostic_entries = Vec::with_capacity(counterexamples.len());
+    let mut diagnostic_refs = Vec::with_capacity(counterexamples.len());
+    for (idx, ce) in counterexamples.into_iter().enumerate() {
+        let slot = u32::try_from(idx + 1).map_err(|_| "diagnostic slot overflow".to_string())?;
+        let ce_payload = serde_json::to_value(ce).map_err(|e| e.to_string())?;
+        let ce_digest = store
+            .put_object(ObjectKind::Counterexample, &ce_payload)
+            .map_err(|e| e.to_string())?;
+        edges.push(EdgeSpec {
+            child: EdgeEndpoint::Primary,
+            parent: ce_digest,
+            kind: EdgeKind::Evidence,
+        });
+        diagnostic_refs.push(serde_json::json!({
+            "ref": slot,
+            "check_id": ce.check_id(),
+        }));
+        diagnostic_entries.push((slot, ce.check_id().to_string(), ce_payload));
+    }
+
+    let consumer_dto = result.to_consumer_dto(Some(0), Vec::new());
+    let receipt_payload = serde_json::json!({
+        "schema_version": SCHEMA_VERSION,
+        "plan_id": plan.plan_id,
+        "plan_revision": plan.revision,
+        "ref_slot": 0u64,
+        "consumer_receipt": consumer_dto,
+        "build_derivation": {
+            "target_isolation": target_isolation,
+            "derivation_digest": derivation_digest.as_spec_digest().to_hex(),
+        },
+        "diagnostic_refs": diagnostic_refs,
+    });
+
+    let event_kind = match result.lifecycle {
+        Lifecycle::Completed => EventKind::Published,
+        Lifecycle::Cancelled => EventKind::Cancelled,
+        Lifecycle::Failed | Lifecycle::TimedOut | Lifecycle::Running => EventKind::Failed,
+    };
+    let receipt_pub = store
+        .publish(&PublishRequest {
+            job_id: result.task_id.clone(),
+            plan_id: plan.plan_id.clone(),
+            expected_plan_revision: plan.revision,
+            expected_plan_digest: Some(plan.plan_digest),
+            slot: 0,
+            primary_kind: ObjectKind::Receipt,
+            primary_payload: receipt_payload,
+            extra_objects: Vec::new(),
+            parent_bindings: Vec::new(),
+            edges,
+            event_kind,
+            event_detail: serde_json::json!({
+                "role": "terminal_receipt",
+                "lifecycle": result.lifecycle,
+                "checking": result.checking,
+                "target_isolation": target_isolation,
+            }),
+        })
+        .map_err(|e| e.to_string())?;
+
+    for (slot, check_id, ce_payload) in diagnostic_entries {
+        store
+            .publish(&PublishRequest {
+                job_id: result.task_id.clone(),
+                plan_id: plan.plan_id.clone(),
+                expected_plan_revision: plan.revision,
+                expected_plan_digest: Some(plan.plan_digest),
+                slot,
+                primary_kind: ObjectKind::Counterexample,
+                primary_payload: ce_payload,
+                extra_objects: Vec::new(),
+                parent_bindings: vec![ParentBindingRequirement {
+                    job_id: result.task_id.clone(),
+                    slot: 0,
+                    expected_digest: receipt_pub.primary_digest,
+                }],
+                edges: vec![EdgeSpec {
+                    child: EdgeEndpoint::Primary,
+                    parent: receipt_pub.primary_digest,
+                    kind: EdgeKind::DerivesFrom,
+                }],
+                event_kind: EventKind::Published,
+                event_detail: serde_json::json!({
+                    "role": "repair_diagnostic",
+                    "check_id": check_id,
+                    "ref": slot,
+                }),
+            })
+            .map_err(|e| e.to_string())?;
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+fn resolve_consumer_receipt(
+    store: &VerificationStore,
+    job_id: &str,
+    slot: u32,
+) -> Result<Option<ConsumerReceiptDto>, String> {
+    let Some((_, obj)) = store.resolve_slot(job_id, slot).map_err(|e| e.to_string())? else {
+        return Ok(None);
+    };
+    if !matches!(obj.kind, ObjectKind::Receipt | ObjectKind::Tombstone) {
+        return Err(format!("slot {slot} is not a receipt or tombstone"));
+    }
+    let raw = obj
+        .payload
+        .get("consumer_receipt")
+        .ok_or_else(|| format!("slot {slot} missing consumer_receipt"))?;
+    let mut dto: ConsumerReceiptDto =
+        serde_json::from_value(raw.clone()).map_err(|e| e.to_string())?;
+    dto.ref_slot = Some(u64::from(slot));
+    Ok(Some(dto))
+}
+
+#[cfg(test)]
+fn resolve_repair_diagnostic(
+    store: &VerificationStore,
+    job_id: &str,
+    slot: u32,
+) -> Result<Option<CounterexampleV1>, String> {
+    let Some((_, obj)) = store.resolve_slot(job_id, slot).map_err(|e| e.to_string())? else {
+        return Ok(None);
+    };
+    if obj.kind != ObjectKind::Counterexample {
+        return Err(format!("slot {slot} is not a counterexample"));
+    }
+    let ce: CounterexampleV1 =
+        serde_json::from_value(obj.payload).map_err(|e| e.to_string())?;
+    Ok(Some(ce))
+}
+
+#[cfg(test)]
+mod store_projection_tests {
+    use super::*;
+    use crate::git;
+
+    #[test]
+    fn publish_and_resolve_slots_project_consumer_receipt_and_repair_diagnostics() {
+        let root = std::env::temp_dir().join(format!(
+            "verity-run-store-proj-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        assert!(git::run_git(&root, &["init", "-b", "main"])
+            .unwrap()
+            .status
+            .success());
+
+        let request = DelegationRequest {
+            repo_path: root.to_string_lossy().into_owned(),
+            task_id: "slot-proj-task".into(),
+            retry_of: None,
+            goal: "verify slot projection".into(),
+            execution: Execution {
+                provider: "fixture".into(),
+                model: "model".into(),
+                thinking: None,
+                timeout_secs: 15,
+                max_tool_calls: 4,
+            },
+            mode: DelegationMode::Audit,
+        };
+        let task = TaskId::parse(&request.task_id).unwrap();
+        let plan = register_delegation_plan(&root, &task, &request).unwrap();
+        assert_eq!(plan.revision, 1);
+
+        let ce = CounterexampleV1::CodeExample {
+            check_id: "unit".into(),
+            target: "lib".into(),
+            case_id: Some("lib::fails".into()),
+            summary: "case failed".into(),
+            scope: ClaimScope::Code,
+            replay: ReplayStatus::Untried,
+            evidence_digest: "a".repeat(64),
+        };
+        let result = DelegationResult {
+            schema_version: SCHEMA_VERSION,
+            task_id: request.task_id.clone(),
+            mode: "audit".into(),
+            lifecycle: Lifecycle::Failed,
+            checking: CheckingOutcome::Failed,
+            reason: "unit failed".into(),
+            provider: "fixture".into(),
+            model: "model".into(),
+            thinking: None,
+            worktree_path: None,
+            base_commit: None,
+            candidate_commit: None,
+            checked_commit: None,
+            request_digest: request.digest(),
+            checks: vec![CheckResult {
+                id: "unit".into(),
+                outcome: CheckingOutcome::Failed,
+                reason: "failed".into(),
+                unavailable: false,
+                executed: 1,
+                failed: 1,
+                skipped: 0,
+                case_ids: vec!["lib::fails".into()],
+                version: Some("cargo 1.0.0".into()),
+                evidence: vec![],
+                scope: Some(ClaimScope::Code),
+                assumptions: vec![],
+                bounds: vec![],
+                counterexamples: vec![ce.clone()],
+            }],
+            evidence: vec![],
+            summary: "CANARY_PROSE_MUST_NOT_LEAK".into(),
+            elapsed_ms: 5,
+            tool_calls: 1,
+            claim_limits: vec![],
+            cleaned_up: false,
+            failure_kind: Some(FailureKind::CheckerFailed),
+            phase: None,
+        };
+
+        publish_terminal_receipt(&root, &plan, &request, &result).unwrap();
+
+        let store = VerificationStore::open_for_repo(&root).unwrap();
+        let dto = resolve_consumer_receipt(&store, "slot-proj-task", 0)
+            .unwrap()
+            .expect("slot 0 receipt");
+        assert_eq!(dto.ref_slot, Some(0));
+        assert_eq!(dto.lifecycle, Lifecycle::Failed);
+        assert!(!dto.to_json().contains("CANARY_PROSE_MUST_NOT_LEAK"));
+
+        let diag = resolve_repair_diagnostic(&store, "slot-proj-task", 1)
+            .unwrap()
+            .expect("slot 1 diagnostic");
+        assert_eq!(diag, ce);
+        assert!(resolve_repair_diagnostic(&store, "slot-proj-task", 99)
+            .unwrap()
+            .is_none());
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

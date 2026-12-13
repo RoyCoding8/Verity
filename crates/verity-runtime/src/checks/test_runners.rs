@@ -1,8 +1,8 @@
 use super::baseline::resolve_cargo_targets;
 use super::{
-    capture_evidence_digest, checker_program, classify_infrastructure_code, command, compact_line,
-    evidence_files, external_native_path, failure, files_evidence_digest, finalize_check_outcome,
-    inside, run, version, CheckContext,
+    capture_evidence_digest, cargo_command, checker_program, classify_infrastructure_code, command,
+    compact_line, evidence_files, external_native_path, failure, files_evidence_digest,
+    finalize_check_outcome, inside, run, version, CheckContext, IsolatedCargoTarget,
 };
 use crate::process::{Capture, Deadline};
 use serde_json::Value;
@@ -107,6 +107,7 @@ pub fn run_test(context: &CheckContext<'_>, check: &TestCheck, index: usize) -> 
                 &["--version"],
                 &format!("{stem}-version"),
             )?);
+            let isolated_target = IsolatedCargoTarget::new(context.checkout, &stem)?;
             for (target_index, target) in check.targets.iter().enumerate() {
                 let mut args = vec![
                     "test".to_string(),
@@ -129,7 +130,7 @@ pub fn run_test(context: &CheckContext<'_>, check: &TestCheck, index: usize) -> 
                 let list = run(
                     context,
                     &deadline,
-                    command("cargo", &project)
+                    cargo_command(&project, isolated_target.path())
                         .args(&args)
                         .args(["--", "--list", "--format=terse"]),
                     &format!("{stem}-{target_index}-list"),
@@ -165,11 +166,9 @@ pub fn run_test(context: &CheckContext<'_>, check: &TestCheck, index: usize) -> 
                 let output = run(
                     context,
                     &deadline,
-                    command("cargo", &project).args(&args).args([
-                        "--",
-                        "--format=pretty",
-                        "--test-threads=1",
-                    ]),
+                    cargo_command(&project, isolated_target.path())
+                        .args(&args)
+                        .args(["--", "--format=pretty", "--test-threads=1"]),
                     &format!("{stem}-{target_index}-run"),
                 )?;
                 let observed = match parse_libtest(&output.stdout, &required) {
