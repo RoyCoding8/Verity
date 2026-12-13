@@ -447,6 +447,7 @@ fn project_targets(project: &str, targets: &[String]) -> Result<(), String> {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct CheckResult {
     pub id: String,
     pub outcome: CheckingOutcome,
@@ -476,6 +477,7 @@ pub enum FailureKind {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct DelegationResult {
     pub schema_version: u32,
     pub task_id: String,
@@ -505,12 +507,219 @@ pub struct DelegationResult {
     pub phase: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplayStatus {
+    Confirmed,
+    Diverged,
+    Unavailable,
+    Untried,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum CounterexampleV1 {
+    CodeExample {
+        check_id: String,
+        target: String,
+        case_id: Option<String>,
+        summary: String,
+        scope: ClaimScope,
+        replay: ReplayStatus,
+        evidence_digest: String,
+    },
+    DifferentialExample {
+        check_id: String,
+        target: String,
+        base_summary: String,
+        candidate_summary: String,
+        scope: ClaimScope,
+        replay: ReplayStatus,
+        evidence_digest: String,
+    },
+    StateTrace {
+        check_id: String,
+        property: String,
+        steps: Vec<String>,
+        scope: ClaimScope,
+        replay: ReplayStatus,
+        evidence_digest: String,
+    },
+    ProofObligation {
+        check_id: String,
+        obligation: String,
+        goal: String,
+        scope: ClaimScope,
+        replay: ReplayStatus,
+        evidence_digest: String,
+    },
+    BoundedAssertion {
+        check_id: String,
+        harness: String,
+        property: String,
+        bound: Option<String>,
+        scope: ClaimScope,
+        replay: ReplayStatus,
+        evidence_digest: String,
+    },
+    InfrastructureBlocked {
+        check_id: String,
+        tool: String,
+        code: String,
+        scope: ClaimScope,
+        replay: ReplayStatus,
+        evidence_digest: String,
+    },
+}
+
+impl CounterexampleV1 {
+    pub fn check_id(&self) -> &str {
+        match self {
+            Self::CodeExample { check_id, .. }
+            | Self::DifferentialExample { check_id, .. }
+            | Self::StateTrace { check_id, .. }
+            | Self::ProofObligation { check_id, .. }
+            | Self::BoundedAssertion { check_id, .. }
+            | Self::InfrastructureBlocked { check_id, .. } => check_id,
+        }
+    }
+
+    pub fn evidence_digest(&self) -> &str {
+        match self {
+            Self::CodeExample {
+                evidence_digest, ..
+            }
+            | Self::DifferentialExample {
+                evidence_digest, ..
+            }
+            | Self::StateTrace {
+                evidence_digest, ..
+            }
+            | Self::ProofObligation {
+                evidence_digest, ..
+            }
+            | Self::BoundedAssertion {
+                evidence_digest, ..
+            }
+            | Self::InfrastructureBlocked {
+                evidence_digest, ..
+            } => evidence_digest,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        nonempty(self.check_id(), "check_id")?;
+        SpecDigest::parse_hex(self.evidence_digest())
+            .map(|_| ())
+            .map_err(|e| format!("invalid evidence_digest: {e}"))
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ConsumerCheckDto {
+    pub id: String,
+    pub outcome: CheckingOutcome,
+    pub unavailable: bool,
+    pub executed: usize,
+    pub failed: usize,
+    pub skipped: usize,
+    #[serde(default)]
+    pub case_ids: Vec<String>,
+    pub version: Option<String>,
+    pub scope: Option<ClaimScope>,
+    pub assumptions: Vec<String>,
+    pub bounds: Vec<String>,
+}
+
+impl From<&CheckResult> for ConsumerCheckDto {
+    fn from(check: &CheckResult) -> Self {
+        Self {
+            id: check.id.clone(),
+            outcome: check.outcome,
+            unavailable: check.unavailable,
+            executed: check.executed,
+            failed: check.failed,
+            skipped: check.skipped,
+            case_ids: check.case_ids.clone(),
+            version: check.version.clone(),
+            scope: check.scope,
+            assumptions: check.assumptions.clone(),
+            bounds: check.bounds.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ConsumerReceiptDto {
+    pub schema_version: u32,
+    pub task_id: String,
+    pub mode: String,
+    pub plan_digest: String,
+    pub base_commit: Option<String>,
+    pub candidate_commit: Option<String>,
+    pub checked_commit: Option<String>,
+    pub lifecycle: Lifecycle,
+    pub checking: CheckingOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_kind: Option<FailureKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
+    pub elapsed_ms: u64,
+    pub tool_calls: usize,
+    pub claim_limits: Vec<String>,
+    #[serde(default)]
+    pub cleaned_up: bool,
+    pub checks: Vec<ConsumerCheckDto>,
+    #[serde(default)]
+    pub counterexamples: Vec<CounterexampleV1>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ref_slot: Option<u64>,
+}
+
+impl ConsumerReceiptDto {
+    pub fn from_json(raw: &str) -> Result<Self, String> {
+        serde_json::from_str(raw).map_err(|e| e.to_string())
+    }
+
+    pub fn to_json(&self) -> String {
+        serde_json::to_string(self).expect("serializable consumer receipt")
+    }
+}
+
 impl DelegationResult {
     pub fn from_json(raw: &str) -> Result<Self, String> {
         serde_json::from_str(raw).map_err(|e| e.to_string())
     }
     pub fn to_json(&self) -> String {
         serde_json::to_string(self).expect("serializable result")
+    }
+    pub fn to_consumer_dto(
+        &self,
+        ref_slot: Option<u64>,
+        counterexamples: Vec<CounterexampleV1>,
+    ) -> ConsumerReceiptDto {
+        ConsumerReceiptDto {
+            schema_version: self.schema_version,
+            task_id: self.task_id.clone(),
+            mode: self.mode.clone(),
+            plan_digest: self.request_digest.clone(),
+            base_commit: self.base_commit.clone(),
+            candidate_commit: self.candidate_commit.clone(),
+            checked_commit: self.checked_commit.clone(),
+            lifecycle: self.lifecycle,
+            checking: self.checking,
+            failure_kind: self.failure_kind,
+            phase: self.phase.clone(),
+            elapsed_ms: self.elapsed_ms,
+            tool_calls: self.tool_calls,
+            claim_limits: self.claim_limits.clone(),
+            cleaned_up: self.cleaned_up,
+            checks: self.checks.iter().map(ConsumerCheckDto::from).collect(),
+            counterexamples,
+            ref_slot,
+        }
     }
 }
 
@@ -791,5 +1000,247 @@ mod tests {
                 "expected {expected} for {content}"
             );
         }
+    }
+
+    fn sample_check_result(reason: &str, evidence: &str) -> CheckResult {
+        CheckResult {
+            id: "check-1".into(),
+            outcome: CheckingOutcome::Failed,
+            reason: reason.into(),
+            unavailable: false,
+            executed: 3,
+            failed: 1,
+            skipped: 0,
+            case_ids: vec!["tests::fails".into()],
+            version: Some("1.0.0".into()),
+            evidence: vec![evidence.into()],
+            scope: Some(ClaimScope::Code),
+            assumptions: vec![],
+            bounds: vec!["unwind=4".into()],
+        }
+    }
+
+    fn sample_delegation_result(
+        summary: &str,
+        reason: &str,
+        evidence: &str,
+        check: CheckResult,
+    ) -> DelegationResult {
+        DelegationResult {
+            schema_version: SCHEMA_VERSION,
+            task_id: "task-1".into(),
+            mode: "tested".into(),
+            lifecycle: Lifecycle::Failed,
+            checking: CheckingOutcome::Failed,
+            reason: reason.into(),
+            provider: "openai".into(),
+            model: "gpt-5".into(),
+            thinking: Some("medium".into()),
+            worktree_path: Some("/tmp/wt".into()),
+            base_commit: Some("a".repeat(40)),
+            candidate_commit: Some("b".repeat(40)),
+            checked_commit: Some("b".repeat(40)),
+            request_digest: "c".repeat(64),
+            checks: vec![check],
+            evidence: vec![evidence.into()],
+            summary: summary.into(),
+            elapsed_ms: 1234,
+            tool_calls: 5,
+            claim_limits: vec!["tests only".into()],
+            cleaned_up: true,
+            failure_kind: Some(FailureKind::CheckerFailed),
+            phase: Some("checking".into()),
+        }
+    }
+
+    #[test]
+    fn check_result_and_delegation_result_reject_unknown_fields() {
+        let check = sample_check_result("failed", "logs/check.txt");
+        let mut check_val = serde_json::to_value(&check).unwrap();
+        check_val
+            .as_object_mut()
+            .unwrap()
+            .insert("unexpected".into(), serde_json::json!(true));
+        let err = serde_json::from_value::<CheckResult>(check_val).unwrap_err();
+        assert!(err.to_string().contains("unknown field"), "{err}");
+
+        let result = sample_delegation_result("summary", "reason", "logs/run.txt", check);
+        let mut result_val = serde_json::to_value(&result).unwrap();
+        result_val
+            .as_object_mut()
+            .unwrap()
+            .insert("extra_field".into(), serde_json::json!("nope"));
+        let err = DelegationResult::from_json(&result_val.to_string()).unwrap_err();
+        assert!(err.contains("unknown field"), "{err}");
+    }
+
+    #[test]
+    fn counterexample_v1_round_trips_all_variants_and_validates() {
+        let digest = SpecDigest::of_spec("evidence-payload").to_hex();
+        let variants = vec![
+            CounterexampleV1::CodeExample {
+                check_id: "cargo-1".into(),
+                target: "test:integration".into(),
+                case_id: Some("case_a".into()),
+                summary: "assertion failed".into(),
+                scope: ClaimScope::Code,
+                replay: ReplayStatus::Confirmed,
+                evidence_digest: digest.clone(),
+            },
+            CounterexampleV1::DifferentialExample {
+                check_id: "diff-1".into(),
+                target: "src/lib.rs".into(),
+                base_summary: "returned 1".into(),
+                candidate_summary: "returned 2".into(),
+                scope: ClaimScope::Correspondence,
+                replay: ReplayStatus::Diverged,
+                evidence_digest: digest.clone(),
+            },
+            CounterexampleV1::StateTrace {
+                check_id: "tlc-1".into(),
+                property: "Safety".into(),
+                steps: vec!["Init".into(), "Step1".into()],
+                scope: ClaimScope::Model,
+                replay: ReplayStatus::Untried,
+                evidence_digest: digest.clone(),
+            },
+            CounterexampleV1::ProofObligation {
+                check_id: "lean-1".into(),
+                obligation: "Spec.sound".into(),
+                goal: "x = y".into(),
+                scope: ClaimScope::Model,
+                replay: ReplayStatus::Unavailable,
+                evidence_digest: digest.clone(),
+            },
+            CounterexampleV1::BoundedAssertion {
+                check_id: "kani-1".into(),
+                harness: "verify_bounds".into(),
+                property: "no_overflow".into(),
+                bound: Some("unwind=4".into()),
+                scope: ClaimScope::Code,
+                replay: ReplayStatus::Confirmed,
+                evidence_digest: digest.clone(),
+            },
+            CounterexampleV1::InfrastructureBlocked {
+                check_id: "verus-1".into(),
+                tool: "verus".into(),
+                code: "tool_missing".into(),
+                scope: ClaimScope::Code,
+                replay: ReplayStatus::Unavailable,
+                evidence_digest: digest.clone(),
+            },
+        ];
+
+        for variant in variants {
+            assert_eq!(variant.validate(), Ok(()));
+            let json = serde_json::to_string(&variant).unwrap();
+            let decoded: CounterexampleV1 = serde_json::from_str(&json).unwrap();
+            assert_eq!(decoded, variant);
+
+            let mut obj = serde_json::to_value(&variant).unwrap();
+            obj.as_object_mut()
+                .unwrap()
+                .insert("raw_stderr".into(), serde_json::json!("not allowed"));
+            let err = serde_json::from_value::<CounterexampleV1>(obj).unwrap_err();
+            assert!(err.to_string().contains("unknown field"), "{err}");
+        }
+
+        let empty_check_id = CounterexampleV1::InfrastructureBlocked {
+            check_id: "   ".into(),
+            tool: "kani".into(),
+            code: "missing".into(),
+            scope: ClaimScope::Code,
+            replay: ReplayStatus::Unavailable,
+            evidence_digest: digest,
+        };
+        assert!(empty_check_id.validate().unwrap_err().contains("check_id"));
+
+        for bad_digest in ["", "abcd", &"A".repeat(64), &"g".repeat(64)] {
+            let bad = CounterexampleV1::InfrastructureBlocked {
+                check_id: "kani-1".into(),
+                tool: "kani".into(),
+                code: "missing".into(),
+                scope: ClaimScope::Code,
+                replay: ReplayStatus::Unavailable,
+                evidence_digest: bad_digest.into(),
+            };
+            assert!(
+                bad.validate().unwrap_err().contains("evidence_digest"),
+                "expected invalid evidence_digest for {bad_digest:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn consumer_receipt_dto_strips_prose_and_raw_reason_and_rejects_unknown_fields() {
+        let summary_canary = "CANARY_RESULT_SUMMARY_PROSE_918273";
+        let result_reason_canary = "CANARY_RESULT_REASON_RAW_465738";
+        let check_reason_canary = "CANARY_CHECK_REASON_RAW_291045";
+        let result_evidence_canary = "/var/tmp/CANARY_RESULT_EVIDENCE_PATH";
+        let check_evidence_canary = "/var/tmp/CANARY_CHECK_EVIDENCE_PATH";
+
+        let check = sample_check_result(check_reason_canary, check_evidence_canary);
+        let result = sample_delegation_result(
+            summary_canary,
+            result_reason_canary,
+            result_evidence_canary,
+            check,
+        );
+        let counterexample = CounterexampleV1::CodeExample {
+            check_id: "check-1".into(),
+            target: "lib".into(),
+            case_id: Some("tests::fails".into()),
+            summary: "assertion left != right".into(),
+            scope: ClaimScope::Code,
+            replay: ReplayStatus::Confirmed,
+            evidence_digest: SpecDigest::of_spec("check-1-log").to_hex(),
+        };
+
+        let dto = result.to_consumer_dto(Some(7), vec![counterexample]);
+        let json = dto.to_json();
+
+        for canary in [
+            summary_canary,
+            result_reason_canary,
+            check_reason_canary,
+            result_evidence_canary,
+            check_evidence_canary,
+        ] {
+            assert!(
+                !json.contains(canary),
+                "consumer DTO leaked sentinel {canary}: {json}"
+            );
+        }
+
+        let val: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let obj = val.as_object().unwrap();
+        assert!(!obj.contains_key("summary"));
+        assert!(!obj.contains_key("reason"));
+        assert!(!obj.contains_key("evidence"));
+        assert_eq!(obj["plan_digest"], serde_json::json!(result.request_digest));
+        assert_eq!(obj["ref_slot"], serde_json::json!(7));
+
+        let check_obj = obj["checks"][0].as_object().unwrap();
+        assert!(!check_obj.contains_key("reason"));
+        assert!(!check_obj.contains_key("evidence"));
+
+        let decoded = ConsumerReceiptDto::from_json(&json).unwrap();
+        assert_eq!(decoded, dto);
+
+        let mut extra_receipt = val.clone();
+        extra_receipt
+            .as_object_mut()
+            .unwrap()
+            .insert("summary".into(), serde_json::json!("leaked"));
+        let err = ConsumerReceiptDto::from_json(&extra_receipt.to_string()).unwrap_err();
+        assert!(err.contains("unknown field"), "{err}");
+
+        let mut extra_check = val;
+        extra_check["checks"][0]
+            .as_object_mut()
+            .unwrap()
+            .insert("reason".into(), serde_json::json!("leaked"));
+        let err = ConsumerReceiptDto::from_json(&extra_check.to_string()).unwrap_err();
+        assert!(err.contains("unknown field"), "{err}");
     }
 }
