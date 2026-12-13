@@ -283,7 +283,7 @@ impl RelPath {
 }
 
 #[cfg_attr(verus_only, verus_verify)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SpecDigest([u8; 32]);
 
 #[cfg(verus_only)]
@@ -334,6 +334,62 @@ impl SpecDigest {
         out
     }
 }
+
+macro_rules! define_digest_newtype {
+    ($name:ident) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        pub struct $name(SpecDigest);
+
+        impl $name {
+            pub fn parse(raw: &str) -> Result<Self, TypeError> {
+                Ok(Self(SpecDigest::parse_hex(raw)?))
+            }
+
+            pub fn from_spec_digest(digest: SpecDigest) -> Self {
+                Self(digest)
+            }
+
+            pub fn as_spec_digest(&self) -> SpecDigest {
+                self.0
+            }
+
+            pub fn to_hex(&self) -> String {
+                self.0.to_hex()
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(&self.to_hex())
+            }
+        }
+
+        #[cfg(not(verus_only))]
+        impl serde::Serialize for $name {
+            fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+            where
+                S: serde::Serializer,
+            {
+                serializer.serialize_str(&self.to_hex())
+            }
+        }
+
+        #[cfg(not(verus_only))]
+        impl<'de> serde::Deserialize<'de> for $name {
+            fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                let raw = String::deserialize(deserializer)?;
+                Self::parse(&raw).map_err(serde::de::Error::custom)
+            }
+        }
+    };
+}
+
+define_digest_newtype!(ValueDigest);
+define_digest_newtype!(ActionDigest);
+define_digest_newtype!(DerivationDigest);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VerifierKind {
@@ -426,5 +482,67 @@ mod tests {
 
         assert_eq!(RelPath::parse("src/").unwrap().as_str(), "src");
         assert!(RelPath::parse(".github/workflows/ci.yml").is_ok());
+    }
+
+    #[cfg(not(verus_only))]
+    #[test]
+    fn digest_newtypes_round_trip_json_and_reject_malformed_digests() {
+        let valid_hex = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let spec = SpecDigest::parse_hex(valid_hex).unwrap();
+
+        let value = ValueDigest::parse(valid_hex).unwrap();
+        let action = ActionDigest::from_spec_digest(spec);
+        let derivation = DerivationDigest::parse(valid_hex).unwrap();
+
+        assert_eq!(value.as_spec_digest(), spec);
+        assert_eq!(action.as_spec_digest(), spec);
+        assert_eq!(derivation.as_spec_digest(), spec);
+        assert_eq!(value.to_string(), valid_hex);
+        assert_eq!(action.to_hex(), valid_hex);
+        assert_eq!(derivation.to_string(), valid_hex);
+
+        let value_json = serde_json::to_string(&value).unwrap();
+        let action_json = serde_json::to_string(&action).unwrap();
+        let derivation_json = serde_json::to_string(&derivation).unwrap();
+        let expected_json = format!("\"{valid_hex}\"");
+        assert_eq!(value_json, expected_json);
+        assert_eq!(action_json, expected_json);
+        assert_eq!(derivation_json, expected_json);
+
+        assert_eq!(
+            serde_json::from_str::<ValueDigest>(&value_json).unwrap(),
+            value
+        );
+        assert_eq!(
+            serde_json::from_str::<ActionDigest>(&action_json).unwrap(),
+            action
+        );
+        assert_eq!(
+            serde_json::from_str::<DerivationDigest>(&derivation_json).unwrap(),
+            derivation
+        );
+
+        let malformed = [
+            "\"\"",
+            "\"abcd\"",
+            "\"BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD\"",
+            "\"zz7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\"",
+            "\"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad00\"",
+            "12345",
+        ];
+        for bad in malformed {
+            assert!(
+                serde_json::from_str::<ValueDigest>(bad).is_err(),
+                "expected ValueDigest rejection for {bad}"
+            );
+            assert!(
+                serde_json::from_str::<ActionDigest>(bad).is_err(),
+                "expected ActionDigest rejection for {bad}"
+            );
+            assert!(
+                serde_json::from_str::<DerivationDigest>(bad).is_err(),
+                "expected DerivationDigest rejection for {bad}"
+            );
+        }
     }
 }

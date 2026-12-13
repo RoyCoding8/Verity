@@ -1,3 +1,8 @@
+#[cfg(not(verus_only))]
+use crate::types::SpecDigest;
+#[cfg(not(verus_only))]
+use std::fmt;
+
 pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
@@ -85,8 +90,136 @@ pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
     out
 }
 
+#[cfg(not(verus_only))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CanonicalJsonError {
+    NonFiniteNumber,
+    InvalidDomainKind,
+}
+
+#[cfg(not(verus_only))]
+impl fmt::Display for CanonicalJsonError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            CanonicalJsonError::NonFiniteNumber => {
+                write!(f, "canonical JSON does not allow non-finite numbers")
+            }
+            CanonicalJsonError::InvalidDomainKind => {
+                write!(
+                    f,
+                    "domain kind must be non-empty and contain no NUL or whitespace"
+                )
+            }
+        }
+    }
+}
+
+#[cfg(not(verus_only))]
+impl std::error::Error for CanonicalJsonError {}
+
+#[cfg(not(verus_only))]
+fn write_canonical_json(
+    value: &serde_json::Value,
+    out: &mut Vec<u8>,
+) -> Result<(), CanonicalJsonError> {
+    match value {
+        serde_json::Value::Null => out.extend_from_slice(b"null"),
+        serde_json::Value::Bool(true) => out.extend_from_slice(b"true"),
+        serde_json::Value::Bool(false) => out.extend_from_slice(b"false"),
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                out.extend_from_slice(i.to_string().as_bytes());
+            } else if let Some(u) = n.as_u64() {
+                out.extend_from_slice(u.to_string().as_bytes());
+            } else if let Some(f) = n.as_f64() {
+                if !f.is_finite() {
+                    return Err(CanonicalJsonError::NonFiniteNumber);
+                }
+                if f == 0.0 {
+                    out.push(b'0');
+                } else {
+                    let encoded =
+                        serde_json::to_string(&f).map_err(|_| CanonicalJsonError::NonFiniteNumber)?;
+                    out.extend_from_slice(encoded.as_bytes());
+                }
+            } else {
+                return Err(CanonicalJsonError::NonFiniteNumber);
+            }
+        }
+        serde_json::Value::String(s) => {
+            let encoded = serde_json::to_string(s).expect("string serialization cannot fail");
+            out.extend_from_slice(encoded.as_bytes());
+        }
+        serde_json::Value::Array(items) => {
+            out.push(b'[');
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    out.push(b',');
+                }
+                write_canonical_json(item, out)?;
+            }
+            out.push(b']');
+        }
+        serde_json::Value::Object(map) => {
+            let mut entries: Vec<(&String, &serde_json::Value)> = map.iter().collect();
+            entries.sort_by(|(a, _), (b, _)| a.encode_utf16().cmp(b.encode_utf16()));
+            out.push(b'{');
+            for (idx, (key, val)) in entries.into_iter().enumerate() {
+                if idx > 0 {
+                    out.push(b',');
+                }
+                let encoded_key =
+                    serde_json::to_string(key).expect("string serialization cannot fail");
+                out.extend_from_slice(encoded_key.as_bytes());
+                out.push(b':');
+                write_canonical_json(val, out)?;
+            }
+            out.push(b'}');
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(verus_only))]
+pub fn canonical_json_bytes(value: &serde_json::Value) -> Result<Vec<u8>, CanonicalJsonError> {
+    let mut out = Vec::new();
+    write_canonical_json(value, &mut out)?;
+    Ok(out)
+}
+
+#[cfg(not(verus_only))]
+pub fn domain_separated_digest(
+    kind: &str,
+    canonical_payload: &[u8],
+) -> Result<SpecDigest, CanonicalJsonError> {
+    if kind.is_empty() || kind.chars().any(|c| c == '\0' || c.is_whitespace()) {
+        return Err(CanonicalJsonError::InvalidDomainKind);
+    }
+    const DOMAIN_PREFIX: &[u8] = b"verity/object/v1\0";
+    let mut buf =
+        Vec::with_capacity(DOMAIN_PREFIX.len() + kind.len() + 1 + canonical_payload.len());
+    buf.extend_from_slice(DOMAIN_PREFIX);
+    buf.extend_from_slice(kind.as_bytes());
+    buf.push(0);
+    buf.extend_from_slice(canonical_payload);
+    Ok(SpecDigest::from_bytes(sha256_bytes(&buf)))
+}
+
+#[cfg(not(verus_only))]
+pub fn canonical_object_digest(
+    kind: &str,
+    value: &serde_json::Value,
+) -> Result<SpecDigest, CanonicalJsonError> {
+    let canonical = canonical_json_bytes(value)?;
+    domain_separated_digest(kind, &canonical)
+}
+
 #[cfg(test)]
 mod tests {
+    #[cfg(not(verus_only))]
+    use super::{
+        canonical_json_bytes, canonical_object_digest, domain_separated_digest, CanonicalJsonError,
+    };
     use crate::types::SpecDigest;
 
     #[test]
@@ -122,6 +255,94 @@ mod tests {
                 SpecDigest::of_spec(&"a".repeat(len)).to_hex(),
                 expected,
                 "{len} bytes"
+            );
+        }
+    }
+
+    #[cfg(not(verus_only))]
+    #[test]
+    fn canonical_json_is_deterministic_across_object_key_orders() {
+        let a: serde_json::Value =
+            serde_json::from_str(r#"{"z":1,"a":{"d":true,"b":[1,2],"c":"hi"}}"#).unwrap();
+        let b: serde_json::Value =
+            serde_json::from_str(r#"{"a":{"c":"hi","b":[1,2],"d":true},"z":1}"#).unwrap();
+
+        let bytes_a = canonical_json_bytes(&a).unwrap();
+        let bytes_b = canonical_json_bytes(&b).unwrap();
+        assert_eq!(bytes_a, bytes_b);
+        assert_eq!(
+            String::from_utf8(bytes_a).unwrap(),
+            r#"{"a":{"b":[1,2],"c":"hi","d":true},"z":1}"#
+        );
+
+        let digest_a = canonical_object_digest("value", &a).unwrap();
+        let digest_b = canonical_object_digest("value", &b).unwrap();
+        assert_eq!(digest_a, digest_b);
+    }
+
+    #[cfg(not(verus_only))]
+    #[test]
+    fn canonical_json_is_sensitive_to_array_order() {
+        let first = serde_json::json!({"items": [1, 2, 3]});
+        let swapped = serde_json::json!({"items": [1, 3, 2]});
+
+        assert_ne!(
+            canonical_json_bytes(&first).unwrap(),
+            canonical_json_bytes(&swapped).unwrap()
+        );
+        assert_ne!(
+            canonical_object_digest("value", &first).unwrap(),
+            canonical_object_digest("value", &swapped).unwrap()
+        );
+    }
+
+    #[cfg(not(verus_only))]
+    #[test]
+    fn canonical_json_sorts_object_keys_by_utf16_code_units() {
+        let mut map = serde_json::Map::new();
+        map.insert("\u{E000}".to_string(), serde_json::json!(1));
+        map.insert("\u{10000}".to_string(), serde_json::json!(2));
+        let val = serde_json::Value::Object(map);
+
+        let bytes = canonical_json_bytes(&val).unwrap();
+        let encoded = String::from_utf8(bytes).unwrap();
+        assert_eq!(encoded, "{\"\u{10000}\":2,\"\u{E000}\":1}");
+    }
+
+    #[cfg(not(verus_only))]
+    #[test]
+    fn canonical_json_normalizes_negative_zero() {
+        let neg_zero = serde_json::Value::Number(serde_json::Number::from_f64(-0.0).unwrap());
+        let pos_zero = serde_json::json!(0);
+        assert_eq!(
+            canonical_json_bytes(&neg_zero).unwrap(),
+            canonical_json_bytes(&pos_zero).unwrap()
+        );
+        assert_eq!(canonical_json_bytes(&neg_zero).unwrap(), b"0");
+    }
+
+    #[cfg(not(verus_only))]
+    #[test]
+    fn domain_separation_distinguishes_kinds_and_rejects_invalid_kinds() {
+        let payload = serde_json::json!({"k": "v"});
+        let d_value = canonical_object_digest("value", &payload).unwrap();
+        let d_action = canonical_object_digest("action", &payload).unwrap();
+        let d_derivation = canonical_object_digest("derivation", &payload).unwrap();
+
+        assert_ne!(d_value, d_action);
+        assert_ne!(d_value, d_derivation);
+        assert_ne!(d_action, d_derivation);
+
+        for invalid in ["", " ", "value\0extra", "my kind", "kind\n", "kind\t"] {
+            assert_eq!(
+                domain_separated_digest(invalid, b"{}"),
+                Err(CanonicalJsonError::InvalidDomainKind),
+                "expected invalid kind rejection for {invalid:?}"
+            );
+            assert_eq!(
+                canonical_object_digest(invalid, &payload),
+                Err(CanonicalJsonError::InvalidDomainKind),
+                "expected invalid kind rejection for {invalid:?}"
             );
         }
     }

@@ -67,7 +67,14 @@ pub use session::{
     rollback_session_command, transition_session, SessionActivity, SessionCommand, SessionError,
     SessionTransition, MAX_PENDING_QUEUE,
 };
-pub use types::{sha256_bytes, CommitOid, RelPath, SpecDigest, TaskId, TypeError, VerifierKind};
+#[cfg(not(verus_only))]
+pub use sha256::{
+    canonical_json_bytes, canonical_object_digest, domain_separated_digest, CanonicalJsonError,
+};
+pub use types::{
+    sha256_bytes, ActionDigest, CommitOid, DerivationDigest, RelPath, SpecDigest, TaskId,
+    TypeError, ValueDigest, VerifierKind,
+};
 pub use verdict::{
     can_approve_gate_core, classify_kani_core, classify_kani_report, CheckKind, CheckStatus,
     CheckView, CheckerVerdict, GateError, HygieneReport, HygieneViolation, KaniCheck, KaniCheckRef,
