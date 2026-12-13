@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 use verity_core::delegation::*;
 use verity_core::sha256::canonical_object_digest;
 use verity_core::{
-    check_scope, resolve_delegation_outcome, AbortSignal, CommitOid, RelPath, TaskId,
+    check_scope, resolve_delegation_outcome, AbortSignal, CommitOid, RelPath, SpecDigest, TaskId,
 };
 
 fn create_delegation_worktree(
@@ -130,11 +130,13 @@ pub fn delegate_with_options(
     };
     atomic_write(&directory.join("result.json"), &result.to_json())?;
     let mut worker_timed_out = false;
+    let mut repair_state = None;
     let outcome = git::with_deadline(started, timeout, &options.cancelled, || {
         deadline.remaining(&options.cancelled)?;
         execute(
             &request,
             &task,
+            &plan_version,
             &candidate_reference,
             &options,
             &repo,
@@ -142,6 +144,7 @@ pub fn delegate_with_options(
             &deadline,
             &mut result,
             &mut worker_timed_out,
+            &mut repair_state,
         )
     });
     if result.checked_commit.is_none() {
@@ -227,7 +230,7 @@ pub fn delegate_with_options(
     }
     result.elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
     atomic_write(&directory.join("result.json"), &result.to_json())?;
-    publish_terminal_receipt(&repo, &plan_version, &request, &result)?;
+    publish_terminal_receipt(&repo, &plan_version, &request, &result, repair_state)?;
     record_terminal_run_log(&repo, &result);
     Ok(result)
 }
@@ -365,10 +368,202 @@ fn verify_checker_checkout(worktree: &Path, expected: &CommitOid) -> Result<(), 
     Ok(())
 }
 
+fn read_tree_oid(repo: &Path, commit: &CommitOid) -> Result<String, String> {
+    let output = git::run_git(repo, &["rev-parse", &format!("{}^{{tree}}", commit.as_str())])
+        .map_err(ge)?;
+    if !output.status.success() {
+        return Err(format!(
+            "failed to resolve candidate tree OID for {}: {}",
+            commit.as_str(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let tree = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if tree.is_empty() {
+        return Err("empty candidate tree OID".into());
+    }
+    Ok(tree)
+}
+
+fn sync_live_cancel(directory: &Path, deadline: &Deadline, cancelled: &AtomicBool) -> Result<(), String> {
+    if directory.join("cancel-requested").is_file() {
+        cancelled.store(true, Ordering::Relaxed);
+    }
+    deadline.remaining(cancelled).map(|_| ())
+}
+
+fn planned_check_ids(mode: &DelegationMode) -> Vec<&str> {
+    match mode {
+        DelegationMode::Tested { checks, .. } => checks.iter().map(|c| c.id.as_str()).collect(),
+        DelegationMode::Formal { contract, .. } => {
+            contract.checks.iter().map(|c| c.id.as_str()).collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn build_worker_prompt(
+    request: &DelegationRequest,
+    repo: &Path,
+    cwd: &Path,
+    repair_feedback: Option<&serde_json::Value>,
+) -> Result<String, String> {
+    if matches!(request.mode, DelegationMode::Audit) {
+        return Ok(format!(
+            "Read-only audit. Repository {}. No worktree was created. Do not modify files or Git state. Only inspect and report.\n\n{}",
+            repo.display(),
+            request.goal
+        ));
+    }
+    let warning = if let DelegationMode::Unchecked {
+        exception_reason, ..
+    } = &request.mode
+    {
+        format!("WARNING: unchecked work is discouraged. Stop and use a checked mode unless supported testing/formal paths genuinely cannot apply. Exception supplied by the main agent: {exception_reason}\n")
+    } else {
+        String::new()
+    };
+    let mut prompt = format!(
+        "{warning}Assigned worktree: {}\nWork and commit ONLY in this exact worktree. Do not create another worktree. Do not edit shared Git/controller metadata. Dedicated edit/write tools are restricted to this tree; native shell commands remain cooperative. The fixed main-owned request follows. Do not weaken baseline tests, configuration or formal artifacts. Commit all intended files. Your FINAL answer must be a JSON object {{\"candidate_commit\":\"<full HEAD SHA>\",\"summary\":\"what changed\"}}. The controller independently checks the committed candidate; never report a checker verdict.\n\n{}\n\n{}",
+        cwd.display(),
+        request.to_json(),
+        request.goal
+    );
+    if let Some(feedback) = repair_feedback {
+        let encoded = serde_json::to_string(feedback).map_err(|e| e.to_string())?;
+        prompt.push_str("\n\nController repair diagnostic (strict JSON; invocation-local ref slots bound in VerificationStore):\n");
+        prompt.push_str(&encoded);
+    }
+    Ok(prompt)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_planned_check(
+    request: &DelegationRequest,
+    baseline_cases: &BTreeMap<String, Vec<String>>,
+    repo: &Path,
+    checker_path: &Path,
+    evidence_dir: &Path,
+    directory: &Path,
+    deadline: &Deadline,
+    cancelled: &AtomicBool,
+    check_index: usize,
+    result: &mut DelegationResult,
+) -> Result<CheckResult, String> {
+    let context = check_context(repo, checker_path, evidence_dir, deadline, cancelled)?;
+    match &request.mode {
+        DelegationMode::Tested { checks, .. } => {
+            let check = &checks[check_index];
+            let mut checked = checks::run_test(&context, check, check_index);
+            if let Some(required) = baseline_cases.get(&check.id) {
+                if let Some(missing) = required
+                    .iter()
+                    .find(|identity| !checked.case_ids.contains(identity))
+                {
+                    checked.outcome = CheckingOutcome::Failed;
+                    checked.reason =
+                        format!("required baseline test case did not execute: {missing}");
+                }
+            }
+            Ok(checked)
+        }
+        DelegationMode::Formal { contract, .. } => {
+            result.phase = Some("formal".into());
+            let _ = atomic_write(&directory.join("result.json"), &result.to_json());
+            let check = &contract.checks[check_index];
+            Ok(checks::run_formal_with_phase(
+                &context,
+                check,
+                check_index,
+                |phase| {
+                    result.phase = Some(phase.to_string());
+                    let _ = atomic_write(&directory.join("result.json"), &result.to_json());
+                },
+            ))
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn compact_diagnostic_summary(text: &str) -> String {
+    let mut out = String::new();
+    for (idx, word) in text.split_whitespace().enumerate() {
+        if idx > 0 {
+            if out.len() + 1 >= 240 {
+                break;
+            }
+            out.push(' ');
+        }
+        let remaining = 240usize.saturating_sub(out.len());
+        if remaining == 0 {
+            break;
+        }
+        for ch in word.chars() {
+            if out.len() + ch.len_utf8() > 240 {
+                return out;
+            }
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn extract_attempt_counterexamples(result: &DelegationResult) -> Vec<CounterexampleV1> {
+    let mut out = Vec::new();
+    for check in &result.checks {
+        if check.outcome == CheckingOutcome::Passed {
+            continue;
+        }
+        if !check.counterexamples.is_empty() {
+            out.extend(check.counterexamples.iter().cloned());
+        } else {
+            out.push(CounterexampleV1::CodeExample {
+                check_id: check.id.clone(),
+                target: check.id.clone(),
+                case_id: None,
+                summary: compact_diagnostic_summary(&check.reason),
+                scope: check.scope.unwrap_or(ClaimScope::Code),
+                replay: ReplayStatus::Confirmed,
+                evidence_digest: SpecDigest::of_spec(&check.reason).to_hex(),
+            });
+        }
+    }
+    out
+}
+
+fn build_repair_feedback(
+    next_attempt: u32,
+    max_attempts: u32,
+    previous_attempt: u32,
+    retry_reason: RepairRetryReason,
+    confirmed_witnesses: &BTreeSet<String>,
+    diagnostics: &[(u32, CounterexampleV1)],
+) -> serde_json::Value {
+    let entries: Vec<serde_json::Value> = diagnostics
+        .iter()
+        .map(|(slot, ce)| {
+            serde_json::json!({
+                "ref": slot,
+                "check_id": ce.check_id(),
+                "counterexample": ce,
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "attempt": next_attempt,
+        "max_attempts": max_attempts,
+        "previous_attempt": previous_attempt,
+        "retry_reason": retry_reason,
+        "witness_check_ids": confirmed_witnesses,
+        "diagnostics": entries,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute(
     request: &DelegationRequest,
     task: &TaskId,
+    plan_version: &PlanVersion,
     candidate_reference: &str,
     options: &DelegateOptions,
     repo: &Path,
@@ -376,6 +571,7 @@ fn execute(
     deadline: &Deadline,
     result: &mut DelegationResult,
     worker_timed_out: &mut bool,
+    repair_state_out: &mut Option<RepairState>,
 ) -> Result<(), String> {
     let mut frozen = BTreeMap::new();
     let formal_projects: Vec<_> = match &request.mode {
@@ -407,6 +603,7 @@ fn execute(
         _ => BTreeSet::new(),
     };
     let mut baseline_cases: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut base_commit: Option<CommitOid> = None;
     let cwd = if let Some((base_ref, _, _)) = request.mode.workspace() {
         let base = git::read_ref(repo, &format!("{base_ref}^{{commit}}"))
             .map_err(ge)?
@@ -436,6 +633,7 @@ fn execute(
         git::update_ref_cas(repo, candidate_reference, &base, None).map_err(ge)?;
         result.candidate_commit = Some(base.as_str().into());
         atomic_write(&directory.join("result.json"), &result.to_json())?;
+        base_commit = Some(base);
         worktree
     } else {
         repo.to_path_buf()
@@ -446,17 +644,11 @@ fn execute(
         ..
     } = &request.mode
     {
-        let base = CommitOid::parse(
-            result
-                .base_commit
-                .as_deref()
-                .ok_or("missing base identity")?,
-        )
-        .map_err(|e| e.to_string())?;
+        let base = base_commit.as_ref().ok_or("missing base identity")?;
         let path = repo
             .join(".verity/checker-worktrees")
             .join(format!("{}-baseline", task.as_str()));
-        create_delegation_worktree(repo, &path, task, &base)?;
+        create_delegation_worktree(repo, &path, task, base)?;
         let baseline = CheckerTree {
             repo: repo.to_path_buf(),
             path,
@@ -476,7 +668,7 @@ fn execute(
                     &options.cancelled,
                 )?;
                 let paths = checks::baseline_cargo_targets(&context, check)?;
-                checks::freeze_cargo_targets(repo, &base, check, &paths, write_scope, &mut frozen)?;
+                checks::freeze_cargo_targets(repo, base, check, &paths, write_scope, &mut frozen)?;
                 paths
             } else {
                 vec![]
@@ -501,7 +693,7 @@ fn execute(
                 )?;
                 let discovery = checks::run_test(&context, &single, number);
                 deadline.remaining(&options.cancelled)?;
-                verify_checker_checkout(&baseline.path, &base)?;
+                verify_checker_checkout(&baseline.path, base)?;
                 number += 1;
                 if discovery.case_ids.is_empty()
                     || discovery.unavailable
@@ -564,249 +756,556 @@ fn execute(
         cfg.args
             .extend(["--tools".into(), "read,grep,find,ls".into()]);
     }
-    cfg.timeout = deadline.remaining(&options.cancelled)?;
     cfg.max_tool_calls = request.execution.max_tool_calls;
-    let prompt = if matches!(request.mode, DelegationMode::Audit) {
-        format!("Read-only audit. Repository {}. No worktree was created. Do not modify files or Git state. Only inspect and report.\n\n{}", repo.display(), request.goal)
+
+    let checked_mode = matches!(
+        request.mode,
+        DelegationMode::Tested { .. } | DelegationMode::Formal { .. }
+    );
+    let max_attempts = if checked_mode {
+        options.max_repair_attempts.max(1)
     } else {
-        let warning = if let DelegationMode::Unchecked {
-            exception_reason, ..
-        } = &request.mode
-        {
-            format!("WARNING: unchecked work is discouraged. Stop and use a checked mode unless supported testing/formal paths genuinely cannot apply. Exception supplied by the main agent: {exception_reason}\n")
+        1
+    };
+    let total_budget_ms = request.execution.timeout_secs.saturating_mul(1_000);
+    let reserve_ms = if checked_mode && max_attempts > 1 {
+        options.final_check_reserve_secs.saturating_mul(1_000)
+    } else {
+        0
+    };
+    let repair_plan = RepairPlan {
+        initial_budget: total_budget_ms,
+        final_check_reserve: reserve_ms,
+        max_attempts,
+        min_retry_budget: if checked_mode && max_attempts > 1 {
+            1_000
         } else {
-            String::new()
-        };
-        format!("{warning}Assigned worktree: {}\nWork and commit ONLY in this exact worktree. Do not create another worktree. Do not edit shared Git/controller metadata. Dedicated edit/write tools are restricted to this tree; native shell commands remain cooperative. The fixed main-owned request follows. Do not weaken baseline tests, configuration or formal artifacts. Commit all intended files. Your FINAL answer must be a JSON object {{\"candidate_commit\":\"<full HEAD SHA>\",\"summary\":\"what changed\"}}. The controller independently checks the committed candidate; never report a checker verdict.\n\n{}\n\n{}", cwd.display(), request.to_json(), request.goal)
-    };
-    result.phase = Some("worker".into());
-    atomic_write(&directory.join("result.json"), &result.to_json())?;
-    let worker_started = Instant::now();
-    let transcript_path = directory.join("transcript.json");
-    let mut transcript_builder = TranscriptBuilder::new(task.as_str(), &prompt);
-    let _ = atomic_write(&transcript_path, &transcript_builder.render(0.0));
-    let mut last_transcript_flush = Instant::now();
-    let worker_outcome = run_selected_pi_prompt_with_listener(
-        &cfg,
-        &request.execution,
-        &environment,
-        &prompt,
-        &options.cancelled,
-        &directory.join("worker"),
-        |line| {
-            let milestone = transcript_builder.push_line(line);
-            if milestone || last_transcript_flush.elapsed() >= Duration::from_millis(250) {
-                let _ = atomic_write(
-                    &transcript_path,
-                    &transcript_builder.render(worker_started.elapsed().as_secs_f64()),
-                );
-                last_transcript_flush = Instant::now();
-            }
+            0
         },
-    );
-    let worked_duration_secs = worker_started.elapsed().as_secs_f64();
-    let _ = atomic_write(
-        &transcript_path,
-        &transcript_builder.render(worked_duration_secs),
-    );
-    let worker = worker_outcome.map_err(|error| {
-        result.tool_calls = error.tool_calls();
-        match error {
-            PiRpcError::Timeout { .. } => {
-                *worker_timed_out = true;
-                result.failure_kind = Some(FailureKind::Timeout);
-                "worker timed out".to_string()
-            }
-            PiRpcError::InactivityTimeout { .. } => {
-                *worker_timed_out = true;
-                result.failure_kind = Some(FailureKind::Timeout);
-                "worker timed out due to inactivity".to_string()
-            }
-            PiRpcError::ToolCallBudgetExceeded { .. } => {
-                result.failure_kind = Some(FailureKind::BudgetExceeded);
-                error.to_string()
-            }
-            PiRpcError::Protocol { ref message, .. }
-                if verity_core::pi_wire::is_upstream_unavailable_error(message) =>
-            {
-                result.failure_kind = Some(FailureKind::UpstreamUnavailable);
-                error.to_string()
-            }
-            other => {
-                result.failure_kind = Some(FailureKind::WorkerError);
-                other.to_string()
-            }
-        }
-    })?;
-    result.tool_calls = worker.tool_calls;
-    result.summary = worker.final_text.clone();
-    deadline.remaining(&options.cancelled)?;
-    if !worker.settled {
-        return Err(
-            match bounded_redacted_stderr_tail(&directory.join("worker.stderr")) {
-                Some(tail) => format!("worker did not settle (stderr: {tail})"),
-                None => "worker did not settle".into(),
-            },
-        );
-    }
-    if matches!(request.mode, DelegationMode::Audit) {
-        result.reason = "audit completed without a worker worktree or checking operation".into();
-        return Ok(());
-    }
-    let submission: serde_json::Value = serde_json::from_str(worker.final_text.trim())
-        .map_err(|e| format!("missing or malformed structured candidate submission: {e}"))?;
-    result.summary = submission["summary"]
-        .as_str()
-        .filter(|summary| !summary.trim().is_empty())
-        .ok_or("submission requires a readable summary")?
-        .into();
-    let declared = CommitOid::parse(
-        submission["candidate_commit"]
-            .as_str()
-            .ok_or("submission requires candidate_commit")?,
-    )
-    .map_err(|e| e.to_string())?;
-    let head = git::read_ref(&cwd, "HEAD^{commit}")
-        .map_err(ge)?
-        .ok_or("missing worker HEAD")?;
-    if declared != head {
-        return Err("submitted candidate does not match stopped worker HEAD".into());
-    }
-    let base = CommitOid::parse(
-        result
-            .base_commit
-            .as_deref()
-            .ok_or("missing base identity")?,
-    )
-    .map_err(|e| e.to_string())?;
-    if head == base {
-        return Err("worker did not commit a candidate".into());
-    }
-    clean_candidate(&cwd)?;
-    if !git::is_ancestor(repo, &base, &head).map_err(ge)? {
-        return Err("candidate is not descended from the assigned base".into());
-    }
-    git::update_ref_cas(repo, candidate_reference, &head, Some(&base)).map_err(ge)?;
-    result.candidate_commit = Some(head.as_str().into());
-    atomic_write(&directory.join("result.json"), &result.to_json())?;
-    let changed = git::changed_paths(repo, &base, &head).map_err(ge)?;
-    let (_, scope, forbidden) = request.mode.workspace().ok_or("missing write scope")?;
-    let paths = |values: &[String]| {
-        values
-            .iter()
-            .map(|p| RelPath::parse(p).map_err(|e| e.to_string()))
-            .collect::<Result<Vec<_>, _>>()
     };
-    check_scope(&changed, &paths(scope)?, &paths(forbidden)?).map_err(|e| e.to_string())?;
-    checks::validate_baseline(repo, &head, &frozen)?;
-    if let DelegationMode::Tested { checks, .. } = &request.mode {
-        checks::validate_added_runner_configs(repo, &base, &head, checks)?;
-    } else if !formal_projects.is_empty() {
-        checks::validate_added_configs(repo, &base, &head, &formal_projects, &authoritative)?;
-    }
-    if matches!(request.mode, DelegationMode::Unchecked { .. }) {
-        result.reason =
-            "unchecked candidate retained; no tests or formal obligations were run".into();
-        return Ok(());
-    }
-    result.phase = Some("checking".into());
-    let _ = atomic_write(&directory.join("result.json"), &result.to_json());
-    let checker_path = repo.join(".verity/checker-worktrees").join(task.as_str());
-    create_delegation_worktree(repo, &checker_path, task, &head)?;
-    let checker = CheckerTree {
-        repo: repo.to_path_buf(),
-        path: checker_path,
-    };
-    verify_checker_checkout(&checker.path, &head)?;
-    if let DelegationMode::Formal { contract, .. } = &request.mode {
-        checks::validate_formal_artifacts(&checker.path, &contract.checks)?;
-    }
-    let record = |result: &mut DelegationResult, mut checked: CheckResult| -> Result<(), String> {
-        let verified = with_cleanup_git(|| verify_checker_checkout(&checker.path, &head));
-        if let Err(reason) = &verified {
-            checked.outcome = CheckingOutcome::Failed;
-            checked.reason.clone_from(reason);
-        }
-        let check_reason = checked.reason.clone();
-        result.checks.push(checked);
-        verified?;
-        if let Err(err) = deadline.remaining(&options.cancelled) {
-            if !result.checks.iter().any(|check| check.unavailable) {
-                result.checked_commit = Some(head.as_str().into());
-            }
-            if err.contains("wall-clock timeout") && check_reason.contains("wall-clock timeout") {
-                return Err(check_reason);
-            }
+    let mut repair_state = RepairState::new(repair_plan);
+    let mut seen_failed_trees: BTreeSet<String> = BTreeSet::new();
+    let mut confirmed_witnesses: BTreeSet<String> = BTreeSet::new();
+    let mut repair_feedback: Option<serde_json::Value> = None;
+    let mut current_ref_commit = base_commit.clone();
+    let mut total_tool_calls: usize = 0;
+
+    for attempt_index in 1..=max_attempts {
+        if let Err(err) = sync_live_cancel(directory, deadline, &options.cancelled) {
+            let outcome = if deadline.abort_signal(&options.cancelled) == AbortSignal::Cancelled {
+                AttemptOutcome::Cancelled
+            } else {
+                AttemptOutcome::TimedOut
+            };
+            let (next_state, _) = reduce_repair_step(
+                repair_plan,
+                repair_state,
+                RepairStepInput {
+                    outcome,
+                    attempt_cost: 0,
+                    duplicate_candidate: false,
+                },
+            );
+            *repair_state_out = Some(next_state);
             return Err(err);
         }
-        Ok(())
-    };
-    match &request.mode {
-        DelegationMode::Tested { checks, .. } => {
-            for (index, check) in checks.iter().enumerate() {
-                let context =
-                    check_context(repo, &checker.path, directory, deadline, &options.cancelled)?;
-                let mut checked = checks::run_test(&context, check, index);
-                if let Some(required) = baseline_cases.get(&check.id) {
-                    if let Some(missing) = required
-                        .iter()
-                        .find(|identity| !checked.case_ids.contains(identity))
-                    {
-                        checked.outcome = CheckingOutcome::Failed;
-                        checked.reason =
-                            format!("required baseline test case did not execute: {missing}");
-                    }
+
+        let attempt_started = Instant::now();
+        if attempt_index > 1 {
+            result.checks.clear();
+            result.checked_commit = None;
+            result.failure_kind = None;
+        }
+
+        let remaining = deadline.remaining(&options.cancelled)?;
+        let reserve = Duration::from_millis(repair_plan.effective_reserve());
+        cfg.timeout = if checked_mode && max_attempts > 1 && remaining > reserve {
+            remaining.saturating_sub(reserve)
+        } else {
+            remaining
+        };
+
+        let prompt = build_worker_prompt(request, repo, &cwd, repair_feedback.as_ref())?;
+        result.phase = Some("worker".into());
+        atomic_write(&directory.join("result.json"), &result.to_json())?;
+        let worker_started = Instant::now();
+        let transcript_path = directory.join("transcript.json");
+        let mut transcript_builder = TranscriptBuilder::new(task.as_str(), &prompt);
+        let _ = atomic_write(&transcript_path, &transcript_builder.render(0.0));
+        let mut last_transcript_flush = Instant::now();
+        let worker_outcome = run_selected_pi_prompt_with_listener(
+            &cfg,
+            &request.execution,
+            &environment,
+            &prompt,
+            &options.cancelled,
+            &directory.join("worker"),
+            |line| {
+                let milestone = transcript_builder.push_line(line);
+                if milestone || last_transcript_flush.elapsed() >= Duration::from_millis(250) {
+                    let _ = atomic_write(
+                        &transcript_path,
+                        &transcript_builder.render(worker_started.elapsed().as_secs_f64()),
+                    );
+                    last_transcript_flush = Instant::now();
                 }
-                record(result, checked)?;
-            }
+            },
+        );
+        let worked_duration_secs = worker_started.elapsed().as_secs_f64();
+        let _ = atomic_write(
+            &transcript_path,
+            &transcript_builder.render(worked_duration_secs),
+        );
+        let worker = worker_outcome.map_err(|error| {
+            total_tool_calls = total_tool_calls.saturating_add(error.tool_calls());
+            result.tool_calls = total_tool_calls;
+            let err_msg = match error {
+                PiRpcError::Timeout { .. } => {
+                    *worker_timed_out = true;
+                    result.failure_kind = Some(FailureKind::Timeout);
+                    "worker timed out".to_string()
+                }
+                PiRpcError::InactivityTimeout { .. } => {
+                    *worker_timed_out = true;
+                    result.failure_kind = Some(FailureKind::Timeout);
+                    "worker timed out due to inactivity".to_string()
+                }
+                PiRpcError::ToolCallBudgetExceeded { .. } => {
+                    result.failure_kind = Some(FailureKind::BudgetExceeded);
+                    error.to_string()
+                }
+                PiRpcError::Protocol { ref message, .. }
+                    if verity_core::pi_wire::is_upstream_unavailable_error(message) =>
+                {
+                    result.failure_kind = Some(FailureKind::UpstreamUnavailable);
+                    error.to_string()
+                }
+                other => {
+                    result.failure_kind = Some(FailureKind::WorkerError);
+                    other.to_string()
+                }
+            };
+            let attempt_cost = attempt_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+            let step_outcome = match deadline.abort_signal(&options.cancelled) {
+                AbortSignal::Cancelled => AttemptOutcome::Cancelled,
+                AbortSignal::TimedOut => AttemptOutcome::TimedOut,
+                AbortSignal::None if *worker_timed_out => AttemptOutcome::TimedOut,
+                AbortSignal::None => AttemptOutcome::InfrastructureBlocked,
+            };
+            let (next_state, _) = reduce_repair_step(
+                repair_plan,
+                repair_state,
+                RepairStepInput {
+                    outcome: step_outcome,
+                    attempt_cost,
+                    duplicate_candidate: false,
+                },
+            );
+            *repair_state_out = Some(next_state);
+            err_msg
+        })?;
+        total_tool_calls = total_tool_calls.saturating_add(worker.tool_calls);
+        result.tool_calls = total_tool_calls;
+        result.summary = worker.final_text.clone();
+        sync_live_cancel(directory, deadline, &options.cancelled)?;
+        if !worker.settled {
+            return Err(
+                match bounded_redacted_stderr_tail(&directory.join("worker.stderr")) {
+                    Some(tail) => format!("worker did not settle (stderr: {tail})"),
+                    None => "worker did not settle".into(),
+                },
+            );
         }
-        DelegationMode::Formal { contract, .. } => {
-            result.phase = Some("formal".into());
-            let _ = atomic_write(&directory.join("result.json"), &result.to_json());
-            for (index, check) in contract.checks.iter().enumerate() {
-                let context =
-                    check_context(repo, &checker.path, directory, deadline, &options.cancelled)?;
-                let checked = checks::run_formal_with_phase(&context, check, index, |phase| {
-                    result.phase = Some(phase.to_string());
-                    let _ = atomic_write(&directory.join("result.json"), &result.to_json());
-                });
-                record(result, checked)?;
-            }
+        if matches!(request.mode, DelegationMode::Audit) {
+            result.reason = "audit completed without a worker worktree or checking operation".into();
+            return Ok(());
         }
-        _ => unreachable!(),
-    }
-    if git::read_ref(&cwd, "HEAD").map_err(ge)?.as_ref() != Some(&head)
-        || git::read_ref(repo, candidate_reference)
+        let submission: serde_json::Value = serde_json::from_str(worker.final_text.trim())
+            .map_err(|e| format!("missing or malformed structured candidate submission: {e}"))?;
+        result.summary = submission["summary"]
+            .as_str()
+            .filter(|summary| !summary.trim().is_empty())
+            .ok_or("submission requires a readable summary")?
+            .into();
+        let declared = CommitOid::parse(
+            submission["candidate_commit"]
+                .as_str()
+                .ok_or("submission requires candidate_commit")?,
+        )
+        .map_err(|e| e.to_string())?;
+        let head = git::read_ref(&cwd, "HEAD^{commit}")
             .map_err(ge)?
-            .as_ref()
-            != Some(&head)
-    {
-        return Err("candidate identity changed during checking".into());
-    }
-    clean_candidate(&cwd)?;
-    if !result.checks.iter().any(|check| check.unavailable) {
-        result.checked_commit = Some(head.as_str().into());
-    }
-    deadline.remaining(&options.cancelled)?;
-    if !result.checks.is_empty()
-        && result
+            .ok_or("missing worker HEAD")?;
+        if declared != head {
+            return Err("submitted candidate does not match stopped worker HEAD".into());
+        }
+        let base = base_commit.as_ref().ok_or("missing base identity")?;
+        if head == *base {
+            return Err("worker did not commit a candidate".into());
+        }
+        clean_candidate(&cwd)?;
+        if !git::is_ancestor(repo, base, &head).map_err(ge)? {
+            return Err("candidate is not descended from the assigned base".into());
+        }
+        if current_ref_commit.as_ref() != Some(&head) {
+            let expected_old = current_ref_commit.as_ref().ok_or("missing candidate ref")?;
+            git::update_ref_cas(repo, candidate_reference, &head, Some(expected_old))
+                .map_err(ge)?;
+            current_ref_commit = Some(head.clone());
+        }
+        result.candidate_commit = Some(head.as_str().into());
+        atomic_write(&directory.join("result.json"), &result.to_json())?;
+        let changed = git::changed_paths(repo, base, &head).map_err(ge)?;
+        let (_, scope, forbidden) = request.mode.workspace().ok_or("missing write scope")?;
+        let paths = |values: &[String]| {
+            values
+                .iter()
+                .map(|p| RelPath::parse(p).map_err(|e| e.to_string()))
+                .collect::<Result<Vec<_>, _>>()
+        };
+        check_scope(&changed, &paths(scope)?, &paths(forbidden)?).map_err(|e| e.to_string())?;
+        checks::validate_baseline(repo, &head, &frozen)?;
+        if let DelegationMode::Tested { checks, .. } = &request.mode {
+            checks::validate_added_runner_configs(repo, base, &head, checks)?;
+        } else if !formal_projects.is_empty() {
+            checks::validate_added_configs(repo, base, &head, &formal_projects, &authoritative)?;
+        }
+        if matches!(request.mode, DelegationMode::Unchecked { .. }) {
+            result.reason =
+                "unchecked candidate retained; no tests or formal obligations were run".into();
+            return Ok(());
+        }
+
+        let candidate_tree = read_tree_oid(repo, &head)?;
+        if seen_failed_trees.contains(&candidate_tree) {
+            let attempt_cost = attempt_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+            let (next_state, decision) = reduce_repair_step(
+                repair_plan,
+                repair_state,
+                RepairStepInput {
+                    outcome: AttemptOutcome::FailedChecks {
+                        new_witnesses: 0,
+                        regressed_witnesses: 0,
+                    },
+                    attempt_cost,
+                    duplicate_candidate: true,
+                },
+            );
+            repair_state = next_state;
+            *repair_state_out = Some(repair_state);
+            let stop_reason = match decision {
+                RepairDecision::Terminate { reason } => reason,
+                _ => RepairStopReason::DuplicateCandidate,
+            };
+            result.failure_kind = Some(FailureKind::ControllerRejected);
+            result.reason = format!(
+                "duplicate failed candidate tree {candidate_tree} rejected by repair loop"
+            );
+            if max_attempts > 1 {
+                let _ = record_private_repair_attempt(
+                    repo,
+                    plan_version,
+                    request,
+                    result,
+                    attempt_index,
+                    None,
+                    Some(stop_reason),
+                );
+            }
+            return Err(result.reason.clone());
+        }
+
+        result.phase = Some("checking".into());
+        let _ = atomic_write(&directory.join("result.json"), &result.to_json());
+        let evidence_dir = if attempt_index == 1 {
+            directory.to_path_buf()
+        } else {
+            let attempt_dir = directory.join(format!("repair-attempt-{attempt_index}"));
+            private_directory(&attempt_dir)?;
+            attempt_dir
+        };
+        let checker_path = repo.join(".verity/checker-worktrees").join(task.as_str());
+        create_delegation_worktree(repo, &checker_path, task, &head)?;
+        let checker = CheckerTree {
+            repo: repo.to_path_buf(),
+            path: checker_path,
+        };
+        verify_checker_checkout(&checker.path, &head)?;
+        if let DelegationMode::Formal { contract, .. } = &request.mode {
+            checks::validate_formal_artifacts(&checker.path, &contract.checks)?;
+        }
+
+        let record = |result: &mut DelegationResult, mut checked: CheckResult| -> Result<(), String> {
+            let verified = with_cleanup_git(|| verify_checker_checkout(&checker.path, &head));
+            if let Err(reason) = &verified {
+                checked.outcome = CheckingOutcome::Failed;
+                checked.reason.clone_from(reason);
+            }
+            let check_reason = checked.reason.clone();
+            result.checks.push(checked);
+            verified?;
+            if let Err(err) = sync_live_cancel(directory, deadline, &options.cancelled) {
+                if !result.checks.iter().any(|check| check.unavailable) {
+                    result.checked_commit = Some(head.as_str().into());
+                }
+                if err.contains("wall-clock timeout") && check_reason.contains("wall-clock timeout") {
+                    return Err(check_reason);
+                }
+                return Err(err);
+            }
+            Ok(())
+        };
+
+        let planned_ids: Vec<String> = planned_check_ids(&request.mode)
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let witness_indices: Vec<usize> = planned_ids
+            .iter()
+            .enumerate()
+            .filter(|(_, id)| confirmed_witnesses.contains(id.as_str()))
+            .map(|(idx, _)| idx)
+            .collect();
+        let remaining_indices: Vec<usize> = planned_ids
+            .iter()
+            .enumerate()
+            .filter(|(_, id)| !confirmed_witnesses.contains(id.as_str()))
+            .map(|(idx, _)| idx)
+            .collect();
+
+        // Phase A: Replay accumulated confirmed witnesses W before running the full frozen gate.
+        let mut regressed_witnesses: u32 = 0;
+        let mut witness_regressed = false;
+        for check_index in witness_indices {
+            sync_live_cancel(directory, deadline, &options.cancelled)?;
+            let checked = run_planned_check(
+                request,
+                &baseline_cases,
+                repo,
+                &checker.path,
+                &evidence_dir,
+                directory,
+                deadline,
+                &options.cancelled,
+                check_index,
+                result,
+            )?;
+            let failed = checked.outcome != CheckingOutcome::Passed;
+            let unavailable = checked.unavailable;
+            record(result, checked)?;
+            if unavailable {
+                witness_regressed = true;
+                break;
+            }
+            if failed {
+                regressed_witnesses = regressed_witnesses.saturating_add(1);
+                witness_regressed = true;
+                break;
+            }
+        }
+
+        // Phase B: Run remaining frozen gate checks only if all confirmed witnesses passed.
+        if !witness_regressed {
+            for check_index in remaining_indices {
+                sync_live_cancel(directory, deadline, &options.cancelled)?;
+                let checked = run_planned_check(
+                    request,
+                    &baseline_cases,
+                    repo,
+                    &checker.path,
+                    &evidence_dir,
+                    directory,
+                    deadline,
+                    &options.cancelled,
+                    check_index,
+                    result,
+                )?;
+                record(result, checked)?;
+            }
+        }
+
+        drop(checker);
+
+        if git::read_ref(&cwd, "HEAD").map_err(ge)?.as_ref() != Some(&head)
+            || git::read_ref(repo, candidate_reference)
+                .map_err(ge)?
+                .as_ref()
+                != Some(&head)
+        {
+            return Err("candidate identity changed during checking".into());
+        }
+        clean_candidate(&cwd)?;
+        if !witness_regressed && !result.checks.iter().any(|check| check.unavailable) {
+            result.checked_commit = Some(head.as_str().into());
+        }
+        sync_live_cancel(directory, deadline, &options.cancelled)?;
+
+        let attempt_cost = attempt_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        let any_unavailable = result.checks.iter().any(|check| check.unavailable);
+
+        if any_unavailable {
+            result.reason = result
+                .checks
+                .iter()
+                .filter(|check| check.outcome != CheckingOutcome::Passed)
+                .map(|check| format!("{}: {}", check.id, check.reason))
+                .collect::<Vec<_>>()
+                .join("; ");
+            let (next_state, _) = reduce_repair_step(
+                repair_plan,
+                repair_state,
+                RepairStepInput {
+                    outcome: AttemptOutcome::InfrastructureBlocked,
+                    attempt_cost,
+                    duplicate_candidate: false,
+                },
+            );
+            repair_state = next_state;
+            *repair_state_out = Some(repair_state);
+            if max_attempts > 1 {
+                let _ = record_private_repair_attempt(
+                    repo,
+                    plan_version,
+                    request,
+                    result,
+                    attempt_index,
+                    None,
+                    Some(RepairStopReason::InfrastructureBlocked),
+                );
+            }
+            return Ok(());
+        }
+
+        let observed: Vec<ObligationOutcome<&str>> = result
             .checks
             .iter()
-            .all(|check| check.outcome == CheckingOutcome::Passed)
-    {
-        result.reason = "every required check passed on the exact candidate commit".into();
-    } else {
-        result.reason = result
-            .checks
-            .iter()
-            .filter(|check| check.outcome != CheckingOutcome::Passed)
-            .map(|check| format!("{}: {}", check.id, check.reason))
-            .collect::<Vec<_>>()
-            .join("; ");
+            .map(|check| ObligationOutcome {
+                id: check.id.as_str(),
+                outcome: check.outcome,
+            })
+            .collect();
+        let planned_refs: Vec<&str> = planned_ids.iter().map(String::as_str).collect();
+        let all_passed = !witness_regressed
+            && !result.checks.is_empty()
+            && result
+                .checks
+                .iter()
+                .all(|check| check.outcome == CheckingOutcome::Passed);
+        let eligible = all_passed
+            && is_eligible_for_consumption(&ConsumptionEligibilityInput {
+                mode: request.mode.mode_kind(),
+                abort: deadline.abort_signal(&options.cancelled),
+                lifecycle: Lifecycle::Completed,
+                checking: CheckingOutcome::Passed,
+                candidate_oid: result.candidate_commit.as_ref(),
+                checked_oid: result.checked_commit.as_ref(),
+                planned_obligations: &planned_refs,
+                observed_obligations: &observed,
+            });
+
+        if eligible {
+            let (next_state, decision) = reduce_repair_step(
+                repair_plan,
+                repair_state,
+                RepairStepInput {
+                    outcome: AttemptOutcome::Passed,
+                    attempt_cost,
+                    duplicate_candidate: false,
+                },
+            );
+            repair_state = next_state;
+            *repair_state_out = Some(repair_state);
+            if decision == RepairDecision::Publish {
+                result.reason = "every required check passed on the exact candidate commit".into();
+                return Ok(());
+            }
+            return Err("repair controller declined publication of eligible candidate".into());
+        }
+
+        seen_failed_trees.insert(candidate_tree);
+        let mut new_witnesses: u32 = 0;
+        for check in &result.checks {
+            if check.outcome != CheckingOutcome::Passed && confirmed_witnesses.insert(check.id.clone())
+            {
+                new_witnesses = new_witnesses.saturating_add(1);
+            }
+        }
+        result.reason = if witness_regressed {
+            let summary = result
+                .checks
+                .iter()
+                .filter(|check| check.outcome != CheckingOutcome::Passed)
+                .map(|check| format!("{}: {}", check.id, check.reason))
+                .collect::<Vec<_>>()
+                .join("; ");
+            format!("witness regression: {summary}")
+        } else {
+            result
+                .checks
+                .iter()
+                .filter(|check| check.outcome != CheckingOutcome::Passed)
+                .map(|check| format!("{}: {}", check.id, check.reason))
+                .collect::<Vec<_>>()
+                .join("; ")
+        };
+
+        let (next_state, decision) = reduce_repair_step(
+            repair_plan,
+            repair_state,
+            RepairStepInput {
+                outcome: AttemptOutcome::FailedChecks {
+                    new_witnesses,
+                    regressed_witnesses,
+                },
+                attempt_cost,
+                duplicate_candidate: false,
+            },
+        );
+        repair_state = next_state;
+        *repair_state_out = Some(repair_state);
+
+        match decision {
+            RepairDecision::RetryPrivate { reason, .. } => {
+                let diagnostics = record_private_repair_attempt(
+                    repo,
+                    plan_version,
+                    request,
+                    result,
+                    attempt_index,
+                    Some(reason),
+                    None,
+                )?;
+                repair_feedback = Some(build_repair_feedback(
+                    attempt_index + 1,
+                    max_attempts,
+                    attempt_index,
+                    reason,
+                    &confirmed_witnesses,
+                    &diagnostics,
+                ));
+            }
+            RepairDecision::Terminate { reason: stop_reason } => {
+                if max_attempts > 1 {
+                    let _ = record_private_repair_attempt(
+                        repo,
+                        plan_version,
+                        request,
+                        result,
+                        attempt_index,
+                        None,
+                        Some(stop_reason),
+                    );
+                }
+                return Ok(());
+            }
+            RepairDecision::Publish => {
+                return Err("repair reducer unexpectedly authorized publication on failure".into());
+            }
+        }
     }
+
     Ok(())
 }
-
 fn register_delegation_plan(
     repo: &Path,
     task: &TaskId,
@@ -829,11 +1328,182 @@ fn register_delegation_plan(
         .map_err(|e| e.to_string())
 }
 
+fn record_private_repair_attempt(
+    repo: &Path,
+    plan: &PlanVersion,
+    request: &DelegationRequest,
+    result: &DelegationResult,
+    attempt_index: u32,
+    retry_reason: Option<RepairRetryReason>,
+    stop_reason: Option<RepairStopReason>,
+) -> Result<Vec<(u32, CounterexampleV1)>, String> {
+    let mut store = VerificationStore::open_for_repo(repo).map_err(|e| e.to_string())?;
+    let private_job_id = format!("{}:repair:{}", result.task_id, attempt_index);
+    let has_cargo_check = matches!(
+        &request.mode,
+        DelegationMode::Tested { checks, .. }
+            if checks.iter().any(|check| check.adapter == TestAdapter::Cargo)
+    );
+    let target_isolation = if has_cargo_check {
+        checks::CARGO_TARGET_ISOLATION_MODE
+    } else {
+        "not_applicable"
+    };
+    let check_versions: Vec<serde_json::Value> = result
+        .checks
+        .iter()
+        .map(|check| {
+            serde_json::json!({
+                "id": check.id,
+                "outcome": check.outcome,
+                "version": check.version,
+            })
+        })
+        .collect();
+    let derivation_payload = serde_json::json!({
+        "schema_version": SCHEMA_VERSION,
+        "attempt": attempt_index,
+        "mode": result.mode,
+        "target_isolation": target_isolation,
+        "base_commit": result.base_commit,
+        "candidate_commit": result.candidate_commit,
+        "checked_commit": result.checked_commit,
+        "checks": check_versions,
+    });
+    let derivation_digest = store
+        .put_derivation(&derivation_payload)
+        .map_err(|e| e.to_string())?;
+
+    let mut edges = vec![
+        EdgeSpec {
+            child: EdgeEndpoint::Primary,
+            parent: plan.plan_digest,
+            kind: EdgeKind::DerivesFrom,
+        },
+        EdgeSpec {
+            child: EdgeEndpoint::Primary,
+            parent: derivation_digest.as_spec_digest(),
+            kind: EdgeKind::DerivesFrom,
+        },
+    ];
+
+    for check in &result.checks {
+        let check_dto = ConsumerCheckDto::from(check);
+        let evidence_payload = serde_json::json!({
+            "schema_version": SCHEMA_VERSION,
+            "attempt": attempt_index,
+            "check": check_dto,
+            "evidence_artifact_count": check.evidence.len(),
+        });
+        let ev_digest = store
+            .put_object(ObjectKind::Evidence, &evidence_payload)
+            .map_err(|e| e.to_string())?;
+        edges.push(EdgeSpec {
+            child: EdgeEndpoint::Primary,
+            parent: ev_digest,
+            kind: EdgeKind::Evidence,
+        });
+    }
+
+    let counterexamples = extract_attempt_counterexamples(result);
+    let mut diagnostic_entries = Vec::with_capacity(counterexamples.len());
+    let mut diagnostic_refs = Vec::with_capacity(counterexamples.len());
+    let mut bound_diagnostics = Vec::with_capacity(counterexamples.len());
+    for (idx, ce) in counterexamples.into_iter().enumerate() {
+        let slot = u32::try_from(idx + 1).map_err(|_| "diagnostic slot overflow".to_string())?;
+        let ce_payload = serde_json::to_value(&ce).map_err(|e| e.to_string())?;
+        let ce_digest = store
+            .put_object(ObjectKind::Counterexample, &ce_payload)
+            .map_err(|e| e.to_string())?;
+        edges.push(EdgeSpec {
+            child: EdgeEndpoint::Primary,
+            parent: ce_digest,
+            kind: EdgeKind::Evidence,
+        });
+        diagnostic_refs.push(serde_json::json!({
+            "ref": slot,
+            "check_id": ce.check_id(),
+        }));
+        diagnostic_entries.push((slot, ce.check_id().to_string(), ce_payload));
+        bound_diagnostics.push((slot, ce));
+    }
+
+    let attempt_payload = serde_json::json!({
+        "schema_version": SCHEMA_VERSION,
+        "plan_id": plan.plan_id,
+        "plan_revision": plan.revision,
+        "attempt": attempt_index,
+        "candidate_commit": result.candidate_commit,
+        "checked_commit": result.checked_commit,
+        "checks": result.checks.iter().map(ConsumerCheckDto::from).collect::<Vec<_>>(),
+        "retry_reason": retry_reason,
+        "stop_reason": stop_reason,
+        "diagnostic_refs": diagnostic_refs,
+    });
+
+    let attempt_pub = store
+        .publish(&PublishRequest {
+            job_id: private_job_id.clone(),
+            plan_id: plan.plan_id.clone(),
+            expected_plan_revision: plan.revision,
+            expected_plan_digest: Some(plan.plan_digest),
+            slot: 0,
+            primary_kind: ObjectKind::Action,
+            primary_payload: attempt_payload,
+            extra_objects: Vec::new(),
+            parent_bindings: Vec::new(),
+            edges,
+            event_kind: EventKind::Failed,
+            event_detail: serde_json::json!({
+                "role": "private_repair_attempt",
+                "attempt": attempt_index,
+                "retry_reason": retry_reason,
+                "stop_reason": stop_reason,
+            }),
+        })
+        .map_err(|e| e.to_string())?;
+
+    for (slot, check_id, ce_payload) in diagnostic_entries {
+        store
+            .publish(&PublishRequest {
+                job_id: private_job_id.clone(),
+                plan_id: plan.plan_id.clone(),
+                expected_plan_revision: plan.revision,
+                expected_plan_digest: Some(plan.plan_digest),
+                slot,
+                primary_kind: ObjectKind::Counterexample,
+                primary_payload: ce_payload,
+                extra_objects: Vec::new(),
+                parent_bindings: vec![ParentBindingRequirement {
+                    job_id: private_job_id.clone(),
+                    slot: 0,
+                    expected_digest: attempt_pub.primary_digest,
+                }],
+                edges: vec![EdgeSpec {
+                    child: EdgeEndpoint::Primary,
+                    parent: attempt_pub.primary_digest,
+                    kind: EdgeKind::DerivesFrom,
+                }],
+                event_kind: EventKind::Published,
+                event_detail: serde_json::json!({
+                    "role": "repair_diagnostic",
+                    "attempt": attempt_index,
+                    "check_id": check_id,
+                    "ref": slot,
+                }),
+            })
+            .map_err(|e| e.to_string())?;
+    }
+
+    Ok(bound_diagnostics)
+}
+
 fn publish_terminal_receipt(
     repo: &Path,
     plan: &PlanVersion,
     request: &DelegationRequest,
     result: &DelegationResult,
+    repair_state: Option<RepairState>,
 ) -> Result<(), String> {
     let mut store = VerificationStore::open_for_repo(repo).map_err(|e| e.to_string())?;
     let has_cargo_check = matches!(
@@ -963,6 +1633,8 @@ fn publish_terminal_receipt(
                 "lifecycle": result.lifecycle,
                 "checking": result.checking,
                 "target_isolation": target_isolation,
+                "repair_attempts": repair_state.map(|s| s.attempts_used),
+                "witness_count": repair_state.map(|s| s.witness_count),
             }),
         })
         .map_err(|e| e.to_string())?;
@@ -1126,7 +1798,7 @@ mod store_projection_tests {
             phase: None,
         };
 
-        publish_terminal_receipt(&root, &plan, &request, &result).unwrap();
+        publish_terminal_receipt(&root, &plan, &request, &result, None).unwrap();
 
         let store = VerificationStore::open_for_repo(&root).unwrap();
         let dto = resolve_consumer_receipt(&store, "slot-proj-task", 0)

@@ -195,6 +195,7 @@ fn options(scenario: &str) -> DelegateOptions {
             "unused-fixture-value".into(),
         )]),
         cancelled: Arc::new(AtomicBool::new(false)),
+        ..DelegateOptions::default()
     }
 }
 
@@ -1584,6 +1585,7 @@ for await (const line of createInterface({ input: process.stdin })) {
         ),
         provider_keys: BTreeMap::new(),
         cancelled: Arc::new(AtomicBool::new(false)),
+        ..DelegateOptions::default()
     };
 
     let result = delegate_with_options(request, opts).unwrap();
@@ -1681,4 +1683,570 @@ for await (const line of createInterface({ input: process.stdin })) {
 
     let events = store.events_for_job(task_id).unwrap();
     assert!(events.iter().any(|e| e.event_kind == EventKind::Tombstoned));
+}
+
+
+fn repair_worker_options(
+    script_path: &Path,
+    max_repair_attempts: u32,
+    final_check_reserve_secs: u64,
+    cancelled: Arc<AtomicBool>,
+) -> DelegateOptions {
+    DelegateOptions {
+        pi_program: Some("node".into()),
+        pi_args: vec![script_path.to_string_lossy().into_owned()],
+        providers_json: Some(
+            r#"[{"id":"fixture","base_url":"http://127.0.0.1:1/v1","api":"openai_compatible","models":["model"],"api_key_env":null}]"#
+                .into(),
+        ),
+        provider_keys: BTreeMap::new(),
+        cancelled,
+        max_repair_attempts,
+        final_check_reserve_secs,
+    }
+}
+
+#[test]
+fn repair_loop_recovers_after_two_private_failures_and_publishes_once() {
+    let repo = Repository::new();
+    let worker_dir = TempDir::new("verity-repair-3rd-pass");
+    let counter_file = worker_dir.path().join("attempt.txt");
+    let prompts_file = worker_dir.path().join("prompts.jsonl");
+    let worker_script = worker_dir.path().join("repair-worker.mjs");
+    fs::write(
+        &worker_script,
+        format!(
+            r#"import {{ createInterface }} from 'node:readline';
+import {{ appendFileSync, existsSync, readFileSync, writeFileSync }} from 'node:fs';
+import {{ spawnSync }} from 'node:child_process';
+
+const counterFile = {counter};
+const promptsFile = {prompts};
+const emit = value => process.stdout.write(JSON.stringify(value) + '\n');
+const git = args => {{
+  const res = spawnSync('git', args, {{ cwd: process.cwd(), encoding: 'utf8' }});
+  if (res.status !== 0) throw new Error(res.stderr);
+  return res.stdout.trim();
+}};
+
+for await (const line of createInterface({{ input: process.stdin }})) {{
+  const req = JSON.parse(line);
+  if (req.type === 'set_model' || req.type === 'set_thinking_level') {{
+    emit({{ type: 'response', id: req.id, command: req.type, success: true }});
+  }} else if (req.type === 'get_state') {{
+    emit({{
+      type: 'response',
+      id: req.id,
+      command: req.type,
+      success: true,
+      data: {{ model: {{ provider: 'fixture', id: 'model' }}, thinkingLevel: 'off' }},
+    }});
+  }} else if (req.type === 'prompt') {{
+    const attempt = existsSync(counterFile) ? Number(readFileSync(counterFile, 'utf8').trim()) + 1 : 1;
+    writeFileSync(counterFile, String(attempt));
+    appendFileSync(promptsFile, JSON.stringify({{ attempt, message: req.message }}) + '\n');
+    const nextValue = attempt === 1 ? 10 : attempt === 2 ? 20 : 2;
+    if (attempt === 1) {{
+      process.stderr.write('CANARY_STDERR_4KIB_MUST_NOT_LEAK\n');
+    }}
+    writeFileSync('src/value.mjs', `export const value = ${{nextValue}};\n`);
+    git(['add', 'src/value.mjs']);
+    git(['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-m', `attempt-${{attempt}}`]);
+    const candidate = git(['rev-parse', 'HEAD']);
+    emit({{
+      type: 'message_update',
+      delta: JSON.stringify({{ candidate_commit: candidate, summary: `CANARY_PROSE_ATTEMPT_${{attempt}}` }}),
+    }});
+    emit({{ type: 'agent_settled' }});
+  }}
+}}
+"#,
+            counter = serde_json::to_string(&counter_file).unwrap(),
+            prompts = serde_json::to_string(&prompts_file).unwrap(),
+        ),
+    )
+    .unwrap();
+
+    let task_id = "repair-two-fail-third-pass";
+    let mut request = repo.request(task_id, "tested");
+    request.execution.timeout_secs = 30;
+    let opts = repair_worker_options(&worker_script, 4, 2, Arc::new(AtomicBool::new(false)));
+
+    let result = delegate_with_options(request, opts).unwrap();
+    assert_eq!(result.lifecycle, Lifecycle::Completed, "{result:?}");
+    assert_eq!(result.checking, CheckingOutcome::Passed, "{result:?}");
+    assert_eq!(result.checked_commit, result.candidate_commit);
+    assert_eq!(
+        fs::read_to_string(&counter_file).unwrap().trim(),
+        "3",
+        "expected exactly 3 attempts"
+    );
+
+    // Verify repair prompt on attempt 2 received structured diagnostic ref without raw stderr or prose.
+    let prompts: Vec<serde_json::Value> = fs::read_to_string(&prompts_file)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(prompts.len(), 3);
+    let prompt2 = prompts[1]["message"].as_str().unwrap();
+    assert!(
+        prompt2.contains("Controller repair diagnostic")
+            && prompt2.contains(r#""retry_reason":"check_failure""#)
+            && prompt2.contains(r#""ref":1"#)
+            && prompt2.contains(r#""check_id":"value""#),
+        "unexpected repair prompt on attempt 2: {prompt2}"
+    );
+    assert!(!prompt2.contains("CANARY_PROSE_ATTEMPT_1"));
+    assert!(!prompt2.contains("CANARY_STDERR_4KIB_MUST_NOT_LEAK"));
+
+    // Verify VerificationStore: single shared plan_digest, private failed attempts, single final consumer publication.
+    let store = VerificationStore::open_for_repo(repo.path()).unwrap();
+    let plan = store.latest_plan(task_id).unwrap().expect("plan registered");
+    assert_eq!(plan.revision, 1);
+
+    for attempt in [1, 2] {
+        let private_job = format!("{task_id}:repair:{attempt}");
+        let (binding, obj) = store
+            .resolve_slot(&private_job, 0)
+            .unwrap()
+            .expect("private attempt slot 0");
+        assert_eq!(obj.kind, ObjectKind::Action);
+        assert_eq!(binding.plan_revision, 1);
+        assert_eq!(obj.payload["attempt"], attempt);
+        let (_, diag) = store
+            .resolve_slot(&private_job, 1)
+            .unwrap()
+            .expect("private diagnostic slot 1");
+        assert_eq!(diag.kind, ObjectKind::Counterexample);
+        let events = store.events_for_job(&private_job).unwrap();
+        assert!(events.iter().any(|e| e.event_kind == EventKind::Failed));
+    }
+    assert!(
+        store
+            .resolve_slot(&format!("{task_id}:repair:3"), 0)
+            .unwrap()
+            .is_none(),
+        "passing attempt 3 must publish directly to consumer slot 0, not as a private failure"
+    );
+
+    let (_, slot0) = store
+        .resolve_slot(task_id, 0)
+        .unwrap()
+        .expect("single consumer receipt at slot 0");
+    assert_eq!(slot0.kind, ObjectKind::Receipt);
+    assert_eq!(slot0.payload["consumer_receipt"]["lifecycle"], "completed");
+    assert_eq!(slot0.payload["consumer_receipt"]["checking"], "passed");
+
+    let consumer_events = store.events_for_job(task_id).unwrap();
+    let terminal_events: Vec<_> = consumer_events
+        .iter()
+        .filter(|e| e.detail["role"] == "terminal_receipt")
+        .collect();
+    assert_eq!(terminal_events.len(), 1, "{consumer_events:?}");
+    assert_eq!(terminal_events[0].event_kind, EventKind::Published);
+    assert_eq!(terminal_events[0].detail["repair_attempts"], 3);
+}
+
+#[test]
+fn repair_loop_rejects_duplicate_failed_candidate_tree_immediately() {
+    let repo = Repository::new();
+    let worker_dir = TempDir::new("verity-repair-dup-tree");
+    let counter_file = worker_dir.path().join("attempt.txt");
+    let check_runs_file = worker_dir.path().join("check-runs.txt");
+    repo.commit_files(
+        &[(
+            "tests/value.test.mjs",
+            &format!(
+                "import {{test}} from 'node:test'; import assert from 'node:assert/strict';\n\
+                 import {{appendFileSync}} from 'node:fs'; import {{value}} from '../src/value.mjs';\n\
+                 test('required value', () => {{\n\
+                   if (value !== 1) appendFileSync({}, 'run\\n');\n\
+                   assert.equal(value, 2);\n\
+                 }});\n",
+                serde_json::to_string(&check_runs_file).unwrap()
+            ),
+        )],
+        "track candidate test executions",
+    );
+
+    let worker_script = worker_dir.path().join("dup-worker.mjs");
+    fs::write(
+        &worker_script,
+        format!(
+            r#"import {{ createInterface }} from 'node:readline';
+import {{ existsSync, readFileSync, writeFileSync }} from 'node:fs';
+import {{ spawnSync }} from 'node:child_process';
+
+const counterFile = {counter};
+const emit = value => process.stdout.write(JSON.stringify(value) + '\n');
+const git = args => {{
+  const res = spawnSync('git', args, {{ cwd: process.cwd(), encoding: 'utf8' }});
+  if (res.status !== 0) throw new Error(res.stderr);
+  return res.stdout.trim();
+}};
+
+for await (const line of createInterface({{ input: process.stdin }})) {{
+  const req = JSON.parse(line);
+  if (req.type === 'set_model' || req.type === 'set_thinking_level') {{
+    emit({{ type: 'response', id: req.id, command: req.type, success: true }});
+  }} else if (req.type === 'get_state') {{
+    emit({{
+      type: 'response',
+      id: req.id,
+      command: req.type,
+      success: true,
+      data: {{ model: {{ provider: 'fixture', id: 'model' }}, thinkingLevel: 'off' }},
+    }});
+  }} else if (req.type === 'prompt') {{
+    const attempt = existsSync(counterFile) ? Number(readFileSync(counterFile, 'utf8').trim()) + 1 : 1;
+    writeFileSync(counterFile, String(attempt));
+    if (attempt === 1) {{
+      writeFileSync('src/value.mjs', 'export const value = 99;\n');
+      git(['add', 'src/value.mjs']);
+      git(['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-m', 'wrong-value']);
+    }} else {{
+      // New commit SHA with identical Git tree OID (no-op retry).
+      git(['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '--allow-empty', '-m', 'noop-retry']);
+    }}
+    const candidate = git(['rev-parse', 'HEAD']);
+    emit({{
+      type: 'message_update',
+      delta: JSON.stringify({{ candidate_commit: candidate, summary: `attempt ${{attempt}}` }}),
+    }});
+    emit({{ type: 'agent_settled' }});
+  }}
+}}
+"#,
+            counter = serde_json::to_string(&counter_file).unwrap(),
+        ),
+    )
+    .unwrap();
+
+    let task_id = "repair-dup-tree";
+    let mut request = repo.request(task_id, "tested");
+    request.execution.timeout_secs = 30;
+    let opts = repair_worker_options(&worker_script, 4, 1, Arc::new(AtomicBool::new(false)));
+
+    let result = delegate_with_options(request, opts).unwrap();
+    assert_eq!(result.lifecycle, Lifecycle::Failed, "{result:?}");
+    assert_eq!(result.checking, CheckingOutcome::Failed, "{result:?}");
+    assert_eq!(result.failure_kind, Some(FailureKind::ControllerRejected));
+    assert!(
+        result.reason.contains("duplicate failed candidate tree"),
+        "{}",
+        result.reason
+    );
+    assert_eq!(
+        fs::read_to_string(&counter_file).unwrap().trim(),
+        "2",
+        "must stop immediately on duplicate candidate without running attempt 3"
+    );
+    let runs = fs::read_to_string(&check_runs_file).unwrap_or_default();
+    assert_eq!(
+        runs.lines().count(),
+        1,
+        "duplicate candidate tree must be rejected before running checks: {runs:?}"
+    );
+
+    let store = VerificationStore::open_for_repo(repo.path()).unwrap();
+    let (_, priv2) = store
+        .resolve_slot(&format!("{task_id}:repair:2"), 0)
+        .unwrap()
+        .expect("private duplicate rejection recorded");
+    assert_eq!(priv2.payload["stop_reason"], "duplicate_candidate");
+    let (_, slot0) = store
+        .resolve_slot(task_id, 0)
+        .unwrap()
+        .expect("terminal failed receipt");
+    assert_eq!(slot0.payload["consumer_receipt"]["lifecycle"], "failed");
+}
+
+#[test]
+fn repair_loop_catches_witness_regression_before_full_gate() {
+    let repo = Repository::new();
+    let worker_dir = TempDir::new("verity-repair-witness-reg");
+    let counter_file = worker_dir.path().join("attempt.txt");
+    let prompts_file = worker_dir.path().join("prompts.jsonl");
+    let beta_runs_file = worker_dir.path().join("beta-runs.txt");
+
+    repo.commit_files(
+        &[
+            ("src/a.mjs", "export const a = 0;\n"),
+            ("src/b.mjs", "export const b = 0;\n"),
+            (
+                "tests/alpha.test.mjs",
+                "import {test} from 'node:test'; import assert from 'node:assert/strict';\n\
+                 import {a} from '../src/a.mjs';\n\
+                 test('alpha', () => assert.equal(a, 1));\n",
+            ),
+            (
+                "tests/beta.test.mjs",
+                &format!(
+                    "import {{test}} from 'node:test'; import assert from 'node:assert/strict';\n\
+                     import {{appendFileSync}} from 'node:fs';\n\
+                     import {{a}} from '../src/a.mjs'; import {{b}} from '../src/b.mjs';\n\
+                     test('beta', () => {{\n\
+                       if (a !== 0 || b !== 0) appendFileSync({}, 'beta\\n');\n\
+                       assert.equal(b, 1);\n\
+                     }});\n",
+                    serde_json::to_string(&beta_runs_file).unwrap()
+                ),
+            ),
+        ],
+        "two-check witness regression fixture",
+    );
+
+    let worker_script = worker_dir.path().join("witness-worker.mjs");
+    fs::write(
+        &worker_script,
+        format!(
+            r#"import {{ createInterface }} from 'node:readline';
+import {{ appendFileSync, existsSync, readFileSync, writeFileSync }} from 'node:fs';
+import {{ spawnSync }} from 'node:child_process';
+
+const counterFile = {counter};
+const promptsFile = {prompts};
+const emit = value => process.stdout.write(JSON.stringify(value) + '\n');
+const git = args => {{
+  const res = spawnSync('git', args, {{ cwd: process.cwd(), encoding: 'utf8' }});
+  if (res.status !== 0) throw new Error(res.stderr);
+  return res.stdout.trim();
+}};
+
+for await (const line of createInterface({{ input: process.stdin }})) {{
+  const req = JSON.parse(line);
+  if (req.type === 'set_model' || req.type === 'set_thinking_level') {{
+    emit({{ type: 'response', id: req.id, command: req.type, success: true }});
+  }} else if (req.type === 'get_state') {{
+    emit({{
+      type: 'response',
+      id: req.id,
+      command: req.type,
+      success: true,
+      data: {{ model: {{ provider: 'fixture', id: 'model' }}, thinkingLevel: 'off' }},
+    }});
+  }} else if (req.type === 'prompt') {{
+    const attempt = existsSync(counterFile) ? Number(readFileSync(counterFile, 'utf8').trim()) + 1 : 1;
+    writeFileSync(counterFile, String(attempt));
+    appendFileSync(promptsFile, JSON.stringify({{ attempt, message: req.message }}) + '\n');
+    const aVal = attempt === 1 ? 10 : attempt === 2 ? 20 : 1;
+    const bVal = 1;
+    writeFileSync('src/a.mjs', `export const a = ${{aVal}};\n`);
+    writeFileSync('src/b.mjs', `export const b = ${{bVal}};\n`);
+    git(['add', 'src/a.mjs', 'src/b.mjs']);
+    git(['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-m', `attempt-${{attempt}}`]);
+    const candidate = git(['rev-parse', 'HEAD']);
+    emit({{
+      type: 'message_update',
+      delta: JSON.stringify({{ candidate_commit: candidate, summary: `attempt ${{attempt}}` }}),
+    }});
+    emit({{ type: 'agent_settled' }});
+  }}
+}}
+"#,
+            counter = serde_json::to_string(&counter_file).unwrap(),
+            prompts = serde_json::to_string(&prompts_file).unwrap(),
+        ),
+    )
+    .unwrap();
+
+    let task_id = "repair-witness-regression";
+    let mut request = repo.request(task_id, "tested");
+    request.execution.timeout_secs = 30;
+    request.mode = DelegationMode::Tested {
+        base_ref: "HEAD".into(),
+        write_scope: vec!["src".into()],
+        forbidden: vec![],
+        acceptance: "alpha and beta pass".into(),
+        checks: vec![
+            test_check(
+                "alpha",
+                Language::JavaScript,
+                TestAdapter::Node,
+                ".",
+                &["tests/alpha.test.mjs"],
+                &[],
+            ),
+            test_check(
+                "beta",
+                Language::JavaScript,
+                TestAdapter::Node,
+                ".",
+                &["tests/beta.test.mjs"],
+                &[],
+            ),
+        ],
+    };
+    let opts = repair_worker_options(&worker_script, 4, 2, Arc::new(AtomicBool::new(false)));
+
+    let result = delegate_with_options(request, opts).unwrap();
+    assert_eq!(result.lifecycle, Lifecycle::Completed, "{result:?}");
+    assert_eq!(result.checking, CheckingOutcome::Passed, "{result:?}");
+    assert_eq!(result.checks.len(), 2);
+
+    // beta ran on attempt 1 and attempt 3, and was SKIPPED on attempt 2 because alpha regressed during witness replay.
+    let beta_runs = fs::read_to_string(&beta_runs_file).unwrap_or_default();
+    assert_eq!(
+        beta_runs.lines().count(),
+        2,
+        "beta must be skipped on attempt 2 when witness alpha regresses: {beta_runs:?}"
+    );
+
+    let prompts: Vec<serde_json::Value> = fs::read_to_string(&prompts_file)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(prompts.len(), 3);
+    let prompt3 = prompts[2]["message"].as_str().unwrap();
+    assert!(
+        prompt3.contains(r#""retry_reason":"witness_regression""#)
+            && prompt3.contains(r#""witness_check_ids":["alpha"]"#)
+            && prompt3.contains(r#""ref":1"#),
+        "expected witness_regression diagnostic on attempt 3: {prompt3}"
+    );
+
+    let store = VerificationStore::open_for_repo(repo.path()).unwrap();
+    let (_, priv2) = store
+        .resolve_slot(&format!("{task_id}:repair:2"), 0)
+        .unwrap()
+        .expect("private attempt 2 recorded");
+    assert_eq!(priv2.payload["retry_reason"], "witness_regression");
+}
+
+#[test]
+fn repair_loop_cancellation_stops_cleanly_before_publication() {
+    let repo = Repository::new();
+    let worker_dir = TempDir::new("verity-repair-cancel");
+    let counter_file = worker_dir.path().join("attempt.txt");
+    let ready_file = worker_dir.path().join("witness-replay-ready");
+
+    repo.commit_files(
+        &[(
+            "tests/value.test.mjs",
+            &format!(
+                "import {{test}} from 'node:test'; import assert from 'node:assert/strict';\n\
+                 import {{writeFileSync}} from 'node:fs'; import {{value}} from '../src/value.mjs';\n\
+                 test('required value', () => {{\n\
+                   if (value === 2) {{\n\
+                     writeFileSync({}, 'ready');\n\
+                     return new Promise(resolve => setTimeout(resolve, 12000));\n\
+                   }}\n\
+                   assert.equal(value, 2);\n\
+                 }});\n",
+                serde_json::to_string(&ready_file).unwrap()
+            ),
+        )],
+        "block witness replay on attempt 2",
+    );
+
+    let worker_script = worker_dir.path().join("cancel-worker.mjs");
+    fs::write(
+        &worker_script,
+        format!(
+            r#"import {{ createInterface }} from 'node:readline';
+import {{ existsSync, readFileSync, writeFileSync }} from 'node:fs';
+import {{ spawnSync }} from 'node:child_process';
+
+const counterFile = {counter};
+const emit = value => process.stdout.write(JSON.stringify(value) + '\n');
+const git = args => {{
+  const res = spawnSync('git', args, {{ cwd: process.cwd(), encoding: 'utf8' }});
+  if (res.status !== 0) throw new Error(res.stderr);
+  return res.stdout.trim();
+}};
+
+for await (const line of createInterface({{ input: process.stdin }})) {{
+  const req = JSON.parse(line);
+  if (req.type === 'set_model' || req.type === 'set_thinking_level') {{
+    emit({{ type: 'response', id: req.id, command: req.type, success: true }});
+  }} else if (req.type === 'get_state') {{
+    emit({{
+      type: 'response',
+      id: req.id,
+      command: req.type,
+      success: true,
+      data: {{ model: {{ provider: 'fixture', id: 'model' }}, thinkingLevel: 'off' }},
+    }});
+  }} else if (req.type === 'prompt') {{
+    const attempt = existsSync(counterFile) ? Number(readFileSync(counterFile, 'utf8').trim()) + 1 : 1;
+    writeFileSync(counterFile, String(attempt));
+    const nextValue = attempt === 1 ? 10 : 2;
+    writeFileSync('src/value.mjs', `export const value = ${{nextValue}};\n`);
+    git(['add', 'src/value.mjs']);
+    git(['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-m', `attempt-${{attempt}}`]);
+    const candidate = git(['rev-parse', 'HEAD']);
+    emit({{
+      type: 'message_update',
+      delta: JSON.stringify({{ candidate_commit: candidate, summary: `attempt ${{attempt}}` }}),
+    }});
+    emit({{ type: 'agent_settled' }});
+  }}
+}}
+"#,
+            counter = serde_json::to_string(&counter_file).unwrap(),
+        ),
+    )
+    .unwrap();
+
+    let task_id = "repair-cancel-before-pub";
+    let mut request = repo.request(task_id, "tested");
+    request.execution.timeout_secs = 30;
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let opts = repair_worker_options(&worker_script, 3, 1, cancelled.clone());
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(delegate_with_options(request, opts));
+    });
+
+    wait_for(
+        || ready_file.is_file(),
+        Duration::from_secs(10),
+        "witness-replay-ready",
+    );
+
+    // Consumer slot 0 must still be unpublished while attempt 2 is in witness replay.
+    let store = VerificationStore::open_for_repo(repo.path()).unwrap();
+    assert!(
+        store.resolve_slot(task_id, 0).unwrap().is_none(),
+        "consumer slot 0 must remain unpublished during private repair"
+    );
+    assert!(
+        store
+            .resolve_slot(&format!("{task_id}:repair:1"), 0)
+            .unwrap()
+            .is_some(),
+        "private attempt 1 should be recorded in SQLite"
+    );
+
+    cancelled.store(true, Ordering::Relaxed);
+    let result = rx
+        .recv_timeout(Duration::from_secs(6))
+        .expect("repair loop hung after cancellation")
+        .unwrap();
+    assert_eq!(result.lifecycle, Lifecycle::Cancelled, "{result:?}");
+    assert_eq!(result.checking, CheckingOutcome::Failed, "{result:?}");
+
+    let (_, slot0) = store
+        .resolve_slot(task_id, 0)
+        .unwrap()
+        .expect("cancelled terminal receipt");
+    assert_eq!(slot0.payload["consumer_receipt"]["lifecycle"], "cancelled");
+    assert_ne!(slot0.payload["consumer_receipt"]["checking"], "passed");
+
+    let events = store.events_for_job(task_id).unwrap();
+    let terminal_events: Vec<_> = events
+        .iter()
+        .filter(|e| e.detail["role"] == "terminal_receipt")
+        .collect();
+    assert_eq!(terminal_events.len(), 1, "{events:?}");
+    assert_eq!(terminal_events[0].event_kind, EventKind::Cancelled);
+    assert!(
+        !terminal_events
+            .iter()
+            .any(|e| e.event_kind == EventKind::Published),
+        "no passing receipt may be published after cancellation: {events:?}"
+    );
 }

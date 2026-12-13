@@ -20,13 +20,29 @@ pub use verification_store::{
     StoreError, StoredObject, VerificationStore,
 };
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct DelegateOptions {
     pub pi_program: Option<String>,
     pub pi_args: Vec<String>,
     pub providers_json: Option<String>,
     pub provider_keys: BTreeMap<String, String>,
     pub cancelled: Arc<AtomicBool>,
+    pub max_repair_attempts: u32,
+    pub final_check_reserve_secs: u64,
+}
+
+impl Default for DelegateOptions {
+    fn default() -> Self {
+        Self {
+            pi_program: None,
+            pi_args: Vec::new(),
+            providers_json: None,
+            provider_keys: BTreeMap::new(),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            max_repair_attempts: 1,
+            final_check_reserve_secs: 0,
+        }
+    }
 }
 
 impl DelegateOptions {
