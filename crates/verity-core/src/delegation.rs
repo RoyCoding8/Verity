@@ -98,54 +98,91 @@ mod tests {
 
     #[test]
     fn resolve_delegation_outcome_enforces_precedence_and_mode_invariants() {
+        use AbortSignal as A;
+        use CheckingOutcome as C;
+        use Lifecycle as L;
+        use ModeKind as M;
+
         assert_eq!(
             serde_json::to_string(&CheckingOutcome::Pending).unwrap(),
             "\"pending\""
         );
-        assert_eq!(
-            resolve_delegation_outcome(AbortSignal::Cancelled, ModeKind::Formal, true, true),
-            (Lifecycle::Cancelled, CheckingOutcome::Failed)
-        );
-        assert_eq!(
-            resolve_delegation_outcome(AbortSignal::TimedOut, ModeKind::Tested, false, false),
-            (Lifecycle::TimedOut, CheckingOutcome::Failed)
-        );
-        assert_eq!(
-            resolve_delegation_outcome(AbortSignal::None, ModeKind::Formal, true, true),
-            (Lifecycle::Completed, CheckingOutcome::Passed)
-        );
-        assert_eq!(
-            resolve_delegation_outcome(AbortSignal::None, ModeKind::Tested, true, false),
-            (Lifecycle::Failed, CheckingOutcome::Failed)
-        );
-        assert_eq!(
-            resolve_delegation_outcome(AbortSignal::None, ModeKind::Audit, true, false),
-            (Lifecycle::Completed, CheckingOutcome::NotChecked)
-        );
-        assert_eq!(
-            resolve_delegation_outcome(AbortSignal::None, ModeKind::Unchecked, false, true),
-            (Lifecycle::Failed, CheckingOutcome::NotChecked)
-        );
-        for abort in [
-            AbortSignal::None,
-            AbortSignal::Cancelled,
-            AbortSignal::TimedOut,
-        ] {
-            for mode in [
-                ModeKind::Audit,
-                ModeKind::Unchecked,
-                ModeKind::Tested,
-                ModeKind::Formal,
-            ] {
+
+        let expected_table: [(A, M, bool, bool, (L, C)); 48] = [
+            // AbortSignal::None
+            (A::None, M::Audit, false, false, (L::Failed, C::NotChecked)),
+            (A::None, M::Audit, false, true, (L::Failed, C::NotChecked)),
+            (A::None, M::Audit, true, false, (L::Completed, C::NotChecked)),
+            (A::None, M::Audit, true, true, (L::Completed, C::NotChecked)),
+            (A::None, M::Unchecked, false, false, (L::Failed, C::NotChecked)),
+            (A::None, M::Unchecked, false, true, (L::Failed, C::NotChecked)),
+            (A::None, M::Unchecked, true, false, (L::Completed, C::NotChecked)),
+            (A::None, M::Unchecked, true, true, (L::Completed, C::NotChecked)),
+            (A::None, M::Tested, false, false, (L::Failed, C::Failed)),
+            (A::None, M::Tested, false, true, (L::Failed, C::Failed)),
+            (A::None, M::Tested, true, false, (L::Failed, C::Failed)),
+            (A::None, M::Tested, true, true, (L::Completed, C::Passed)),
+            (A::None, M::Formal, false, false, (L::Failed, C::Failed)),
+            (A::None, M::Formal, false, true, (L::Failed, C::Failed)),
+            (A::None, M::Formal, true, false, (L::Failed, C::Failed)),
+            (A::None, M::Formal, true, true, (L::Completed, C::Passed)),
+            // AbortSignal::Cancelled
+            (A::Cancelled, M::Audit, false, false, (L::Cancelled, C::NotChecked)),
+            (A::Cancelled, M::Audit, false, true, (L::Cancelled, C::NotChecked)),
+            (A::Cancelled, M::Audit, true, false, (L::Cancelled, C::NotChecked)),
+            (A::Cancelled, M::Audit, true, true, (L::Cancelled, C::NotChecked)),
+            (A::Cancelled, M::Unchecked, false, false, (L::Cancelled, C::NotChecked)),
+            (A::Cancelled, M::Unchecked, false, true, (L::Cancelled, C::NotChecked)),
+            (A::Cancelled, M::Unchecked, true, false, (L::Cancelled, C::NotChecked)),
+            (A::Cancelled, M::Unchecked, true, true, (L::Cancelled, C::NotChecked)),
+            (A::Cancelled, M::Tested, false, false, (L::Cancelled, C::Failed)),
+            (A::Cancelled, M::Tested, false, true, (L::Cancelled, C::Failed)),
+            (A::Cancelled, M::Tested, true, false, (L::Cancelled, C::Failed)),
+            (A::Cancelled, M::Tested, true, true, (L::Cancelled, C::Failed)),
+            (A::Cancelled, M::Formal, false, false, (L::Cancelled, C::Failed)),
+            (A::Cancelled, M::Formal, false, true, (L::Cancelled, C::Failed)),
+            (A::Cancelled, M::Formal, true, false, (L::Cancelled, C::Failed)),
+            (A::Cancelled, M::Formal, true, true, (L::Cancelled, C::Failed)),
+            // AbortSignal::TimedOut
+            (A::TimedOut, M::Audit, false, false, (L::TimedOut, C::NotChecked)),
+            (A::TimedOut, M::Audit, false, true, (L::TimedOut, C::NotChecked)),
+            (A::TimedOut, M::Audit, true, false, (L::TimedOut, C::NotChecked)),
+            (A::TimedOut, M::Audit, true, true, (L::TimedOut, C::NotChecked)),
+            (A::TimedOut, M::Unchecked, false, false, (L::TimedOut, C::NotChecked)),
+            (A::TimedOut, M::Unchecked, false, true, (L::TimedOut, C::NotChecked)),
+            (A::TimedOut, M::Unchecked, true, false, (L::TimedOut, C::NotChecked)),
+            (A::TimedOut, M::Unchecked, true, true, (L::TimedOut, C::NotChecked)),
+            (A::TimedOut, M::Tested, false, false, (L::TimedOut, C::Failed)),
+            (A::TimedOut, M::Tested, false, true, (L::TimedOut, C::Failed)),
+            (A::TimedOut, M::Tested, true, false, (L::TimedOut, C::Failed)),
+            (A::TimedOut, M::Tested, true, true, (L::TimedOut, C::Failed)),
+            (A::TimedOut, M::Formal, false, false, (L::TimedOut, C::Failed)),
+            (A::TimedOut, M::Formal, false, true, (L::TimedOut, C::Failed)),
+            (A::TimedOut, M::Formal, true, false, (L::TimedOut, C::Failed)),
+            (A::TimedOut, M::Formal, true, true, (L::TimedOut, C::Failed)),
+        ];
+
+        let mut index = 0;
+        for abort in [A::None, A::Cancelled, A::TimedOut] {
+            for mode in [M::Audit, M::Unchecked, M::Tested, M::Formal] {
                 for worker_ok in [false, true] {
                     for checks_passed in [false, true] {
-                        let (lifecycle, checking) =
-                            resolve_delegation_outcome(abort, mode, worker_ok, checks_passed);
-                        assert_ne!(lifecycle, Lifecycle::Running);
-                        assert_ne!(checking, CheckingOutcome::Pending);
+                        let (row_abort, row_mode, row_worker_ok, row_checks_passed, expected) =
+                            expected_table[index];
+                        assert_eq!(
+                            (row_abort, row_mode, row_worker_ok, row_checks_passed),
+                            (abort, mode, worker_ok, checks_passed)
+                        );
+                        assert_eq!(
+                            resolve_delegation_outcome(abort, mode, worker_ok, checks_passed),
+                            expected,
+                            "mismatch for ({abort:?}, {mode:?}, worker_ok={worker_ok}, checks_passed={checks_passed})"
+                        );
+                        index += 1;
                     }
                 }
             }
         }
+        assert_eq!(index, expected_table.len());
     }
 }

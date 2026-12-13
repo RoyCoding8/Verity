@@ -221,6 +221,9 @@ NoLostCompletion ==
         \/ (runState = "CompletedPendingWake" /\ wakeQueued /\ wakeCount = 0)
         \/ (runState = "Notified" /\ ~wakeQueued /\ wakeCount = 1)
 
+CancelWins ==
+    (cancelRequested /\ result # "None") => result = "Cancelled"
+
 ResultImmutable ==
     [][result # "None" => result' = result]_vars
 
