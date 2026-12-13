@@ -2,6 +2,11 @@ use verity_core::background::{
     parent_abort_cancels, record_completion, transition_to_background, BackgroundThreshold,
     BoundedWakeQueue, TaskRunState,
 };
+use verity_core::delegation::{
+    is_eligible_for_consumption, reduce_repair_step, AbortSignal, AttemptOutcome, CheckingOutcome,
+    ConsumptionEligibilityInput, Lifecycle, ModeKind, ObligationOutcome, RepairDecision,
+    RepairPlan, RepairRetryReason, RepairState, RepairStepInput, RepairStopReason,
+};
 use verity_core::git_parse::{
     is_regular_git_mode, normalize_branch_ref_bytes, raw_diff_header_is_regular, BRANCH_REF_PREFIX,
 };
@@ -342,5 +347,258 @@ pub fn prove_watchdog_monotonicity_and_hard_cap_laws() {
     kani::cover!(
         v2 == WatchdogVerdict::HardCapTimeout && cfg.inactivity_secs > 0,
         "watchdog_hard_cap_dominance_reachable"
+    );
+}
+
+#[kani::proof]
+#[kani::unwind(5)]
+pub fn prove_repair_decision_budget_and_single_publication_laws() {
+    let plan = RepairPlan {
+        initial_budget: kani::any(),
+        final_check_reserve: kani::any(),
+        max_attempts: kani::any(),
+        min_retry_budget: kani::any(),
+    };
+    let effective_reserve = plan.effective_reserve();
+
+    let mut state = RepairState::new(plan);
+    assert!(state.budget_conserved(plan));
+    assert_eq!(state.spent, 0);
+    assert_eq!(state.reserved, effective_reserve);
+
+    let mut publish_count = 0u8;
+    let mut saw_retry_check_failure = false;
+    let mut saw_retry_witness_regression = false;
+    let mut saw_duplicate_stop = false;
+    let mut saw_budget_stop = false;
+
+    let mut step = 0;
+    while step < 3 {
+        let outcome_tag: u8 = crate::pick(&[0, 1, 2, 3, 4]);
+        let new_witnesses: u32 = kani::any();
+        let regressed_witnesses: u32 = kani::any();
+        let outcome = match outcome_tag {
+            0 => AttemptOutcome::Passed,
+            1 => AttemptOutcome::FailedChecks {
+                new_witnesses,
+                regressed_witnesses,
+            },
+            2 => AttemptOutcome::InfrastructureBlocked,
+            3 => AttemptOutcome::Cancelled,
+            _ => AttemptOutcome::TimedOut,
+        };
+        let input = RepairStepInput {
+            outcome,
+            attempt_cost: kani::any(),
+            duplicate_candidate: kani::any(),
+        };
+
+        let (next, decision) = reduce_repair_step(plan, state, input);
+
+        assert!(next.budget_conserved(plan));
+        assert!(next.spent.checked_add(next.reserved).unwrap() <= plan.initial_budget);
+        assert!(next.spent >= state.spent.min(plan.initial_budget));
+        assert!(next.witness_count >= state.witness_count);
+
+        if state.published {
+            assert_eq!(
+                decision,
+                RepairDecision::Terminate {
+                    reason: RepairStopReason::AlreadyPublished,
+                }
+            );
+            assert!(next.published && next.terminated);
+        } else if state.terminated {
+            assert_eq!(
+                decision,
+                RepairDecision::Terminate {
+                    reason: RepairStopReason::AlreadyTerminated,
+                }
+            );
+            assert!(!next.published && next.terminated);
+        } else {
+            match decision {
+                RepairDecision::Publish => {
+                    assert_eq!(outcome, AttemptOutcome::Passed);
+                    assert!(plan.max_attempts > 0);
+                    assert!(next.published && next.terminated);
+                    publish_count += 1;
+                }
+                RepairDecision::RetryPrivate {
+                    remaining_spendable,
+                    reason,
+                } => {
+                    assert!(!next.published && !next.terminated);
+                    assert!(!input.duplicate_candidate);
+                    assert_eq!(next.reserved, effective_reserve);
+                    assert!(remaining_spendable > 0);
+                    assert!(remaining_spendable >= plan.min_retry_budget);
+                    assert_eq!(
+                        next.spent + next.reserved + remaining_spendable,
+                        plan.initial_budget
+                    );
+                    assert!(next.attempts_used < plan.max_attempts);
+                    match reason {
+                        RepairRetryReason::CheckFailure => saw_retry_check_failure = true,
+                        RepairRetryReason::WitnessRegression => {
+                            saw_retry_witness_regression = true;
+                        }
+                    }
+                }
+                RepairDecision::Terminate { reason } => {
+                    assert!(!next.published && next.terminated);
+                    if reason == RepairStopReason::DuplicateCandidate {
+                        saw_duplicate_stop = true;
+                    }
+                    if reason == RepairStopReason::BudgetExhausted {
+                        saw_budget_stop = true;
+                    }
+                }
+            }
+
+            if input.duplicate_candidate
+                && plan.max_attempts > 0
+                && matches!(outcome, AttemptOutcome::FailedChecks { .. })
+            {
+                assert_eq!(
+                    decision,
+                    RepairDecision::Terminate {
+                        reason: RepairStopReason::DuplicateCandidate,
+                    }
+                );
+            }
+        }
+
+        state = next;
+        step += 1;
+    }
+
+    assert!(publish_count <= 1);
+    assert_eq!(publish_count == 1, state.published);
+
+    kani::cover!(publish_count == 1, "repair_publish_once_reachable");
+    kani::cover!(
+        saw_retry_check_failure,
+        "repair_retry_check_failure_reachable"
+    );
+    kani::cover!(
+        saw_retry_witness_regression,
+        "repair_retry_witness_regression_reachable"
+    );
+    kani::cover!(
+        saw_duplicate_stop,
+        "repair_duplicate_candidate_stop_reachable"
+    );
+    kani::cover!(saw_budget_stop, "repair_budget_exhausted_stop_reachable");
+}
+
+#[kani::proof]
+#[kani::unwind(5)]
+pub fn prove_consumption_eligibility_laws() {
+    let mode = crate::pick(&[
+        ModeKind::Audit,
+        ModeKind::Unchecked,
+        ModeKind::Tested,
+        ModeKind::Formal,
+    ]);
+    let abort = crate::pick(&[
+        AbortSignal::None,
+        AbortSignal::Cancelled,
+        AbortSignal::TimedOut,
+    ]);
+    let lifecycle = crate::pick(&[
+        Lifecycle::Running,
+        Lifecycle::Completed,
+        Lifecycle::Failed,
+        Lifecycle::Cancelled,
+        Lifecycle::TimedOut,
+    ]);
+    let checking = crate::pick(&[
+        CheckingOutcome::Pending,
+        CheckingOutcome::Passed,
+        CheckingOutcome::Failed,
+        CheckingOutcome::NotChecked,
+    ]);
+
+    let has_cand_oid: bool = kani::any();
+    let cand_oid: u8 = crate::pick(&[1, 2]);
+    let has_chk_oid: bool = kani::any();
+    let chk_oid: u8 = crate::pick(&[1, 2]);
+
+    let planned_len: usize = kani::any();
+    kani::assume(planned_len <= 2);
+    let planned_arr = [crate::pick(&[1u8, 2, 3]), crate::pick(&[1u8, 2, 3])];
+
+    let obs_len: usize = kani::any();
+    kani::assume(obs_len <= 2);
+    let obs_arr = [
+        ObligationOutcome {
+            id: crate::pick(&[1u8, 2, 3]),
+            outcome: crate::pick(&[
+                CheckingOutcome::Passed,
+                CheckingOutcome::Failed,
+                CheckingOutcome::Pending,
+            ]),
+        },
+        ObligationOutcome {
+            id: crate::pick(&[1u8, 2, 3]),
+            outcome: crate::pick(&[
+                CheckingOutcome::Passed,
+                CheckingOutcome::Failed,
+                CheckingOutcome::Pending,
+            ]),
+        },
+    ];
+
+    let input = ConsumptionEligibilityInput {
+        mode,
+        abort,
+        lifecycle,
+        checking,
+        candidate_oid: if has_cand_oid { Some(&cand_oid) } else { None },
+        checked_oid: if has_chk_oid { Some(&chk_oid) } else { None },
+        planned_obligations: &planned_arr[..planned_len],
+        observed_obligations: &obs_arr[..obs_len],
+    };
+
+    let eligible = is_eligible_for_consumption(&input);
+
+    let status_ok = abort == AbortSignal::None
+        && matches!(mode, ModeKind::Tested | ModeKind::Formal)
+        && lifecycle == Lifecycle::Completed
+        && checking == CheckingOutcome::Passed;
+    let oids_match = has_cand_oid && has_chk_oid && cand_oid == chk_oid;
+    let planned_distinct = planned_len > 0 && (planned_len < 2 || planned_arr[0] != planned_arr[1]);
+    let obs_valid = obs_len == planned_len
+        && (obs_len < 1 || obs_arr[0].outcome == CheckingOutcome::Passed)
+        && (obs_len < 2
+            || (obs_arr[1].outcome == CheckingOutcome::Passed && obs_arr[0].id != obs_arr[1].id));
+    let all_covered = (planned_len == 1 && obs_len == 1 && obs_arr[0].id == planned_arr[0])
+        || (planned_len == 2
+            && obs_len == 2
+            && ((obs_arr[0].id == planned_arr[0] && obs_arr[1].id == planned_arr[1])
+                || (obs_arr[0].id == planned_arr[1] && obs_arr[1].id == planned_arr[0])));
+
+    assert_eq!(
+        eligible,
+        status_ok && oids_match && planned_distinct && obs_valid && all_covered
+    );
+
+    if !oids_match || !status_ok || planned_len == 0 || obs_len != planned_len {
+        assert!(!eligible);
+    }
+
+    kani::cover!(eligible, "consumption_eligible_reachable");
+    kani::cover!(
+        !eligible && !oids_match,
+        "consumption_rejected_oid_mismatch_reachable"
+    );
+    kani::cover!(
+        !eligible && abort != AbortSignal::None,
+        "consumption_rejected_aborted_reachable"
+    );
+    kani::cover!(
+        !eligible && planned_len == 2 && obs_len == 2 && obs_arr[0].id == obs_arr[1].id,
+        "consumption_rejected_duplicate_obligation_reachable"
     );
 }
