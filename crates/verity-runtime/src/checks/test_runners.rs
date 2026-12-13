@@ -279,6 +279,25 @@ pub fn run_test(context: &CheckContext<'_>, check: &TestCheck, index: usize) -> 
                     .ok_or_else(|| "malformed case identity".to_string())
             })
             .collect::<Result<Vec<_>, _>>()?;
+        if let Some(load_failures) = report.get("load_failures").and_then(Value::as_array) {
+            for (target_rel, target_canon) in check.targets.iter().zip(targets.iter()) {
+                if let Some(entry) = load_failures.iter().find(|entry| {
+                    entry
+                        .get("file")
+                        .and_then(Value::as_str)
+                        .and_then(|path| Path::new(path).canonicalize().ok())
+                        .is_some_and(|path| path == *target_canon)
+                }) {
+                    let detail = entry
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("module load failed");
+                    return Err(format!("node:test failed to load {target_rel}: {detail}"));
+                }
+            }
+        }
         if let Some(synthetic) = report.get("synthetic_files").and_then(Value::as_array) {
             for (target_rel, target_canon) in check.targets.iter().zip(targets.iter()) {
                 if synthetic
@@ -372,4 +391,114 @@ pub(super) fn normalize_vitest(
     Ok(
         serde_json::json!({"executed":executed,"failed":failed,"skipped":skipped,"files":files,"case_ids":case_ids}),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::run_test;
+    use crate::checks::CheckContext;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+    use verity_core::delegation::{CheckingOutcome, Language, TestAdapter, TestCheck};
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "verity-test-runners-{label}-{}-{id}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn node_runner_reports_load_failures_before_empty_suite_advice() {
+        let dir = TempDir::new("node-load");
+        let checkout = dir.0.join("checkout");
+        let evidence = dir.0.join("evidence");
+        fs::create_dir_all(checkout.join("tests")).unwrap();
+        fs::create_dir_all(&evidence).unwrap();
+        fs::write(
+            checkout.join("tests/missing.test.mjs"),
+            "import './does-not-exist.mjs';\n",
+        )
+        .unwrap();
+        fs::write(checkout.join("tests/syntax.test.mjs"), "const = ;\n").unwrap();
+        fs::write(
+            checkout.join("tests/empty.test.mjs"),
+            "import assert from 'node:assert/strict'; assert.equal(1, 1);\n",
+        )
+        .unwrap();
+
+        let cancelled = AtomicBool::new(false);
+        let context = CheckContext {
+            repo: &checkout,
+            checkout: &checkout,
+            evidence: &evidence,
+            timeout: Duration::from_secs(30),
+            cancelled: &cancelled,
+        };
+        let make_check = |targets: &[&str]| TestCheck {
+            id: "node".into(),
+            language: Language::JavaScript,
+            adapter: TestAdapter::Node,
+            project_dir: ".".into(),
+            targets: targets.iter().map(|s| (*s).into()).collect(),
+            protected_paths: vec![],
+        };
+
+        let missing = run_test(&context, &make_check(&["tests/missing.test.mjs"]), 0);
+        assert_eq!(missing.outcome, CheckingOutcome::Failed, "{missing:?}");
+        assert!(
+            missing.reason.contains("ERR_MODULE_NOT_FOUND"),
+            "{missing:?}"
+        );
+        assert!(
+            !missing.reason.contains("no named node:test cases found"),
+            "{missing:?}"
+        );
+
+        let syntax = run_test(&context, &make_check(&["tests/syntax.test.mjs"]), 1);
+        assert_eq!(syntax.outcome, CheckingOutcome::Failed, "{syntax:?}");
+        assert!(syntax.reason.contains("SyntaxError"), "{syntax:?}");
+        assert!(
+            !syntax.reason.contains("no named node:test cases found"),
+            "{syntax:?}"
+        );
+
+        let empty = run_test(&context, &make_check(&["tests/empty.test.mjs"]), 2);
+        assert_eq!(empty.outcome, CheckingOutcome::Failed, "{empty:?}");
+        assert!(
+            empty
+                .reason
+                .contains("no named node:test cases found in tests/empty.test.mjs"),
+            "{empty:?}"
+        );
+
+        let combined = run_test(
+            &context,
+            &make_check(&["tests/empty.test.mjs", "tests/missing.test.mjs"]),
+            3,
+        );
+        assert_eq!(combined.outcome, CheckingOutcome::Failed, "{combined:?}");
+        assert!(
+            combined.reason.contains("ERR_MODULE_NOT_FOUND"),
+            "{combined:?}"
+        );
+        assert!(
+            !combined.reason.contains("no named node:test cases found"),
+            "{combined:?}"
+        );
+    }
 }

@@ -602,6 +602,41 @@ fn cargo_lib_embedded_tests_are_frozen_while_non_test_sources_and_entrypoints_re
 }
 
 #[test]
+fn freeze_baseline_normalizes_write_scope_trailing_slash() {
+    let repo = Repository::new();
+    let base = repo.commit_files(
+        &[
+            ("src/value.mjs", "export const value = 1;\n"),
+            ("src2/shared.mjs", "export const shared = 2;\n"),
+            (
+                "tests/value.test.mjs",
+                "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { value } from '../src/value.mjs';\nimport { shared } from '../src2/shared.mjs';\ntest('uses both', () => { assert.equal(value + shared, 3); });\n",
+            ),
+        ],
+        "add src and src2 imports",
+    );
+    let checks = vec![test_check(
+        "node",
+        Language::JavaScript,
+        TestAdapter::Node,
+        ".",
+        &["tests/value.test.mjs"],
+        &[],
+    )];
+    let frozen_plain = freeze_baseline(repo.path(), &base, &checks, &["src".into()]).unwrap();
+    let frozen_slash = freeze_baseline(repo.path(), &base, &checks, &["src/".into()]).unwrap();
+    assert_eq!(frozen_plain, frozen_slash);
+    assert!(
+        !frozen_slash.contains_key("src/value.mjs"),
+        "src/value.mjs is inside write_scope and must not be frozen"
+    );
+    assert!(
+        frozen_slash.contains_key("src2/shared.mjs"),
+        "src2/shared.mjs is outside write_scope and must be frozen"
+    );
+}
+
+#[test]
 fn persisted_passing_mode_result_does_not_authorize_legacy_merge() {
     use verity_runtime::orchestrator::{approve_and_merge, OrchestratorError};
 

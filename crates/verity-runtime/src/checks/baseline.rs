@@ -104,10 +104,19 @@ fn check_matches_source_ext(check: &TestCheck, path: &str) -> bool {
     }
 }
 
-fn is_within_write_scope(path: &str, write_scope: &[String]) -> bool {
+fn normalize_write_scope(write_scope: &[String]) -> Result<Vec<RelPath>, String> {
     write_scope
         .iter()
-        .any(|scope| verity_core::scope::within_str(path, scope))
+        .map(|scope| {
+            RelPath::parse(scope).map_err(|e| format!("invalid write_scope path '{scope}': {e}"))
+        })
+        .collect()
+}
+
+fn is_within_write_scope(path: &str, write_scope: &[RelPath]) -> bool {
+    write_scope
+        .iter()
+        .any(|scope| verity_core::scope::within_str(path, scope.as_str()))
 }
 
 pub fn freeze_baseline(
@@ -481,6 +490,7 @@ fn freeze_external_test_deps(
     seeds: Vec<String>,
     frozen: &mut BTreeMap<String, String>,
 ) -> Result<(), String> {
+    let write_scope = normalize_write_scope(write_scope)?;
     let mut visited = BTreeSet::new();
     let mut queue: Vec<String> = seeds
         .into_iter()
@@ -518,7 +528,7 @@ fn freeze_external_test_deps(
             };
             for dep in deps {
                 if !frozen.contains_key(&dep)
-                    && is_within_write_scope(&dep, write_scope)
+                    && is_within_write_scope(&dep, &write_scope)
                     && !runner_config(&dep)
                     && !baseline_file(&dep, "")
                 {

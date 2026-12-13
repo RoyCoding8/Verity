@@ -344,3 +344,46 @@ test('Node file identity resolves directory aliases and keeps checkout-relative 
     rmSync(directory, { recursive: true, force: true });
   }
 });
+
+test('Node runner distinguishes module load failures from zero-case files', () => {
+  const directory = mkdtempSync(path.join(tmpdir(), 'verity-node-load-failure-'));
+  const environment = { ...process.env };
+  delete environment.NODE_TEST_CONTEXT;
+  delete environment.NODE_OPTIONS;
+  try {
+    const emptyFile = path.join(directory, 'empty.mjs');
+    const missingImportFile = path.join(directory, 'missing-import.mjs');
+    const syntaxErrorFile = path.join(directory, 'syntax-error.mjs');
+    writeFileSync(emptyFile, "import assert from 'node:assert/strict'; assert.equal(1, 1);\n");
+    writeFileSync(missingImportFile, "import './does-not-exist.mjs';\n");
+    writeFileSync(syntaxErrorFile, 'const = ;\n');
+
+    const runOne = file => {
+      const output = spawnSync(process.execPath, [runner, file], { encoding: 'utf8', env: environment });
+      assert.equal(output.status, 1, `${file}: ${output.stderr}`);
+      return JSON.parse(output.stdout);
+    };
+
+    const empty = runOne(emptyFile);
+    assert.deepEqual(empty.synthetic_files, [realpathSync.native(emptyFile)]);
+    assert.deepEqual(empty.load_failures, []);
+    assert.equal(empty.executed, 0);
+    assert.equal(empty.failed, 0);
+
+    const missing = runOne(missingImportFile);
+    assert.deepEqual(missing.synthetic_files, []);
+    assert.equal(missing.load_failures.length, 1);
+    assert.equal(missing.load_failures[0].file, realpathSync.native(missingImportFile));
+    assert.match(missing.load_failures[0].error, /ERR_MODULE_NOT_FOUND/);
+    assert.ok(missing.failed > 0);
+
+    const syntax = runOne(syntaxErrorFile);
+    assert.deepEqual(syntax.synthetic_files, []);
+    assert.equal(syntax.load_failures.length, 1);
+    assert.equal(syntax.load_failures[0].file, realpathSync.native(syntaxErrorFile));
+    assert.match(syntax.load_failures[0].error, /SyntaxError/);
+    assert.ok(syntax.failed > 0);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
