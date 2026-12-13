@@ -11,6 +11,9 @@ import { fileURLToPath } from "node:url";
 const extension = fileURLToPath(
   new URL("../../../src-tauri/resources/verity-extension.ts", import.meta.url),
 );
+const modelOverridesParityFixture = fileURLToPath(
+  new URL("../../../../crates/verity-core/tests/fixtures/model-overrides-parity.json", import.meta.url),
+);
 const verityTools = ["verity_cancel", "verity_cleanup", "verity_delegate", "verity_list_results"];
 const host = spawnSync("rustc", ["-vV"], { encoding: "utf8" }).stdout?.match(/^host: (.+)$/m)?.[1];
 assert.ok(host, "rustc must report the host target for the staged CLI test");
@@ -504,6 +507,90 @@ export default function probe(pi) {
       assert.equal(fgCase.result.task_id, "fg-zero");
       assert.equal(fgCase.result.lifecycle, "completed");
       assert.deepEqual(fgCase.wakes, []);
+    } finally {
+      lines.close();
+      child.kill();
+      await closed;
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("verity-extension buildModels matches shared model-overrides parity fixture", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "verity-pi-overrides-"));
+  const probe = join(dir, "probe-overrides.ts");
+  const resultPath = join(dir, "overrides-results.json");
+  try {
+    await writeFile(probe, `
+import { readFileSync, writeFileSync } from "node:fs";
+import { buildModels } from ${JSON.stringify(extension.replaceAll("\\", "/"))};
+
+export default function probe(pi) {
+  pi.on("session_start", async () => {
+    const { cases } = JSON.parse(readFileSync(${JSON.stringify(modelOverridesParityFixture.replaceAll("\\", "/"))}, "utf8"));
+    const results = cases.map((c) => {
+      const rawOverrides = Object.hasOwn(c, "model_overrides") ? c.model_overrides : undefined;
+      try {
+        const models = buildModels(c.models, rawOverrides).map((m) => ({
+          id: m.id,
+          context_window: m.contextWindow,
+          max_tokens: m.maxTokens,
+          reasoning: m.reasoning,
+          image_input: m.input.includes("image"),
+        }));
+        return { name: c.name, ok: true, models };
+      } catch (error) {
+        return { name: c.name, ok: false, error: String(error) };
+      }
+    });
+    writeFileSync(process.env.VERITY_TEST_TOOL_RESULT, JSON.stringify({ cases, results }));
+  });
+}
+`);
+    const child = spawn(process.execPath, [piCli, "--mode", "rpc", "--offline", "--no-session",
+      "--no-extensions", "--no-skills", "--no-prompt-templates", "--no-themes",
+      "-e", probe], {
+      cwd: dir,
+      env: {
+        PATH: process.env.PATH,
+        SystemRoot: process.env.SystemRoot,
+        HOME: dir,
+        USERPROFILE: dir,
+        TEMP: dir,
+        TMP: dir,
+        PI_CODING_AGENT_DIR: join(dir, "agent"),
+        PI_OFFLINE: "1",
+        VERITY_TEST_TOOL_RESULT: resultPath,
+        VERITY_DISABLE_SUBAGENT_TOOLS: "1",
+      },
+    });
+    const closed = new Promise((resolve) => child.once("close", resolve));
+    const lines = createInterface({ input: child.stdout });
+    try {
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("Timed out waiting for overrides probe")), 15_000);
+        lines.on("line", (line) => {
+          try {
+            const resp = JSON.parse(line);
+            if (resp.id === "overrides-check") { clearTimeout(timer); resolve(resp); }
+          } catch {}
+        });
+        child.once("error", reject);
+        child.stdin.write(JSON.stringify({ type: "get_available_models", id: "overrides-check" }) + "\n");
+      });
+      const { cases, results } = JSON.parse(await readFile(resultPath, "utf8"));
+      assert.equal(results.length, cases.length);
+      for (let i = 0; i < cases.length; i++) {
+        const c = cases[i];
+        const r = results[i];
+        if (c.valid) {
+          assert.equal(r.ok, true, `${c.name}: unexpected error ${r.error}`);
+          assert.deepEqual(r.models, c.expected, c.name);
+        } else {
+          assert.equal(r.ok, false, `${c.name}: expected rejection`);
+        }
+      }
     } finally {
       lines.close();
       child.kill();

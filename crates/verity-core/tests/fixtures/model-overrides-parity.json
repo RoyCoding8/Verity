@@ -1,0 +1,374 @@
+{
+  "cases": [
+    {
+      "name": "omitted_overrides",
+      "models": ["fixture"],
+      "valid": true,
+      "expected": [
+        {
+          "id": "fixture",
+          "context_window": 128000,
+          "max_tokens": 16384,
+          "reasoning": true,
+          "image_input": true
+        }
+      ]
+    },
+    {
+      "name": "empty_overrides_map",
+      "models": ["fixture"],
+      "model_overrides": {},
+      "valid": true,
+      "expected": [
+        {
+          "id": "fixture",
+          "context_window": 128000,
+          "max_tokens": 16384,
+          "reasoning": true,
+          "image_input": true
+        }
+      ]
+    },
+    {
+      "name": "empty_model_entry",
+      "models": ["fixture"],
+      "model_overrides": { "fixture": {} },
+      "valid": true,
+      "expected": [
+        {
+          "id": "fixture",
+          "context_window": 128000,
+          "max_tokens": 16384,
+          "reasoning": true,
+          "image_input": true
+        }
+      ]
+    },
+    {
+      "name": "explicit_all_fields",
+      "models": ["fixture"],
+      "model_overrides": {
+        "fixture": {
+          "context_window": 1000000,
+          "max_tokens": 65536,
+          "reasoning": false,
+          "image_input": false
+        }
+      },
+      "valid": true,
+      "expected": [
+        {
+          "id": "fixture",
+          "context_window": 1000000,
+          "max_tokens": 65536,
+          "reasoning": false,
+          "image_input": false
+        }
+      ]
+    },
+    {
+      "name": "small_window_clamp",
+      "models": ["fixture"],
+      "model_overrides": { "fixture": { "context_window": 8192 } },
+      "valid": true,
+      "expected": [
+        {
+          "id": "fixture",
+          "context_window": 8192,
+          "max_tokens": 8192,
+          "reasoning": true,
+          "image_input": true
+        }
+      ]
+    },
+    {
+      "name": "window_at_default_max_tokens_boundary",
+      "models": ["fixture"],
+      "model_overrides": { "fixture": { "context_window": 16384 } },
+      "valid": true,
+      "expected": [
+        {
+          "id": "fixture",
+          "context_window": 16384,
+          "max_tokens": 16384,
+          "reasoning": true,
+          "image_input": true
+        }
+      ]
+    },
+    {
+      "name": "window_above_default_max_tokens_boundary",
+      "models": ["fixture"],
+      "model_overrides": { "fixture": { "context_window": 16385 } },
+      "valid": true,
+      "expected": [
+        {
+          "id": "fixture",
+          "context_window": 16385,
+          "max_tokens": 16384,
+          "reasoning": true,
+          "image_input": true
+        }
+      ]
+    },
+    {
+      "name": "min_boundary_limits",
+      "models": ["fixture"],
+      "model_overrides": { "fixture": { "context_window": 1, "max_tokens": 1 } },
+      "valid": true,
+      "expected": [
+        {
+          "id": "fixture",
+          "context_window": 1,
+          "max_tokens": 1,
+          "reasoning": true,
+          "image_input": true
+        }
+      ]
+    },
+    {
+      "name": "max_u32_boundary_limits",
+      "models": ["fixture"],
+      "model_overrides": {
+        "fixture": {
+          "context_window": 4294967295,
+          "max_tokens": 4294967295
+        }
+      },
+      "valid": true,
+      "expected": [
+        {
+          "id": "fixture",
+          "context_window": 4294967295,
+          "max_tokens": 4294967295,
+          "reasoning": true,
+          "image_input": true
+        }
+      ]
+    },
+    {
+      "name": "max_tokens_equals_default_context_window",
+      "models": ["fixture"],
+      "model_overrides": { "fixture": { "max_tokens": 128000 } },
+      "valid": true,
+      "expected": [
+        {
+          "id": "fixture",
+          "context_window": 128000,
+          "max_tokens": 128000,
+          "reasoning": true,
+          "image_input": true
+        }
+      ]
+    },
+    {
+      "name": "prototype_model_names_with_empty_overrides",
+      "models": ["toString", "constructor"],
+      "model_overrides": {},
+      "valid": true,
+      "expected": [
+        {
+          "id": "toString",
+          "context_window": 128000,
+          "max_tokens": 16384,
+          "reasoning": true,
+          "image_input": true
+        },
+        {
+          "id": "constructor",
+          "context_window": 128000,
+          "max_tokens": 16384,
+          "reasoning": true,
+          "image_input": true
+        }
+      ]
+    },
+    {
+      "name": "prototype_model_name_with_explicit_override",
+      "models": ["toString"],
+      "model_overrides": {
+        "toString": { "context_window": 4096, "reasoning": false }
+      },
+      "valid": true,
+      "expected": [
+        {
+          "id": "toString",
+          "context_window": 4096,
+          "max_tokens": 4096,
+          "reasoning": false,
+          "image_input": true
+        }
+      ]
+    },
+    {
+      "name": "non_object_container_null",
+      "models": ["fixture"],
+      "model_overrides": null,
+      "valid": false
+    },
+    {
+      "name": "non_object_container_array",
+      "models": ["fixture"],
+      "model_overrides": [],
+      "valid": false
+    },
+    {
+      "name": "non_object_container_string",
+      "models": ["fixture"],
+      "model_overrides": "invalid",
+      "valid": false
+    },
+    {
+      "name": "non_object_container_number",
+      "models": ["fixture"],
+      "model_overrides": 42,
+      "valid": false
+    },
+    {
+      "name": "non_object_container_boolean",
+      "models": ["fixture"],
+      "model_overrides": true,
+      "valid": false
+    },
+    {
+      "name": "positional_array_entry",
+      "models": ["fixture"],
+      "model_overrides": { "fixture": [8192, 2048, false, false] },
+      "valid": false
+    },
+    {
+      "name": "empty_array_entry",
+      "models": ["fixture"],
+      "model_overrides": { "fixture": [] },
+      "valid": false
+    },
+    {
+      "name": "null_entry",
+      "models": ["fixture"],
+      "model_overrides": { "fixture": null },
+      "valid": false
+    },
+    {
+      "name": "primitive_entry",
+      "models": ["fixture"],
+      "model_overrides": { "fixture": 8192 },
+      "valid": false
+    },
+    {
+      "name": "null_context_window",
+      "models": ["fixture"],
+      "model_overrides": { "fixture": { "context_window": null } },
+      "valid": false
+    },
+    {
+      "name": "null_max_tokens",
+      "models": ["fixture"],
+      "model_overrides": { "fixture": { "max_tokens": null } },
+      "valid": false
+    },
+    {
+      "name": "null_reasoning",
+      "models": ["fixture"],
+      "model_overrides": { "fixture": { "reasoning": null } },
+      "valid": false
+    },
+    {
+      "name": "null_image_input",
+      "models": ["fixture"],
+      "model_overrides": { "fixture": { "image_input": null } },
+      "valid": false
+    },
+    {
+      "name": "unknown_override_field_camel_case",
+      "models": ["fixture"],
+      "model_overrides": { "fixture": { "contextWindow": 8192 } },
+      "valid": false
+    },
+    {
+      "name": "unknown_override_field_prototype_toString",
+      "models": ["fixture"],
+      "model_overrides": { "fixture": { "toString": 1 } },
+      "valid": false
+    },
+    {
+      "name": "unknown_override_field_prototype_constructor",
+      "models": ["fixture"],
+      "model_overrides": { "fixture": { "constructor": 1 } },
+      "valid": false
+    },
+    {
+      "name": "unknown_model_key",
+      "models": ["fixture"],
+      "model_overrides": { "other": { "context_window": 8192 } },
+      "valid": false
+    },
+    {
+      "name": "unknown_model_key_toString",
+      "models": ["fixture"],
+      "model_overrides": { "toString": { "context_window": 8192 } },
+      "valid": false
+    },
+    {
+      "name": "unknown_model_key_constructor",
+      "models": ["fixture"],
+      "model_overrides": { "constructor": {} },
+      "valid": false
+    },
+    {
+      "name": "zero_context_window",
+      "models": ["fixture"],
+      "model_overrides": { "fixture": { "context_window": 0 } },
+      "valid": false
+    },
+    {
+      "name": "zero_max_tokens",
+      "models": ["fixture"],
+      "model_overrides": { "fixture": { "max_tokens": 0 } },
+      "valid": false
+    },
+    {
+      "name": "negative_context_window",
+      "models": ["fixture"],
+      "model_overrides": { "fixture": { "context_window": -1 } },
+      "valid": false
+    },
+    {
+      "name": "fractional_max_tokens",
+      "models": ["fixture"],
+      "model_overrides": { "fixture": { "max_tokens": 1.5 } },
+      "valid": false
+    },
+    {
+      "name": "overflow_u32_context_window",
+      "models": ["fixture"],
+      "model_overrides": { "fixture": { "context_window": 4294967296 } },
+      "valid": false
+    },
+    {
+      "name": "max_tokens_exceeds_context_window",
+      "models": ["fixture"],
+      "model_overrides": {
+        "fixture": { "context_window": 8192, "max_tokens": 8193 }
+      },
+      "valid": false
+    },
+    {
+      "name": "max_tokens_exceeds_default_context_window",
+      "models": ["fixture"],
+      "model_overrides": { "fixture": { "max_tokens": 128001 } },
+      "valid": false
+    },
+    {
+      "name": "string_reasoning",
+      "models": ["fixture"],
+      "model_overrides": { "fixture": { "reasoning": "yes" } },
+      "valid": false
+    },
+    {
+      "name": "number_image_input",
+      "models": ["fixture"],
+      "model_overrides": { "fixture": { "image_input": 1 } },
+      "valid": false
+    }
+  ]
+}

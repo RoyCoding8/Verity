@@ -713,4 +713,88 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn model_overrides_match_shared_parity_fixture() {
+        const FIXTURE: &str = include_str!(
+            "../../../../crates/verity-core/tests/fixtures/model-overrides-parity.json"
+        );
+        let parsed: serde_json::Value =
+            serde_json::from_str(FIXTURE).expect("valid parity fixture json");
+        let cases = parsed["cases"]
+            .as_array()
+            .expect("parity fixture must have cases array");
+        assert!(!cases.is_empty());
+
+        for case in cases {
+            let name = case["name"].as_str().expect("case name");
+            let valid = case["valid"].as_bool().expect("case valid flag");
+            let mut profile = serde_json::Map::new();
+            profile.insert("id".into(), serde_json::json!("parity"));
+            profile.insert("name".into(), serde_json::json!("Parity"));
+            profile.insert("api".into(), serde_json::json!("openai-completions"));
+            profile.insert("base_url".into(), serde_json::json!("http://127.0.0.1:11434/v1"));
+            profile.insert("models".into(), case["models"].clone());
+            if let Some(overrides) = case.get("model_overrides") {
+                profile.insert("model_overrides".into(), overrides.clone());
+            }
+            let profile_val = serde_json::Value::Object(profile);
+            let raw_store = serde_json::json!({ "profiles": [profile_val.clone()] });
+
+            let from_json = ProviderStore::from_json(&raw_store.to_string());
+            let mut store = ProviderStore::default();
+            let from_upsert = serde_json::from_value::<ProviderProfileInput>(profile_val)
+                .map_err(|e| e.to_string())
+                .and_then(|input| store.upsert(input));
+
+            if valid {
+                let loaded = from_json.unwrap_or_else(|e| panic!("{name}: from_json failed: {e}"));
+                let upserted = from_upsert.unwrap_or_else(|e| panic!("{name}: upsert failed: {e}"));
+                let expected = case["expected"]
+                    .as_array()
+                    .unwrap_or_else(|| panic!("{name}: missing expected array"));
+                for model in expected {
+                    let id = model["id"].as_str().expect("expected model id");
+                    let loaded_ov = loaded.profiles[0].model_overrides.get(id);
+                    let upserted_ov = upserted.model_overrides.get(id);
+                    assert_eq!(loaded_ov, upserted_ov, "{name}: {id} load/upsert mismatch");
+                    let context_window = loaded_ov.and_then(|o| o.context_window).unwrap_or(128000);
+                    let max_tokens = loaded_ov
+                        .and_then(|o| o.max_tokens)
+                        .unwrap_or(16384.min(context_window));
+                    let reasoning = loaded_ov.and_then(|o| o.reasoning).unwrap_or(true);
+                    let image_input = loaded_ov.and_then(|o| o.image_input).unwrap_or(true);
+                    assert_eq!(
+                        u64::from(context_window),
+                        model["context_window"].as_u64().unwrap(),
+                        "{name}: {id} context_window"
+                    );
+                    assert_eq!(
+                        u64::from(max_tokens),
+                        model["max_tokens"].as_u64().unwrap(),
+                        "{name}: {id} max_tokens"
+                    );
+                    assert_eq!(
+                        reasoning,
+                        model["reasoning"].as_bool().unwrap(),
+                        "{name}: {id} reasoning"
+                    );
+                    assert_eq!(
+                        image_input,
+                        model["image_input"].as_bool().unwrap(),
+                        "{name}: {id} image_input"
+                    );
+                }
+            } else {
+                assert!(
+                    from_json.is_err(),
+                    "{name}: expected from_json to reject invalid overrides"
+                );
+                assert!(
+                    from_upsert.is_err(),
+                    "{name}: expected upsert to reject invalid overrides"
+                );
+            }
+        }
+    }
 }

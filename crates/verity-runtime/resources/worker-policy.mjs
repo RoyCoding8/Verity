@@ -142,6 +142,13 @@ const apiMap = Object.freeze({
   openai_compatible: "openai-completions", custom: "openai-completions",
   anthropic: "anthropic-messages", google: "google-generative-ai",
 });
+const allowedOverrideKeys = new Set(["context_window", "max_tokens", "reasoning", "image_input"]);
+
+function isPlainObject(value) {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
 
 export function selectedProvider(env) {
   const entries = JSON.parse(env.VERITY_DESKTOP_PROVIDERS || "[]");
@@ -162,22 +169,47 @@ export function selectedProvider(env) {
   const api = typeof entry.api === "string" && entry.api.trim() ? entry.api.trim() : "openai-completions";
   const models = Array.isArray(entry.models) ? [...new Set(entry.models.filter((v) => typeof v === "string").map((v) => v.trim()).filter(Boolean))] : [];
   if (!models.length) deny("selected custom provider has no models");
+  let rawOverrides = {};
+  if (entry.model_overrides !== undefined) {
+    if (!isPlainObject(entry.model_overrides)) deny("invalid model_overrides");
+    const modelSet = new Set(models);
+    for (const key of Object.keys(entry.model_overrides)) {
+      if (!modelSet.has(key)) deny(`model overrides reference unknown model '${key}'`);
+    }
+    rawOverrides = entry.model_overrides;
+  }
   return { id, config: {
     name: typeof entry.name === "string" && entry.name.trim() ? entry.name.trim() : id,
     baseUrl, api: Object.hasOwn(apiMap, api) ? apiMap[api] : api,
     apiKey: keyName ? `$${keyName}` : "verity-no-key",
     models: models.map((id) => {
-      const overrides = entry.model_overrides?.[id] ?? {};
-      const contextWindow = overrides.context_window ?? 128000;
-      const maxTokens = overrides.max_tokens ?? Math.min(16384, contextWindow);
-      if (!Number.isInteger(contextWindow) || contextWindow <= 0 || contextWindow > 0xffffffff ||
-          !Number.isInteger(maxTokens) || maxTokens <= 0 || maxTokens > contextWindow ||
-          (overrides.reasoning !== undefined && typeof overrides.reasoning !== "boolean") ||
-          (overrides.image_input !== undefined && typeof overrides.image_input !== "boolean")) {
+      let overrides = {};
+      if (Object.hasOwn(rawOverrides, id)) {
+        const settings = rawOverrides[id];
+        if (!isPlainObject(settings)) deny(`invalid model overrides for ${id}`);
+        overrides = settings;
+      }
+      for (const key of Object.keys(overrides)) {
+        if (!allowedOverrideKeys.has(key)) deny(`invalid model overrides for ${id}`);
+      }
+      const contextWindow = Object.hasOwn(overrides, "context_window") ? overrides.context_window : 128000;
+      if (typeof contextWindow !== "number" || !Number.isInteger(contextWindow) || contextWindow <= 0 || contextWindow > 0xffffffff) {
         deny(`invalid model overrides for ${id}`);
       }
-      return { id, name: id, reasoning: overrides.reasoning !== false,
-        input: overrides.image_input === false ? ["text"] : ["text", "image"],
+      const maxTokens = Object.hasOwn(overrides, "max_tokens") ? overrides.max_tokens : Math.min(16384, contextWindow);
+      if (typeof maxTokens !== "number" || !Number.isInteger(maxTokens) || maxTokens <= 0 || maxTokens > contextWindow) {
+        deny(`invalid model overrides for ${id}`);
+      }
+      if (Object.hasOwn(overrides, "reasoning") && typeof overrides.reasoning !== "boolean") {
+        deny(`invalid model overrides for ${id}`);
+      }
+      if (Object.hasOwn(overrides, "image_input") && typeof overrides.image_input !== "boolean") {
+        deny(`invalid model overrides for ${id}`);
+      }
+      const reasoning = Object.hasOwn(overrides, "reasoning") ? overrides.reasoning : true;
+      const imageInput = Object.hasOwn(overrides, "image_input") ? overrides.image_input : true;
+      return { id, name: id, reasoning,
+        input: imageInput ? ["text", "image"] : ["text"],
         cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow, maxTokens };
     }),
   } };

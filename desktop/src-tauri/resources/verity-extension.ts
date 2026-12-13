@@ -40,8 +40,18 @@ interface RawProviderEntry {
   api_key_env?: unknown;
 }
 
+const ALLOWED_OVERRIDE_KEYS = new Set(["context_window", "max_tokens", "reasoning", "image_input"]);
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (!isRecord(value)) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
 }
 
 function resolvePiApi(rawApi: unknown): string {
@@ -55,11 +65,36 @@ function resolvePiApi(rawApi: unknown): string {
   return API_MAP[normalized] || normalized;
 }
 
-function buildModels(rawModels: unknown, rawOverrides: unknown) {
-  if (!Array.isArray(rawModels)) {
-    return [];
-  }
+export function buildModels(rawModels: unknown, rawOverrides: unknown) {
+  const modelIds: string[] = [];
   const seen = new Set<string>();
+  if (Array.isArray(rawModels)) {
+    for (const item of rawModels) {
+      if (typeof item !== "string") {
+        continue;
+      }
+      const id = item.trim();
+      if (!id || seen.has(id)) {
+        continue;
+      }
+      seen.add(id);
+      modelIds.push(id);
+    }
+  }
+
+  let validatedOverrides: Record<string, unknown> = {};
+  if (rawOverrides !== undefined) {
+    if (!isPlainObject(rawOverrides)) {
+      throw new Error("Invalid model_overrides");
+    }
+    for (const key of Object.keys(rawOverrides)) {
+      if (!seen.has(key)) {
+        throw new Error(`Model overrides reference unknown model '${key}'`);
+      }
+    }
+    validatedOverrides = rawOverrides;
+  }
+
   const models: Array<{
     id: string;
     name: string;
@@ -74,30 +109,59 @@ function buildModels(rawModels: unknown, rawOverrides: unknown) {
     contextWindow: number;
     maxTokens: number;
   }> = [];
-  for (const item of rawModels) {
-    if (typeof item !== "string") {
-      continue;
+  for (const id of modelIds) {
+    let overrides: Record<string, unknown> = {};
+    if (Object.hasOwn(validatedOverrides, id)) {
+      const settings = validatedOverrides[id];
+      if (!isPlainObject(settings)) {
+        throw new Error(`Invalid model overrides for ${id}`);
+      }
+      overrides = settings;
     }
-    const id = item.trim();
-    if (!id || seen.has(id)) {
-      continue;
+    for (const key of Object.keys(overrides)) {
+      if (!ALLOWED_OVERRIDE_KEYS.has(key)) {
+        throw new Error(`Invalid model overrides for ${id}`);
+      }
     }
-    seen.add(id);
-    const settings = isRecord(rawOverrides) && Object.hasOwn(rawOverrides, id) ? rawOverrides[id] : undefined;
-    const overrides = isRecord(settings) ? settings : {};
-    const contextWindow = overrides.context_window ?? DEFAULT_CONTEXT_WINDOW;
-    const maxTokens = overrides.max_tokens ?? Math.min(DEFAULT_MAX_TOKENS, Number(contextWindow));
-    if (typeof contextWindow !== "number" || !Number.isInteger(contextWindow) || contextWindow <= 0 || contextWindow > 0xffffffff ||
-        typeof maxTokens !== "number" || !Number.isInteger(maxTokens) || maxTokens <= 0 || maxTokens > contextWindow ||
-        (overrides.reasoning !== undefined && typeof overrides.reasoning !== "boolean") ||
-        (overrides.image_input !== undefined && typeof overrides.image_input !== "boolean")) {
+    const contextWindow = Object.hasOwn(overrides, "context_window")
+      ? overrides.context_window
+      : DEFAULT_CONTEXT_WINDOW;
+    if (
+      typeof contextWindow !== "number" ||
+      !Number.isInteger(contextWindow) ||
+      contextWindow <= 0 ||
+      contextWindow > 0xffffffff
+    ) {
       throw new Error(`Invalid model overrides for ${id}`);
     }
+    const maxTokens = Object.hasOwn(overrides, "max_tokens")
+      ? overrides.max_tokens
+      : Math.min(DEFAULT_MAX_TOKENS, contextWindow);
+    if (
+      typeof maxTokens !== "number" ||
+      !Number.isInteger(maxTokens) ||
+      maxTokens <= 0 ||
+      maxTokens > contextWindow
+    ) {
+      throw new Error(`Invalid model overrides for ${id}`);
+    }
+    if (Object.hasOwn(overrides, "reasoning") && typeof overrides.reasoning !== "boolean") {
+      throw new Error(`Invalid model overrides for ${id}`);
+    }
+    if (Object.hasOwn(overrides, "image_input") && typeof overrides.image_input !== "boolean") {
+      throw new Error(`Invalid model overrides for ${id}`);
+    }
+    const reasoning = Object.hasOwn(overrides, "reasoning")
+      ? (overrides.reasoning as boolean)
+      : true;
+    const imageInput = Object.hasOwn(overrides, "image_input")
+      ? (overrides.image_input as boolean)
+      : true;
     models.push({
       id,
       name: id,
-      reasoning: overrides.reasoning !== false,
-      input: overrides.image_input === false ? ["text"] : ["text", "image"],
+      reasoning,
+      input: imageInput ? ["text", "image"] : ["text"],
       cost: { ...DEFAULT_COST },
       contextWindow,
       maxTokens,

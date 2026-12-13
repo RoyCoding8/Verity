@@ -225,6 +225,35 @@ test("malformed/multiple providers and absent or unrelated credentials fail clos
   for (const raw of bad) assert.throws(() => selectedProvider({ VERITY_DESKTOP_PROVIDERS: raw, OTHER_KEY: "fixture-only" }));
 });
 
+test("model_overrides match shared parity fixture corpus", () => {
+  const fixturePath = fileURLToPath(
+    new URL("../../verity-core/tests/fixtures/model-overrides-parity.json", import.meta.url),
+  );
+  const { cases } = JSON.parse(fs.readFileSync(fixturePath, "utf8"));
+  assert.ok(cases.length > 0);
+  for (const c of cases) {
+    const entry = { ...providerEntry, models: c.models };
+    if (Object.hasOwn(c, "model_overrides")) entry.model_overrides = c.model_overrides;
+    const raw = JSON.stringify([entry]);
+    if (c.valid) {
+      const provider = selectedProvider({ VERITY_DESKTOP_PROVIDERS: raw });
+      assert.deepEqual(
+        provider.config.models.map((m) => ({
+          id: m.id,
+          context_window: m.contextWindow,
+          max_tokens: m.maxTokens,
+          reasoning: m.reasoning,
+          image_input: m.input.includes("image"),
+        })),
+        c.expected,
+        c.name,
+      );
+    } else {
+      assert.throws(() => selectedProvider({ VERITY_DESKTOP_PROVIDERS: raw }), c.name);
+    }
+  }
+});
+
 function findPi() {
   if (process.env.VERITY_PI_CLI) return process.env.VERITY_PI_CLI;
   for (const dir of (process.env.PATH || "").split(path.delimiter)) {

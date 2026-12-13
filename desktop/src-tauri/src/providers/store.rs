@@ -19,17 +19,89 @@ pub enum ProviderApi {
     GoogleGenerativeAi,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct ModelOverrides {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub context_window: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub image_input: Option<bool>,
+}
+
+impl<'de> Deserialize<'de> for ModelOverrides {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(field_identifier, rename_all = "snake_case")]
+        enum Field {
+            ContextWindow,
+            MaxTokens,
+            Reasoning,
+            ImageInput,
+        }
+
+        struct ModelOverridesVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for ModelOverridesVisitor {
+            type Value = ModelOverrides;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a model overrides JSON object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut overrides = ModelOverrides::default();
+                while let Some(key) = map.next_key::<Field>()? {
+                    match key {
+                        Field::ContextWindow => {
+                            if overrides.context_window.is_some() {
+                                return Err(serde::de::Error::duplicate_field("context_window"));
+                            }
+                            overrides.context_window = Some(map.next_value::<u32>()?);
+                        }
+                        Field::MaxTokens => {
+                            if overrides.max_tokens.is_some() {
+                                return Err(serde::de::Error::duplicate_field("max_tokens"));
+                            }
+                            overrides.max_tokens = Some(map.next_value::<u32>()?);
+                        }
+                        Field::Reasoning => {
+                            if overrides.reasoning.is_some() {
+                                return Err(serde::de::Error::duplicate_field("reasoning"));
+                            }
+                            overrides.reasoning = Some(map.next_value::<bool>()?);
+                        }
+                        Field::ImageInput => {
+                            if overrides.image_input.is_some() {
+                                return Err(serde::de::Error::duplicate_field("image_input"));
+                            }
+                            overrides.image_input = Some(map.next_value::<bool>()?);
+                        }
+                    }
+                }
+                Ok(overrides)
+            }
+        }
+
+        deserializer.deserialize_map(ModelOverridesVisitor)
+    }
+}
+
+fn deserialize_present_model_overrides<'de, D>(
+    deserializer: D,
+) -> Result<Option<ModelOverrideMap>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    ModelOverrideMap::deserialize(deserializer).map(Some)
 }
 
 type ModelOverrideMap = BTreeMap<String, ModelOverrides>;
@@ -116,7 +188,7 @@ pub struct ProviderProfileInput {
     pub sign_in_url: Option<String>,
     #[serde(default)]
     pub models: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_present_model_overrides")]
     pub model_overrides: Option<ModelOverrideMap>,
     #[serde(default)]
     pub api_key: Option<String>,
