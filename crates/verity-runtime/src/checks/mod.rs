@@ -47,6 +47,84 @@ pub fn failure(id: &str, reason: impl Into<String>) -> CheckResult {
         scope: None,
         assumptions: vec![],
         bounds: vec![],
+        counterexamples: Vec::new(),
+    }
+}
+
+pub(super) fn text_evidence_digest(text: &str) -> String {
+    verity_core::SpecDigest::of_spec(text).to_hex()
+}
+
+pub(super) fn capture_evidence_digest(output: &Capture) -> String {
+    let mut combined = String::with_capacity(output.stdout.len() + output.stderr.len() + 32);
+    combined.push_str(&output.status.to_string());
+    combined.push('\n');
+    combined.push_str(&output.stdout);
+    combined.push_str("\n---stderr---\n");
+    combined.push_str(&output.stderr);
+    verity_core::SpecDigest::of_spec(&combined).to_hex()
+}
+
+pub(super) fn files_evidence_digest(files: &[String], fallback: &str) -> String {
+    let mut entries = Vec::new();
+    for file in files {
+        if let Ok(bytes) = fs::read(file) {
+            let label = Path::new(file)
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| file.replace('\\', "/"));
+            entries.push((label, bytes));
+        }
+    }
+    if entries.is_empty() {
+        return text_evidence_digest(fallback);
+    }
+    entries.sort();
+    let mut combined = String::new();
+    for (label, bytes) in entries {
+        combined.push_str(&label);
+        combined.push('\n');
+        combined.push_str(&String::from_utf8_lossy(&bytes));
+        combined.push('\n');
+    }
+    text_evidence_digest(&combined)
+}
+
+pub(super) fn compact_line(text: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut count = 0usize;
+    for word in text.split_whitespace() {
+        if count > 0 {
+            if count + 1 >= max_chars {
+                break;
+            }
+            out.push(' ');
+            count += 1;
+        }
+        for ch in word.chars() {
+            if count >= max_chars {
+                return out;
+            }
+            out.push(ch);
+            count += 1;
+        }
+    }
+    out
+}
+
+pub(super) fn classify_infrastructure_code(reason: &str) -> &'static str {
+    if reason.starts_with("unavailable:") {
+        "tool_unavailable"
+    } else if reason.contains("wall-clock timeout") {
+        "timeout"
+    } else if reason == "cancelled" {
+        "cancelled"
+    } else if reason.contains("hygiene") {
+        "hygiene_rejected"
+    } else if reason.contains("artifact") {
+        "artifact_invalid"
+    } else {
+        "checker_blocked"
     }
 }
 
@@ -150,8 +228,8 @@ pub(super) fn version(
     let output = run(context, deadline, command(program, cwd).args(args), stem)?;
     if !output.status.success() {
         return Err(format!(
-            "unavailable: {program} version query failed ({}): {}{}",
-            output.status, output.stdout, output.stderr
+            "unavailable: {program} version query failed ({}; see evidence logs for {stem})",
+            output.status
         ));
     }
     let version = format!("{}{}", output.stdout, output.stderr)
@@ -706,15 +784,15 @@ mod tests {
         output.stderr = "checker error".into();
         let reason = validate_tlc_capture(&output).unwrap_err();
         assert!(reason.contains(&output.status.to_string()), "{reason}");
-        assert!(reason.contains(&output.stdout), "{reason}");
-        assert!(reason.contains(&output.stderr), "{reason}");
+        assert!(reason.contains("checker error"), "{reason}");
         output.stdout = format!("{}stdout-omitted", "界".repeat(4096));
         output.stderr = format!("{}stderr-omitted", "é".repeat(4096));
         let reason = validate_tlc_capture(&output).unwrap_err();
-        assert!(reason.contains(&"界".repeat(4096)));
-        assert!(reason.contains(&"é".repeat(4096)));
-        assert!(!reason.contains("omitted"));
-        assert!(reason.chars().count() < 8500);
+        assert!(reason.contains(&output.status.to_string()), "{reason}");
+        assert!(!reason.contains(&"界".repeat(256)), "{reason}");
+        assert!(!reason.contains(&"é".repeat(256)), "{reason}");
+        assert!(!reason.contains("omitted"), "{reason}");
+        assert!(reason.chars().count() < 512, "{reason}");
     }
 
     #[test]
@@ -761,7 +839,7 @@ mod tests {
             assert!(error.contains(&output.stderr), "{error}");
         }
         output.stderr = "diagnostic\n".repeat(1000);
-        assert!(python_report(&output).unwrap_err().len() < 4500);
+        assert!(python_report(&output).unwrap_err().len() < 512);
         output.stdout = "VERITY_RESULT=invalid\n".into();
         assert!(python_report(&output)
             .unwrap_err()
@@ -1030,5 +1108,202 @@ mod tests {
         let result = run_formal(&context, &check, 0);
         assert_eq!(result.outcome, CheckingOutcome::Failed, "{result:?}");
         assert_eq!((result.executed, result.failed), (1, 1), "{result:?}");
+        assert_eq!(result.counterexamples.len(), 1, "{result:?}");
+        assert_eq!(result.counterexamples[0].validate(), Ok(()));
+        assert!(
+            matches!(
+                &result.counterexamples[0],
+                CounterexampleV1::ProofObligation {
+                    check_id,
+                    obligation,
+                    ..
+                } if check_id == "verus-fail-count" && obligation == "req"
+            ),
+            "{result:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn formal_adapters_emit_structured_counterexamples_without_embedding_raw_stderr() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct RestoreEnv(&'static str, Option<std::ffi::OsString>);
+        impl Drop for RestoreEnv {
+            fn drop(&mut self) {
+                match self.1.take() {
+                    Some(val) => std::env::set_var(self.0, val),
+                    None => std::env::remove_var(self.0),
+                }
+            }
+        }
+
+        // 1. Unavailable formal tool (TLAPS) -> InfrastructureBlocked with valid 64-hex digest.
+        let sb = CheckSandbox::git_repo(&[("Spec.tla", "---- MODULE Spec ----\n====\n")], false);
+        let cancelled = AtomicBool::new(false);
+        let context = sb.context(Duration::from_secs(5), &cancelled);
+        let tlaps_check = formal_check(
+            "tlaps-unavail",
+            FormalAdapter::Tlaps,
+            ".",
+            &["Spec.tla"],
+            vec![obligation("Safety")],
+            vec![ContractArtifact {
+                path: "Spec.tla".into(),
+                content: "---- MODULE Spec ----\n====\n".into(),
+            }],
+        );
+        let tlaps_res = run_formal(&context, &tlaps_check, 0);
+        assert_eq!(tlaps_res.outcome, CheckingOutcome::Failed);
+        assert!(tlaps_res.unavailable);
+        assert_eq!(tlaps_res.counterexamples.len(), 1, "{tlaps_res:?}");
+        assert_eq!(tlaps_res.counterexamples[0].validate(), Ok(()));
+        assert!(
+            matches!(
+                &tlaps_res.counterexamples[0],
+                CounterexampleV1::InfrastructureBlocked { tool, code, .. }
+                    if tool == "tlaps" && code == "tool_unavailable"
+            ),
+            "{tlaps_res:?}"
+        );
+
+        // 2. Kani assertion counterexample -> BoundedAssertion without embedding 4 KiB stderr.
+        let kani_src = "\n\n\n\n\n\n\n\n\n#[kani::proof]\nfn verify_failure() {\n    assert!(false);\n}\n";
+        let kani_sb = CheckSandbox::git_repo(&[("proof.rs", kani_src)], true);
+        let fixture_path = kani_sb.root.join("kani-failure-fixture.json");
+        fs::write(
+            &fixture_path,
+            include_str!("../../../verity-core/tests/fixtures/kani-0.68.0-failure.json"),
+        )
+        .unwrap();
+        let fake_kani = kani_sb.root.join("fake-kani.sh");
+        let kani_script = format!(
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'kani 0.68.0'; exit 0; fi\n\
+report=\"\"\n\
+while [ $# -gt 0 ]; do\n\
+  if [ \"$1\" = \"--export-json\" ]; then report=\"$2\"; shift 2; else shift; fi\n\
+done\n\
+printf '%s\\n' \"{}\" >&2\n\
+cp \"{}\" \"$report\"\n\
+exit 1\n",
+            "K".repeat(4500),
+            fixture_path.display()
+        );
+        fs::write(&fake_kani, kani_script).unwrap();
+        fs::set_permissions(&fake_kani, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let _restore_kani = RestoreEnv("VERITY_KANI", std::env::var_os("VERITY_KANI"));
+        std::env::set_var("VERITY_KANI", &fake_kani);
+
+        let kani_check = formal_check(
+            "kani-ce",
+            FormalAdapter::Kani,
+            ".",
+            &["proof.rs"],
+            vec![obligation("verify_failure")],
+            vec![ContractArtifact {
+                path: "proof.rs".into(),
+                content: kani_src.into(),
+            }],
+        );
+        let kani_ctx = kani_sb.context(Duration::from_secs(10), &cancelled);
+        let kani_res = run_formal(&kani_ctx, &kani_check, 0);
+        assert_eq!(kani_res.outcome, CheckingOutcome::Failed, "{kani_res:?}");
+        assert!(!kani_res.reason.contains(&"K".repeat(256)), "{kani_res:?}");
+        assert!(kani_res.reason.len() < 512, "{kani_res:?}");
+        assert_eq!(kani_res.counterexamples.len(), 1, "{kani_res:?}");
+        assert_eq!(kani_res.counterexamples[0].validate(), Ok(()));
+        assert!(
+            matches!(
+                &kani_res.counterexamples[0],
+                CounterexampleV1::BoundedAssertion { check_id, harness, .. }
+                    if check_id == "kani-ce" && harness == "verify_failure"
+            ),
+            "{kani_res:?}"
+        );
+    }
+
+    #[test]
+    fn tlc_counterexample_extraction_emits_valid_state_trace_without_raw_4k_stderr() {
+        #[cfg(unix)]
+        use std::os::unix::process::ExitStatusExt;
+        #[cfg(windows)]
+        use std::os::windows::process::ExitStatusExt;
+
+        let output = Capture {
+            status: std::process::ExitStatus::from_raw(256),
+            stdout: format!(
+                "TLC2 Version 2.18\nError: Invariant Safety is violated.\nState 1: <Initial predicate>\n/\\ x = 0\nState 2: <Next>\n/\\ x = -1\n{}",
+                "T".repeat(4500)
+            ),
+            stderr: "E".repeat(4500),
+        };
+        let ce = super::formal::extract_tlc_counterexample(
+            "tlc-1",
+            &[obligation("Safety")],
+            &output,
+            ClaimScope::Model,
+        );
+        assert_eq!(ce.validate(), Ok(()));
+        match ce {
+            CounterexampleV1::StateTrace {
+                check_id,
+                property,
+                steps,
+                scope,
+                ..
+            } => {
+                assert_eq!(check_id, "tlc-1");
+                assert!(property.contains("Safety"), "{property}");
+                assert_eq!(scope, ClaimScope::Model);
+                assert!(steps.len() >= 2, "{steps:?}");
+                assert!(steps.iter().all(|s| s.len() <= 240));
+            }
+            other => panic!("expected StateTrace, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn files_evidence_digest_is_path_independent_and_sensitive_to_name_and_content() {
+        let sb = CheckSandbox::new();
+        let dir_a = sb.root.join("worktree-alpha/evidence");
+        let dir_b = sb.root.join("nested/worktree-beta/evidence");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+
+        let write = |dir: &Path, name: &str, body: &str| {
+            let path = dir.join(name);
+            fs::write(&path, body).unwrap();
+            path.to_string_lossy().into_owned()
+        };
+
+        let files_a = vec![
+            write(&dir_a, "checker.stdout", "violation at step 2\n"),
+            write(&dir_a, "checker.stderr", "exit status 1\n"),
+        ];
+        let files_b = vec![
+            write(&dir_b, "checker.stderr", "exit status 1\n"),
+            write(&dir_b, "checker.stdout", "violation at step 2\n"),
+        ];
+
+        let digest_a = files_evidence_digest(&files_a, "fallback");
+        let digest_b = files_evidence_digest(&files_b, "fallback");
+        assert_eq!(digest_a.len(), 64);
+        assert!(digest_a
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+        assert_eq!(digest_a, digest_b);
+
+        let diff_content = vec![
+            write(&dir_b, "checker.stdout", "violation at step 3\n"),
+            files_b[0].clone(),
+        ];
+        assert_ne!(files_evidence_digest(&diff_content, "fallback"), digest_a);
+
+        let diff_name = vec![
+            write(&dir_b, "report.stdout", "violation at step 2\n"),
+            files_b[0].clone(),
+        ];
+        assert_ne!(files_evidence_digest(&diff_name, "fallback"), digest_a);
     }
 }

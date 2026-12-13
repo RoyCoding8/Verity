@@ -1,7 +1,8 @@
 use super::baseline::resolve_cargo_targets;
 use super::{
-    checker_program, command, evidence_files, external_native_path, failure,
-    finalize_check_outcome, inside, run, version, CheckContext,
+    capture_evidence_digest, checker_program, classify_infrastructure_code, command, compact_line,
+    evidence_files, external_native_path, failure, files_evidence_digest, finalize_check_outcome,
+    inside, run, version, CheckContext,
 };
 use crate::process::{Capture, Deadline};
 use serde_json::Value;
@@ -10,7 +11,31 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use verity_core::check_policy::{accept_counts, parse_libtest};
-use verity_core::delegation::{CheckResult, CheckingOutcome, TestAdapter, TestCheck};
+use verity_core::delegation::{
+    CheckResult, CheckingOutcome, ClaimScope, CounterexampleV1, ReplayStatus, TestAdapter,
+    TestCheck,
+};
+
+fn test_adapter_name(adapter: TestAdapter) -> &'static str {
+    match adapter {
+        TestAdapter::Node => "node",
+        TestAdapter::Vitest => "vitest",
+        TestAdapter::Pytest => "pytest",
+        TestAdapter::Unittest => "unittest",
+        TestAdapter::Cargo => "cargo",
+    }
+}
+
+fn libtest_failed_cases(stdout: &str) -> Vec<String> {
+    stdout
+        .lines()
+        .filter_map(|line| line.strip_prefix("test "))
+        .filter_map(|rest| rest.rsplit_once(" ... "))
+        .filter(|(_, status)| *status == "FAILED")
+        .map(|(name, _)| name.strip_suffix(" - should panic").unwrap_or(name).to_string())
+        .take(16)
+        .collect()
+}
 
 fn counts(value: &Value) -> Result<(usize, usize, usize), String> {
     let count = |key: &str| {
@@ -29,11 +54,12 @@ pub(super) fn python_report(output: &Capture) -> Result<Value, String> {
         .filter_map(|line| line.strip_prefix("VERITY_RESULT="))
         .collect();
     if reports.len() != 1 {
+        let diag = compact_line(&output.stderr, 200);
         return Err(format!(
-            "missing or duplicate Python runner report (reports={}, {}): {}",
+            "missing or duplicate Python runner report (reports={}, {}): {} (see saved Python evidence logs)",
             reports.len(),
             output.status,
-            output.stderr.chars().take(4096).collect::<String>()
+            if diag.is_empty() { "no stderr output" } else { &diag }
         ));
     }
     serde_json::from_str(reports[0]).map_err(|e| format!("malformed Python report: {e}"))
@@ -109,7 +135,20 @@ pub fn run_test(context: &CheckContext<'_>, check: &TestCheck, index: usize) -> 
                     &format!("{stem}-{target_index}-list"),
                 )?;
                 if !list.status.success() {
-                    return Err(format!("Cargo test discovery failed: {}", list.stderr));
+                    result
+                        .counterexamples
+                        .push(CounterexampleV1::InfrastructureBlocked {
+                            check_id: check.id.clone(),
+                            tool: "cargo".into(),
+                            code: "discovery_failed".into(),
+                            scope: ClaimScope::Code,
+                            replay: ReplayStatus::Unavailable,
+                            evidence_digest: capture_evidence_digest(&list),
+                        });
+                    return Err(format!(
+                        "Cargo test discovery failed for {target} ({}; see evidence logs for {stem}-{target_index}-list)",
+                        list.status
+                    ));
                 }
                 let required: BTreeSet<_> = list
                     .stdout
@@ -133,14 +172,65 @@ pub fn run_test(context: &CheckContext<'_>, check: &TestCheck, index: usize) -> 
                     ]),
                     &format!("{stem}-{target_index}-run"),
                 )?;
-                let observed = parse_libtest(&output.stdout, &required)?;
+                let observed = match parse_libtest(&output.stdout, &required) {
+                    Ok(observed) => observed,
+                    Err(err) => {
+                        result
+                            .counterexamples
+                            .push(CounterexampleV1::InfrastructureBlocked {
+                                check_id: check.id.clone(),
+                                tool: "cargo".into(),
+                                code: "libtest_parse_failed".into(),
+                                scope: ClaimScope::Code,
+                                replay: ReplayStatus::Unavailable,
+                                evidence_digest: capture_evidence_digest(&output),
+                            });
+                        return Err(format!(
+                            "{err} (see evidence logs for {stem}-{target_index}-run)"
+                        ));
+                    }
+                };
                 result
                     .case_ids
                     .extend(required.iter().map(|name| format!("{target}::{name}")));
                 result.executed += observed.0;
                 result.failed += observed.1;
                 result.skipped += observed.2;
-                accept_counts(observed.0, observed.1, observed.2, output.status.success())?;
+                if let Err(err) =
+                    accept_counts(observed.0, observed.1, observed.2, output.status.success())
+                {
+                    let evidence_digest = capture_evidence_digest(&output);
+                    let failed_cases = libtest_failed_cases(&output.stdout);
+                    if failed_cases.is_empty() {
+                        result.counterexamples.push(CounterexampleV1::CodeExample {
+                            check_id: check.id.clone(),
+                            target: target.clone(),
+                            case_id: None,
+                            summary: format!(
+                                "cargo test target {target} failed (executed={}, failed={}, skipped={})",
+                                observed.0, observed.1, observed.2
+                            ),
+                            scope: ClaimScope::Code,
+                            replay: ReplayStatus::Untried,
+                            evidence_digest,
+                        });
+                    } else {
+                        for case_name in failed_cases {
+                            result.counterexamples.push(CounterexampleV1::CodeExample {
+                                check_id: check.id.clone(),
+                                target: target.clone(),
+                                case_id: Some(format!("{target}::{case_name}")),
+                                summary: format!("cargo test case {case_name} failed"),
+                                scope: ClaimScope::Code,
+                                replay: ReplayStatus::Untried,
+                                evidence_digest: evidence_digest.clone(),
+                            });
+                        }
+                    }
+                    return Err(format!(
+                        "{err} (see evidence logs for {stem}-{target_index}-run)"
+                    ));
+                }
             }
             return Ok(());
         }
@@ -166,8 +256,24 @@ pub fn run_test(context: &CheckContext<'_>, check: &TestCheck, index: usize) -> 
                 cmd.arg(external_native_path(&script))
                     .args(targets.iter().map(|target| external_native_path(target)));
                 let output = run(context, &deadline, &mut cmd, &stem)?;
-                let report: Value = serde_json::from_str(output.stdout.trim())
-                    .map_err(|e| format!("malformed Node event report: {e}"))?;
+                let report: Value = match serde_json::from_str(output.stdout.trim()) {
+                    Ok(report) => report,
+                    Err(e) => {
+                        result
+                            .counterexamples
+                            .push(CounterexampleV1::InfrastructureBlocked {
+                                check_id: check.id.clone(),
+                                tool: "node".into(),
+                                code: "malformed_report".into(),
+                                scope: ClaimScope::Code,
+                                replay: ReplayStatus::Unavailable,
+                                evidence_digest: capture_evidence_digest(&output),
+                            });
+                        return Err(format!(
+                            "malformed Node event report: {e} (see evidence logs for {stem})"
+                        ));
+                    }
+                };
                 (output, report)
             }
             TestAdapter::Pytest | TestAdapter::Unittest => {
@@ -211,7 +317,22 @@ pub fn run_test(context: &CheckContext<'_>, check: &TestCheck, index: usize) -> 
                     })
                     .args(targets.iter().map(|target| external_native_path(target)));
                 let output = run(context, &deadline, &mut cmd, &stem)?;
-                let report = python_report(&output)?;
+                let report = match python_report(&output) {
+                    Ok(report) => report,
+                    Err(err) => {
+                        result
+                            .counterexamples
+                            .push(CounterexampleV1::InfrastructureBlocked {
+                                check_id: check.id.clone(),
+                                tool: test_adapter_name(check.adapter).into(),
+                                code: "runner_report_failed".into(),
+                                scope: ClaimScope::Code,
+                                replay: ReplayStatus::Unavailable,
+                                evidence_digest: capture_evidence_digest(&output),
+                            });
+                        return Err(err);
+                    }
+                };
                 (output, report)
             }
             TestAdapter::Vitest => {
@@ -233,9 +354,19 @@ pub fn run_test(context: &CheckContext<'_>, check: &TestCheck, index: usize) -> 
                     &format!("{stem}-setup"),
                 )?;
                 if !setup.status.success() {
+                    result
+                        .counterexamples
+                        .push(CounterexampleV1::InfrastructureBlocked {
+                            check_id: check.id.clone(),
+                            tool: "vitest".into(),
+                            code: "dependency_setup_failed".into(),
+                            scope: ClaimScope::Code,
+                            replay: ReplayStatus::Unavailable,
+                            evidence_digest: capture_evidence_digest(&setup),
+                        });
                     return Err(format!(
-                        "unavailable: pinned Vitest dependency setup failed: {}",
-                        setup.stderr
+                        "unavailable: pinned Vitest dependency setup failed ({}; see evidence logs for {stem}-setup)",
+                        setup.status
                     ));
                 }
                 let cli = project
@@ -258,8 +389,24 @@ pub fn run_test(context: &CheckContext<'_>, check: &TestCheck, index: usize) -> 
                     .args(["run", "--reporter=json"])
                     .args(targets.iter().map(|target| external_native_path(target)));
                 let output = run(context, &deadline, &mut cmd, &stem)?;
-                let value: Value = serde_json::from_str(output.stdout.trim())
-                    .map_err(|e| format!("malformed Vitest JSON: {e}"))?;
+                let value: Value = match serde_json::from_str(output.stdout.trim()) {
+                    Ok(value) => value,
+                    Err(e) => {
+                        result
+                            .counterexamples
+                            .push(CounterexampleV1::InfrastructureBlocked {
+                                check_id: check.id.clone(),
+                                tool: "vitest".into(),
+                                code: "malformed_report".into(),
+                                scope: ClaimScope::Code,
+                                replay: ReplayStatus::Unavailable,
+                                evidence_digest: capture_evidence_digest(&output),
+                            });
+                        return Err(format!(
+                            "malformed Vitest JSON: {e} (see evidence logs for {stem})"
+                        ));
+                    }
+                };
                 let report = normalize_vitest(&value, &targets, &project)?;
                 (output, report)
             }
@@ -294,7 +441,20 @@ pub fn run_test(context: &CheckContext<'_>, check: &TestCheck, index: usize) -> 
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .unwrap_or("module load failed");
-                    return Err(format!("node:test failed to load {target_rel}: {detail}"));
+                    let concise = compact_line(detail, 240);
+                    result
+                        .counterexamples
+                        .push(CounterexampleV1::InfrastructureBlocked {
+                            check_id: check.id.clone(),
+                            tool: "node".into(),
+                            code: "module_load_failed".into(),
+                            scope: ClaimScope::Code,
+                            replay: ReplayStatus::Unavailable,
+                            evidence_digest: capture_evidence_digest(&output),
+                        });
+                    return Err(format!(
+                        "node:test failed to load {target_rel}: {concise} (see evidence logs for {stem})"
+                    ));
                 }
             }
         }
@@ -306,13 +466,72 @@ pub fn run_test(context: &CheckContext<'_>, check: &TestCheck, index: usize) -> 
                     .filter_map(|path| Path::new(path).canonicalize().ok())
                     .any(|path| path == *target_canon)
                 {
+                    result
+                        .counterexamples
+                        .push(CounterexampleV1::InfrastructureBlocked {
+                            check_id: check.id.clone(),
+                            tool: "node".into(),
+                            code: "no_named_tests".into(),
+                            scope: ClaimScope::Code,
+                            replay: ReplayStatus::Unavailable,
+                            evidence_digest: capture_evidence_digest(&output),
+                        });
                     return Err(format!(
-                        "no named node:test cases found in {target_rel}; wrap assertions in test('name', () => {{ ... }})"
+                        "no named node:test cases found in {target_rel}; wrap assertions in test('name', () => {{ ... }}) (see evidence logs for {stem})"
                     ));
                 }
             }
         }
-        accept_counts(observed.0, observed.1, observed.2, output.status.success())?;
+        if let Err(err) =
+            accept_counts(observed.0, observed.1, observed.2, output.status.success())
+        {
+            let evidence_digest = capture_evidence_digest(&output);
+            let adapter_name = test_adapter_name(check.adapter);
+            let primary_target = check.targets.first().cloned().unwrap_or_default();
+            let failed_cases: Vec<String> = report
+                .get("failed_cases")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .take(16)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if failed_cases.is_empty() {
+                let case_id = if result.case_ids.len() == 1 {
+                    result.case_ids.first().cloned()
+                } else {
+                    None
+                };
+                result.counterexamples.push(CounterexampleV1::CodeExample {
+                    check_id: check.id.clone(),
+                    target: primary_target,
+                    case_id,
+                    summary: format!(
+                        "{adapter_name} test check failed (executed={}, failed={}, skipped={})",
+                        observed.0, observed.1, observed.2
+                    ),
+                    scope: ClaimScope::Code,
+                    replay: ReplayStatus::Untried,
+                    evidence_digest,
+                });
+            } else {
+                for case_id in failed_cases {
+                    result.counterexamples.push(CounterexampleV1::CodeExample {
+                        check_id: check.id.clone(),
+                        target: primary_target.clone(),
+                        case_id: Some(case_id.clone()),
+                        summary: format!("{adapter_name} test case {case_id} failed"),
+                        scope: ClaimScope::Code,
+                        replay: ReplayStatus::Untried,
+                        evidence_digest: evidence_digest.clone(),
+                    });
+                }
+            }
+            return Err(format!("{err} (see evidence logs for {stem})"));
+        }
         let identities: BTreeSet<_> = result.case_ids.iter().collect();
         if identities.len() != result.case_ids.len()
             || result.case_ids.len() != observed.0 + observed.2
@@ -332,6 +551,18 @@ pub fn run_test(context: &CheckContext<'_>, check: &TestCheck, index: usize) -> 
         }
         Err(reason) => {
             result.unavailable = reason.starts_with("unavailable:");
+            if result.counterexamples.is_empty() {
+                result
+                    .counterexamples
+                    .push(CounterexampleV1::InfrastructureBlocked {
+                        check_id: check.id.clone(),
+                        tool: test_adapter_name(check.adapter).into(),
+                        code: classify_infrastructure_code(&reason).into(),
+                        scope: ClaimScope::Code,
+                        replay: ReplayStatus::Unavailable,
+                        evidence_digest: files_evidence_digest(&result.evidence, &reason),
+                    });
+            }
             result.reason = reason;
         }
     }
@@ -351,6 +582,7 @@ pub(super) fn normalize_vitest(
     let mut skipped = 0;
     let mut files = vec![];
     let mut case_ids = vec![];
+    let mut failed_cases = vec![];
     for suite in suites {
         let name = suite["name"].as_str().ok_or("missing Vitest suite name")?;
         let path = Path::new(name).canonicalize().map_err(|e| e.to_string())?;
@@ -373,12 +605,14 @@ pub(super) fn normalize_vitest(
                 .map_err(|_| "Vitest suite escapes project")?
                 .to_string_lossy()
                 .replace('\\', "/");
-            case_ids.push(serde_json::to_string(&(relative, case)).map_err(|e| e.to_string())?);
+            let case_id = serde_json::to_string(&(relative, case)).map_err(|e| e.to_string())?;
+            case_ids.push(case_id.clone());
             match assertion["status"].as_str() {
                 Some("passed") => executed += 1,
                 Some("failed") => {
                     executed += 1;
                     failed += 1;
+                    failed_cases.push(case_id);
                 }
                 Some("pending" | "todo" | "skipped" | "disabled") => skipped += 1,
                 _ => return Err("unsupported Vitest assertion status".into()),
@@ -389,7 +623,7 @@ pub(super) fn normalize_vitest(
         failed += 1;
     }
     Ok(
-        serde_json::json!({"executed":executed,"failed":failed,"skipped":skipped,"files":files,"case_ids":case_ids}),
+        serde_json::json!({"executed":executed,"failed":failed,"skipped":skipped,"files":files,"case_ids":case_ids,"failed_cases":failed_cases}),
     )
 }
 
@@ -499,6 +733,112 @@ mod tests {
         assert!(
             !combined.reason.contains("no named node:test cases found"),
             "{combined:?}"
+        );
+
+        for (label, res, expected_code) in [
+            ("missing", &missing, "module_load_failed"),
+            ("syntax", &syntax, "module_load_failed"),
+            ("empty", &empty, "no_named_tests"),
+            ("combined", &combined, "module_load_failed"),
+        ] {
+            assert_eq!(res.counterexamples.len(), 1, "{label}: {res:?}");
+            assert_eq!(res.counterexamples[0].validate(), Ok(()), "{label}");
+            assert!(
+                matches!(
+                    &res.counterexamples[0],
+                    verity_core::delegation::CounterexampleV1::InfrastructureBlocked {
+                        tool,
+                        code,
+                        ..
+                    } if tool == "node" && code == expected_code
+                ),
+                "{label}: {res:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_runners_emit_code_example_counterexamples_without_raw_4k_stderr() {
+        let dir = TempDir::new("ce-emit");
+        let checkout = dir.0.join("checkout");
+        let evidence = dir.0.join("evidence");
+        fs::create_dir_all(checkout.join("tests")).unwrap();
+        fs::create_dir_all(&evidence).unwrap();
+        fs::write(
+            checkout.join("tests/fail.test.mjs"),
+            "import { test } from 'node:test';\n\
+             import assert from 'node:assert/strict';\n\
+             test('boom', () => {\n\
+               console.error('X'.repeat(5000));\n\
+               assert.equal(1, 2);\n\
+             });\n",
+        )
+        .unwrap();
+        fs::write(
+            checkout.join("test_fail.py"),
+            "import sys, unittest\nclass S(unittest.TestCase):\n    def test_fail(self):\n        sys.stderr.write('Y' * 5000 + '\\n')\n        self.assertEqual(1, 2)\n",
+        )
+        .unwrap();
+
+        let cancelled = AtomicBool::new(false);
+        let context = CheckContext {
+            repo: &checkout,
+            checkout: &checkout,
+            evidence: &evidence,
+            timeout: Duration::from_secs(30),
+            cancelled: &cancelled,
+        };
+
+        let node_check = TestCheck {
+            id: "node-fail".into(),
+            language: Language::JavaScript,
+            adapter: TestAdapter::Node,
+            project_dir: ".".into(),
+            targets: vec!["tests/fail.test.mjs".into()],
+            protected_paths: vec![],
+        };
+        let node_res = run_test(&context, &node_check, 0);
+        assert_eq!(node_res.outcome, CheckingOutcome::Failed, "{node_res:?}");
+        assert!(!node_res.reason.contains(&"X".repeat(256)), "{node_res:?}");
+        assert!(node_res.reason.len() < 512, "{node_res:?}");
+        assert_eq!(node_res.counterexamples.len(), 1, "{node_res:?}");
+        assert_eq!(node_res.counterexamples[0].validate(), Ok(()));
+        assert!(
+            matches!(
+                &node_res.counterexamples[0],
+                verity_core::delegation::CounterexampleV1::CodeExample {
+                    check_id,
+                    target,
+                    ..
+                } if check_id == "node-fail" && target == "tests/fail.test.mjs"
+            ),
+            "{node_res:?}"
+        );
+
+        let py_check = TestCheck {
+            id: "py-fail".into(),
+            language: Language::Python,
+            adapter: TestAdapter::Unittest,
+            project_dir: ".".into(),
+            targets: vec!["test_fail.py".into()],
+            protected_paths: vec![],
+        };
+        let py_res = run_test(&context, &py_check, 1);
+        assert_eq!(py_res.outcome, CheckingOutcome::Failed, "{py_res:?}");
+        assert!(!py_res.reason.contains(&"Y".repeat(256)), "{py_res:?}");
+        assert!(py_res.reason.len() < 512, "{py_res:?}");
+        assert_eq!(py_res.counterexamples.len(), 1, "{py_res:?}");
+        assert_eq!(py_res.counterexamples[0].validate(), Ok(()));
+        assert!(
+            matches!(
+                &py_res.counterexamples[0],
+                verity_core::delegation::CounterexampleV1::CodeExample {
+                    check_id,
+                    target,
+                    ..
+                } if check_id == "py-fail" && target == "test_fail.py"
+            ),
+            "{py_res:?}"
         );
     }
 }

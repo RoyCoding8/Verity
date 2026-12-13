@@ -1,6 +1,7 @@
 use super::{
-    checker_program, command, evidence_files, external_native_path, failure,
-    finalize_check_outcome, inside, run, tracked, version, CheckContext,
+    capture_evidence_digest, checker_program, classify_infrastructure_code, command, compact_line,
+    evidence_files, external_native_path, failure, files_evidence_digest, finalize_check_outcome,
+    inside, run, tracked, version, CheckContext,
 };
 use crate::process::{Capture, Deadline};
 use std::collections::{BTreeMap, BTreeSet};
@@ -10,10 +11,11 @@ use std::process::Command;
 use std::time::Instant;
 use verity_core::check_policy::{
     tlc_distinct_states, tlc_help_version, validate_lean_axioms, validate_tlc,
-    validate_tlc_obligations, validate_verus_typed,
+    validate_tlc_obligations, validate_verus_typed, VerusValidationError,
 };
 use verity_core::delegation::{
-    CheckResult, CheckingOutcome, ClaimScope, FormalAdapter, FormalCheck, Obligation,
+    CheckResult, CheckingOutcome, ClaimScope, CounterexampleV1, FormalAdapter, FormalCheck,
+    Obligation, ReplayStatus,
 };
 use verity_core::hygiene::{
     extract_rust_include_paths, hygiene_lint_lean, hygiene_lint_rust, hygiene_lint_tlc,
@@ -124,7 +126,7 @@ pub(super) fn format_lean_preflight_error(
     if diagnostics.is_empty() {
         format!(
             "Lean candidate syntax outside supported declaration subset: {}",
-            output.trim()
+            compact_line(output, 240)
         )
     } else {
         diagnostics.join("; ")
@@ -403,7 +405,42 @@ pub(crate) fn run_formal_with_phase(
                     result.executed += 1;
                     if verdict.status != VerdictStatus::Pass {
                         result.failed += 1;
-                        return Err(format!("Kani {}: {}", obligation.name, verdict.reason));
+                        let proof_files = evidence_files(context.evidence, &format!("{stem}-kani"));
+                        let evidence_digest = files_evidence_digest(&proof_files, &verdict.reason);
+                        let summary = compact_line(&verdict.reason, 200);
+                        let counterexample = match verdict.status {
+                            VerdictStatus::Counterexample => CounterexampleV1::BoundedAssertion {
+                                check_id: check.id.clone(),
+                                harness: obligation.name.clone(),
+                                property: summary.clone(),
+                                bound: check.bounds.first().cloned(),
+                                scope: check.scope,
+                                replay: ReplayStatus::Untried,
+                                evidence_digest,
+                            },
+                            VerdictStatus::Inconclusive => CounterexampleV1::InfrastructureBlocked {
+                                check_id: check.id.clone(),
+                                tool: "kani".into(),
+                                code: "kani_inconclusive".into(),
+                                scope: check.scope,
+                                replay: ReplayStatus::Unavailable,
+                                evidence_digest,
+                            },
+                            VerdictStatus::InvalidReport => CounterexampleV1::InfrastructureBlocked {
+                                check_id: check.id.clone(),
+                                tool: "kani".into(),
+                                code: "kani_invalid_report".into(),
+                                scope: check.scope,
+                                replay: ReplayStatus::Unavailable,
+                                evidence_digest,
+                            },
+                            VerdictStatus::Pass => unreachable!(),
+                        };
+                        result.counterexamples.push(counterexample);
+                        return Err(format!(
+                            "Kani {}: {} (see evidence logs for {stem}-kani)",
+                            obligation.name, summary
+                        ));
                     }
                 }
             }
@@ -484,9 +521,17 @@ pub(crate) fn run_formal_with_phase(
                         &format!("{stem}-trusted"),
                     )?;
                     if !compiled.status.success() {
+                        result.counterexamples.push(CounterexampleV1::InfrastructureBlocked {
+                            check_id: check.id.clone(),
+                            tool: "lean".into(),
+                            code: "trusted_checker_compile_failed".into(),
+                            scope: check.scope,
+                            replay: ReplayStatus::Unavailable,
+                            evidence_digest: capture_evidence_digest(&compiled),
+                        });
                         return Err(format!(
-                            "Lean trusted checker did not compile: {}{}",
-                            compiled.stdout, compiled.stderr
+                            "Lean trusted checker did not compile ({}; see evidence logs for {stem}-trusted)",
+                            compiled.status
                         ));
                     }
                     if fs::create_dir_all(&cache_dir).is_ok() {
@@ -517,6 +562,14 @@ pub(crate) fn run_formal_with_phase(
                 )?;
                 if !parsed.status.success() {
                     let combined = format!("{}{}", parsed.stdout, parsed.stderr);
+                    result.counterexamples.push(CounterexampleV1::InfrastructureBlocked {
+                        check_id: check.id.clone(),
+                        tool: "lean".into(),
+                        code: "preflight_rejected".into(),
+                        scope: check.scope,
+                        replay: ReplayStatus::Unavailable,
+                        evidence_digest: capture_evidence_digest(&parsed),
+                    });
                     return Err(format_lean_preflight_error(
                         &combined,
                         &checkout_root,
@@ -559,7 +612,23 @@ pub(crate) fn run_formal_with_phase(
                         &format!("{stem}-{number}-module"),
                     )?;
                     if !compiled.status.success() {
-                        return Err("Lean candidate module did not compile".into());
+                        let first = check.obligations.first();
+                        result.counterexamples.push(CounterexampleV1::ProofObligation {
+                            check_id: check.id.clone(),
+                            obligation: first
+                                .map(|o| o.name.clone())
+                                .unwrap_or_else(|| module.clone()),
+                            goal: first
+                                .map(|o| compact_line(&o.statement, 200))
+                                .unwrap_or_else(|| format!("compile Lean module {module}")),
+                            scope: check.scope,
+                            replay: ReplayStatus::Untried,
+                            evidence_digest: capture_evidence_digest(&compiled),
+                        });
+                        return Err(format!(
+                            "Lean candidate module {module} did not compile ({}; see evidence logs for {stem}-{number}-module)",
+                            compiled.status
+                        ));
                     }
                     imported_modules.push(module);
                 }
@@ -592,15 +661,37 @@ pub(crate) fn run_formal_with_phase(
                 result.executed = check.obligations.len();
                 if !output.status.success() {
                     result.failed = check.obligations.len().max(1);
+                    let evidence_digest = capture_evidence_digest(&output);
+                    for obligation in &check.obligations {
+                        result.counterexamples.push(CounterexampleV1::ProofObligation {
+                            check_id: check.id.clone(),
+                            obligation: obligation.name.clone(),
+                            goal: compact_line(&obligation.statement, 200),
+                            scope: check.scope,
+                            replay: ReplayStatus::Untried,
+                            evidence_digest: evidence_digest.clone(),
+                        });
+                    }
                     return Err(format!(
-                        "Lean statement check failed: {}{}",
-                        output.stdout, output.stderr
+                        "Lean statement check failed ({}; see evidence logs for {stem}-check)",
+                        output.status
                     ));
                 }
                 if let Err(err) =
                     validate_lean_axioms(&output.stdout, &check.obligations, &check.allowed_axioms)
                 {
                     result.failed = check.obligations.len().max(1);
+                    let evidence_digest = capture_evidence_digest(&output);
+                    for obligation in &check.obligations {
+                        result.counterexamples.push(CounterexampleV1::ProofObligation {
+                            check_id: check.id.clone(),
+                            obligation: obligation.name.clone(),
+                            goal: compact_line(&err, 200),
+                            scope: check.scope,
+                            replay: ReplayStatus::Untried,
+                            evidence_digest: evidence_digest.clone(),
+                        });
+                    }
                     return Err(err);
                 }
             }
@@ -632,16 +723,56 @@ pub(crate) fn run_formal_with_phase(
                             Ok(verified) => verified,
                             Err(err) => {
                                 result.failed += 1;
+                                let evidence_digest = capture_evidence_digest(&output);
+                                let ce = match err {
+                                    VerusValidationError::MissingSummary => {
+                                        CounterexampleV1::InfrastructureBlocked {
+                                            check_id: check.id.clone(),
+                                            tool: "verus".into(),
+                                            code: "missing_summary".into(),
+                                            scope: check.scope,
+                                            replay: ReplayStatus::Unavailable,
+                                            evidence_digest,
+                                        }
+                                    }
+                                    VerusValidationError::MalformedSummary => {
+                                        CounterexampleV1::InfrastructureBlocked {
+                                            check_id: check.id.clone(),
+                                            tool: "verus".into(),
+                                            code: "malformed_summary".into(),
+                                            scope: check.scope,
+                                            replay: ReplayStatus::Unavailable,
+                                            evidence_digest,
+                                        }
+                                    }
+                                    _ => CounterexampleV1::ProofObligation {
+                                        check_id: check.id.clone(),
+                                        obligation: obligation.name.clone(),
+                                        goal: compact_line(&obligation.statement, 200),
+                                        scope: check.scope,
+                                        replay: ReplayStatus::Untried,
+                                        evidence_digest,
+                                    },
+                                };
+                                result.counterexamples.push(ce);
                                 return Err(format!(
-                                    "Verus rejected the obligation {} in {target}: {err}",
+                                    "Verus rejected the obligation {} in {target}: {err} (see evidence logs for {stem}-{number})",
                                     obligation.name
                                 ));
                             }
                         };
                     if verified != 1 {
                         result.failed += 1;
+                        result.counterexamples.push(CounterexampleV1::ProofObligation {
+                            check_id: check.id.clone(),
+                            obligation: obligation.name.clone(),
+                            goal: compact_line(&obligation.statement, 200),
+                            scope: check.scope,
+                            replay: ReplayStatus::Untried,
+                            evidence_digest: capture_evidence_digest(&output),
+                        });
                         return Err(format!(
-                            "Verus did not uniquely verify obligation {}",
+                            "Verus did not uniquely verify obligation {} (see evidence logs for {stem}-{number})",
                             obligation.name
                         ));
                     }
@@ -701,14 +832,29 @@ pub(crate) fn run_formal_with_phase(
                 result.executed = check.obligations.len();
                 if let Err(err) = validate_tlc_capture(&output) {
                     result.failed = check.obligations.len().max(1);
+                    result.counterexamples.push(extract_tlc_counterexample(
+                        &check.id,
+                        &check.obligations,
+                        &output,
+                        check.scope,
+                    ));
                     return Err(err);
                 }
                 if let Some(expected) = expected_states {
                     let bound = format!("reachable_states={expected}");
-                    if tlc_distinct_states(&output.stdout) != Some(expected.get()) {
+                    let observed = tlc_distinct_states(&output.stdout);
+                    if observed != Some(expected.get()) {
                         result.failed = check.obligations.len().max(1);
+                        result.counterexamples.push(CounterexampleV1::StateTrace {
+                            check_id: check.id.clone(),
+                            property: bound.clone(),
+                            steps: vec![format!("expected {bound}, observed {observed:?}")],
+                            scope: check.scope,
+                            replay: ReplayStatus::Untried,
+                            evidence_digest: capture_evidence_digest(&output),
+                        });
                         return Err(format!(
-                            "TLC declared bound disagrees with observed reachable states: {bound}"
+                            "TLC declared bound disagrees with observed reachable states: {bound} (see evidence logs for {stem})"
                         ));
                     }
                     confirmed_bound = Some(bound);
@@ -732,6 +878,18 @@ pub(crate) fn run_formal_with_phase(
         }
         Err(reason) => {
             result.unavailable = reason.starts_with("unavailable:");
+            if result.counterexamples.is_empty() {
+                result
+                    .counterexamples
+                    .push(CounterexampleV1::InfrastructureBlocked {
+                        check_id: check.id.clone(),
+                        tool: formal_adapter_name(check.adapter).into(),
+                        code: classify_infrastructure_code(&reason).into(),
+                        scope: check.scope,
+                        replay: ReplayStatus::Unavailable,
+                        evidence_digest: files_evidence_digest(&result.evidence, &reason),
+                    });
+            }
             result.reason = reason;
         }
     }
@@ -824,13 +982,89 @@ pub(super) fn verus_obligation_targets(
     }).collect()
 }
 
+fn formal_adapter_name(adapter: FormalAdapter) -> &'static str {
+    match adapter {
+        FormalAdapter::Kani => "kani",
+        FormalAdapter::Lean => "lean",
+        FormalAdapter::Verus => "verus",
+        FormalAdapter::Tlc => "tlc",
+        FormalAdapter::Tlaps => "tlaps",
+    }
+}
+
+fn tlc_error_summary(output: &Capture) -> String {
+    let error_line = output
+        .stdout
+        .lines()
+        .chain(output.stderr.lines())
+        .map(str::trim)
+        .find(|line| line.starts_with("Error:") || line.contains("is violated") || line.contains("Deadlock"))
+        .or_else(|| {
+            output
+                .stderr
+                .lines()
+                .map(str::trim)
+                .find(|line| !line.is_empty())
+        })
+        .or_else(|| {
+            output
+                .stdout
+                .lines()
+                .map(str::trim)
+                .find(|line| !line.is_empty())
+        })
+        .unwrap_or("checker exited without error summary");
+    compact_line(error_line, 200)
+}
+
+pub(super) fn extract_tlc_counterexample(
+    check_id: &str,
+    obligations: &[Obligation],
+    output: &Capture,
+    scope: ClaimScope,
+) -> CounterexampleV1 {
+    let evidence_digest = capture_evidence_digest(output);
+    let error_summary = tlc_error_summary(output);
+    let property = output
+        .stdout
+        .lines()
+        .chain(output.stderr.lines())
+        .map(str::trim)
+        .find_map(|line| {
+            line.strip_prefix("Error: Invariant ")
+                .and_then(|rest| rest.strip_suffix(" is violated."))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| compact_line(s, 120))
+        })
+        .or_else(|| obligations.first().map(|o| o.name.clone()))
+        .unwrap_or_else(|| "tlc_model_check".into());
+
+    let mut steps: Vec<String> = output
+        .stdout
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("State ") || line.starts_with("Back to state "))
+        .take(32)
+        .map(|line| compact_line(line, 200))
+        .collect();
+    if steps.is_empty() {
+        steps.push(error_summary);
+    }
+
+    CounterexampleV1::StateTrace {
+        check_id: check_id.into(),
+        property,
+        steps,
+        scope,
+        replay: ReplayStatus::Untried,
+        evidence_digest,
+    }
+}
+
 pub(super) fn validate_tlc_capture(output: &Capture) -> Result<(), String> {
     validate_tlc(&output.stdout, output.status.success()).map_err(|reason| {
-        format!(
-            "{reason} ({}); stdout (first 4096 chars): {}; stderr (first 4096 chars): {}",
-            output.status,
-            output.stdout.chars().take(4096).collect::<String>(),
-            output.stderr.chars().take(4096).collect::<String>()
-        )
+        let error_class = tlc_error_summary(output);
+        format!("{reason} ({}; {error_class}; see saved TLC evidence logs)", output.status)
     })
 }

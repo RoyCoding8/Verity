@@ -463,6 +463,8 @@ pub struct CheckResult {
     pub scope: Option<ClaimScope>,
     pub assumptions: Vec<String>,
     pub bounds: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub counterexamples: Vec<CounterexampleV1>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -698,8 +700,14 @@ impl DelegationResult {
     pub fn to_consumer_dto(
         &self,
         ref_slot: Option<u64>,
-        counterexamples: Vec<CounterexampleV1>,
+        extra_counterexamples: Vec<CounterexampleV1>,
     ) -> ConsumerReceiptDto {
+        let mut counterexamples: Vec<CounterexampleV1> = self
+            .checks
+            .iter()
+            .flat_map(|check| check.counterexamples.iter().cloned())
+            .collect();
+        counterexamples.extend(extra_counterexamples);
         ConsumerReceiptDto {
             schema_version: self.schema_version,
             task_id: self.task_id.clone(),
@@ -1017,6 +1025,7 @@ mod tests {
             scope: Some(ClaimScope::Code),
             assumptions: vec![],
             bounds: vec!["unwind=4".into()],
+            counterexamples: vec![],
         }
     }
 
@@ -1242,5 +1251,39 @@ mod tests {
             .insert("reason".into(), serde_json::json!("leaked"));
         let err = ConsumerReceiptDto::from_json(&extra_check.to_string()).unwrap_err();
         assert!(err.contains("unknown field"), "{err}");
+    }
+
+    #[test]
+    fn to_consumer_dto_collects_check_counterexamples_and_appends_extra() {
+        let check_ce = CounterexampleV1::CodeExample {
+            check_id: "check-1".into(),
+            target: "tests/a.test.mjs".into(),
+            case_id: Some("case-1".into()),
+            summary: "assertion failed".into(),
+            scope: ClaimScope::Code,
+            replay: ReplayStatus::Untried,
+            evidence_digest: SpecDigest::of_spec("check-log").to_hex(),
+        };
+        let extra_ce = CounterexampleV1::InfrastructureBlocked {
+            check_id: "check-2".into(),
+            tool: "kani".into(),
+            code: "tool_unavailable".into(),
+            scope: ClaimScope::Code,
+            replay: ReplayStatus::Unavailable,
+            evidence_digest: SpecDigest::of_spec("extra-log").to_hex(),
+        };
+
+        let mut check = sample_check_result("failed", "logs/check.txt");
+        let empty_val = serde_json::to_value(&check).unwrap();
+        assert!(!empty_val.as_object().unwrap().contains_key("counterexamples"));
+
+        check.counterexamples.push(check_ce.clone());
+        let with_ce_json = serde_json::to_string(&check).unwrap();
+        let decoded: CheckResult = serde_json::from_str(&with_ce_json).unwrap();
+        assert_eq!(decoded.counterexamples, vec![check_ce.clone()]);
+
+        let result = sample_delegation_result("summary", "reason", "logs/run.txt", check);
+        let dto = result.to_consumer_dto(None, vec![extra_ce.clone()]);
+        assert_eq!(dto.counterexamples, vec![check_ce, extra_ce]);
     }
 }

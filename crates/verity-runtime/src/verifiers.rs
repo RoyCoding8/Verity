@@ -237,7 +237,12 @@ fn checker_diagnostic(captured: &Capture) -> String {
     } else {
         captured.stderr.as_str()
     };
-    output.trim().chars().take(1024).collect()
+    let line = output
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("no checker output");
+    line.chars().take(240).collect()
 }
 
 fn checker_io(error: std::io::Error) -> VerifierError {
