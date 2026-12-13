@@ -2601,7 +2601,7 @@ impl PiAppState {
                     session_id
                 ));
             }
-            crate::verity_bridge::purge_session_subagents(&target_project_path, &session_id);
+            crate::verity_bridge::detach_session_subagents(&target_project_path, &session_id);
             if tracked_active_id.as_deref() == Some(session_id.as_str()) {
                 *self
                     .inner
@@ -2674,7 +2674,7 @@ impl PiAppState {
                     Some(&registry),
                 )?;
             }
-            crate::verity_bridge::purge_session_subagents(&target_project_path, &session_id);
+            crate::verity_bridge::detach_session_subagents(&target_project_path, &session_id);
             *self
                 .inner
                 .active_session_id
@@ -2766,7 +2766,7 @@ impl PiAppState {
                 .active_session_id
                 .lock()
                 .expect("active_session_id lock poisoned") = Some(next_id.clone());
-            crate::verity_bridge::purge_session_subagents(&target_project_path, &session_id);
+            crate::verity_bridge::detach_session_subagents(&target_project_path, &session_id);
             self.register_session_supervisor(&next_id, &active_project.id, &next_sup);
             set_session_archived_at(&self.inner.session_meta_path, &session_id, false)?;
             return self.bootstrap_with_sink(event_sink);
@@ -2843,7 +2843,7 @@ impl PiAppState {
                         "{first_err}; retry after shutdown failed: {retry_err}"
                     ));
                 }
-                crate::verity_bridge::purge_session_subagents(&target_project_path, &session_id);
+                crate::verity_bridge::detach_session_subagents(&target_project_path, &session_id);
                 *self
                     .inner
                     .active_session_id
@@ -2853,7 +2853,7 @@ impl PiAppState {
                 return self.bootstrap_with_sink(event_sink);
             }
         }
-        crate::verity_bridge::purge_session_subagents(&target_project_path, &session_id);
+        crate::verity_bridge::detach_session_subagents(&target_project_path, &session_id);
         *self
             .inner
             .active_session_id
@@ -7897,12 +7897,40 @@ printf '{"type":"response","id":"%s","command":"switch_session","success":true,"
                 .archived
         );
 
+        let wt_a1 = canon_a.join(".verity").join("worktrees").join("task-a1");
+        let dirty_a1 = wt_a1.join("dirty.txt");
+        let deleg_a1 = canon_a
+            .join(".git")
+            .join("verity-delegations")
+            .join("task-a1")
+            .join("result.json");
+        fs::create_dir_all(&wt_a1).unwrap();
+        fs::write(&dirty_a1, "uncommitted worker edit\n").unwrap();
+        fs::create_dir_all(deleg_a1.parent().unwrap()).unwrap();
+        fs::write(&deleg_a1, r#"{"summary":"kept"}"#).unwrap();
+        crate::verity_bridge::record_session_subagent_link(&canon_a, "task-a1", "sess-a1");
+        crate::verity_bridge::record_session_subagent_link(&canon_a, "task-a2", "sess-a2");
+
         let after_del_a1 = state
             .delete_session_with_sink(Arc::clone(&sink), "sess-a1".to_string())
             .unwrap();
         assert!(!a1_path.exists(), "a1.jsonl must be deleted from disk");
         assert!(after_del_a1.sessions.iter().all(|s| s.id != "sess-a1"));
         assert_eq!(after_del_a1.active_session_id, "sess-a2");
+        let links_after_del_a1 = crate::verity_bridge::load_session_subagent_links(&canon_a);
+        assert!(!links_after_del_a1.contains_key("task-a1"));
+        assert_eq!(
+            links_after_del_a1.get("task-a2").map(String::as_str),
+            Some("sess-a2")
+        );
+        assert_eq!(
+            fs::read_to_string(&dirty_a1).unwrap(),
+            "uncommitted worker edit\n"
+        );
+        assert_eq!(
+            fs::read_to_string(&deleg_a1).unwrap(),
+            r#"{"summary":"kept"}"#
+        );
 
         let after_del_a2 = state
             .delete_session_with_sink(Arc::clone(&sink), "sess-a2".to_string())
