@@ -52,8 +52,11 @@ fn exec_delegate(
     if let Some(token) = cancelled {
         options.cancelled = token;
     }
-    verity_runtime::delegation::delegate_with_options(request, options)
-        .map(|result| (result.to_json(), result.lifecycle != Lifecycle::Completed))
+    verity_runtime::delegation::delegate_with_options(request, options).map(|result| {
+        let is_error = result.lifecycle != Lifecycle::Completed;
+        let dto = result.to_consumer_dto(None, Vec::new());
+        (dto.to_json(), is_error)
+    })
 }
 
 fn tool_catalog() -> Value {
@@ -85,7 +88,7 @@ fn exec_merge_approved(args: &JsonValue) -> Result<(String, bool), String> {
 }
 
 fn exec_results(repo: &Path) -> Result<(String, bool), String> {
-    let (array_json, unreadable) = cmd_results(repo)?;
+    let (array_json, unreadable) = cmd_results(repo, true)?;
     if unreadable.is_empty() {
         return Ok((array_json, false));
     }
@@ -142,7 +145,7 @@ pub(super) fn handle_mcp_envelope(
                 }
                 "verity_review" => arg_str(tool_args, "repo_path")
                     .and_then(|repo| Ok((repo, arg_str(tool_args, "task_id")?)))
-                    .and_then(|(repo, task)| cmd_review(Path::new(repo), task))
+                    .and_then(|(repo, task)| cmd_review(Path::new(repo), task, true))
                     .map(|p| (p, false)),
                 "verity_cleanup" => arg_str(tool_args, "repo_path")
                     .and_then(|repo| {
@@ -152,7 +155,9 @@ pub(super) fn handle_mcp_envelope(
                             arg_str(tool_args, "expected_candidate")?,
                         ))
                     })
-                    .and_then(|(repo, task, expected)| cmd_cleanup(Path::new(repo), task, expected))
+                    .and_then(|(repo, task, expected)| {
+                        cmd_cleanup(Path::new(repo), task, expected, true)
+                    })
                     .map(|p| (p, false)),
                 "verity_cancel" => arg_str(tool_args, "repo_path")
                     .and_then(|repo| Ok((repo, arg_str(tool_args, "task_id")?)))

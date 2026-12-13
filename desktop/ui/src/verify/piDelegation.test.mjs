@@ -169,6 +169,16 @@ test("production tools use one structured CLI request and the actual Pi selectio
       assert.equal(request.goal, params.goal);
       assert.deepEqual(returned.details.result, result);
       assert.deepEqual(updates.at(-1).details.result, result);
+      for (const text of [returned.content[0].text, updates.at(-1).content[0].text]) {
+        const projected = JSON.parse(text);
+        assert.equal(projected.lifecycle, "completed");
+        assert.equal(projected.reason, undefined);
+        assert.equal(projected.worktree_path, undefined);
+        assert.equal(projected.evidence, undefined);
+        assert.equal(text.includes("Runtime verdict"), false);
+        assert.equal(text.includes("C:/actual/worktree"), false);
+        assert.equal(text.includes("runtime.json"), false);
+      }
     }
     const params = { task_id: "fixture", goal: "Goal", timeout_secs: 9, max_tool_calls: 3, mode: { kind: "audit" } };
     executionError = new Error("Controller could not start");
@@ -291,7 +301,8 @@ test("unavailable cancellation is reported with the eventual retained result", a
     complete({ code: 0, killed: false, stdout: JSON.stringify(result), stderr: "" });
     const returned = await pending;
     assert.equal(returned.isError, true);
-    assert.match(returned.details.cancellationError, /cancellation unavailable/);
+    assert.match(returned.details.cancellationError, /verity subagent failed \(error_class=cancelled, exit_code=1\)/);
+    assert.doesNotMatch(returned.details.cancellationError, /cancellation unavailable/);
     assert.deepEqual(returned.details.result, result);
     assert.ok(returned.content.some(item => /Cancellation failed/.test(item.text)));
     assert.ok(updates.some(update => /Waiting for the controller/.test(update.content[0].text)));

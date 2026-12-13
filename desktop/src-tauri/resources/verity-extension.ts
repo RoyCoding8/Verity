@@ -1,10 +1,7 @@
 import * as path from "node:path";
 import { access, mkdir, mkdtemp, readFile, stat, writeFile, unlink, rmdir } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import {
-  truncateTail,
-  type ExtensionAPI,
-} from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 
 const DEFAULT_CONTEXT_WINDOW = 128000;
@@ -277,30 +274,160 @@ function registerConfiguredProviders(pi: ExtensionAPI): void {
   }
 }
 
-function formatSubagentOutput(
+function projectSubagentCheck(entry: unknown): Record<string, unknown> | undefined {
+  if (!isRecord(entry)) return undefined;
+  const projected: Record<string, unknown> = {};
+  if (typeof entry.id === "string") projected.id = entry.id;
+  if (typeof entry.outcome === "string") projected.outcome = entry.outcome;
+  if (typeof entry.unavailable === "boolean") projected.unavailable = entry.unavailable;
+  if (typeof entry.executed === "number") projected.executed = entry.executed;
+  if (typeof entry.failed === "number") projected.failed = entry.failed;
+  if (typeof entry.skipped === "number") projected.skipped = entry.skipped;
+  if (Array.isArray(entry.case_ids)) {
+    projected.case_ids = entry.case_ids.filter((item): item is string => typeof item === "string");
+  }
+  if (typeof entry.version === "string") projected.version = entry.version;
+  if (typeof entry.scope === "string") projected.scope = entry.scope;
+  if (Array.isArray(entry.assumptions)) {
+    projected.assumptions = entry.assumptions.filter((item): item is string => typeof item === "string");
+  }
+  if (Array.isArray(entry.bounds)) {
+    projected.bounds = entry.bounds.filter((item): item is string => typeof item === "string");
+  }
+  return Object.keys(projected).length > 0 ? projected : undefined;
+}
+
+function projectSubagentReceipt(
+  parsed: Record<string, unknown>,
+  code?: number | null,
+): Record<string, unknown> {
+  const projected: Record<string, unknown> = {};
+  if (typeof parsed.schema_version === "number") projected.schema_version = parsed.schema_version;
+  const taskId = readNonEmptyString(parsed.task_id);
+  if (taskId) projected.task_id = taskId;
+  const mode = readNonEmptyString(parsed.mode);
+  if (mode) projected.mode = mode;
+  const lifecycle = readNonEmptyString(parsed.lifecycle) ?? readNonEmptyString(parsed.status);
+  if (lifecycle) projected.lifecycle = lifecycle;
+  const checking = readNonEmptyString(parsed.checking);
+  if (checking) projected.checking = checking;
+  const failureKind =
+    readNonEmptyString(parsed.failure_kind) ?? readNonEmptyString(parsed.failureKind);
+  if (failureKind) projected.failure_kind = failureKind;
+  const phase = readNonEmptyString(parsed.phase);
+  if (phase) projected.phase = phase;
+  const baseCommit = readNonEmptyString(parsed.base_commit);
+  if (baseCommit) projected.base_commit = baseCommit;
+  const candidateCommit = readNonEmptyString(parsed.candidate_commit);
+  if (candidateCommit) projected.candidate_commit = candidateCommit;
+  const checkedCommit = readNonEmptyString(parsed.checked_commit);
+  if (checkedCommit) projected.checked_commit = checkedCommit;
+  const planDigest =
+    readNonEmptyString(parsed.plan_digest) ?? readNonEmptyString(parsed.request_digest);
+  if (planDigest) projected.plan_digest = planDigest;
+  if (typeof parsed.elapsed_ms === "number") projected.elapsed_ms = parsed.elapsed_ms;
+  if (typeof parsed.tool_calls === "number") projected.tool_calls = parsed.tool_calls;
+  if (Array.isArray(parsed.claim_limits)) {
+    projected.claim_limits = parsed.claim_limits.filter((item): item is string => typeof item === "string");
+  }
+  if (typeof parsed.cleaned_up === "boolean") projected.cleaned_up = parsed.cleaned_up;
+  if (typeof parsed.cleaned === "boolean") projected.cleaned = parsed.cleaned;
+  if (typeof parsed.ref_slot === "number") projected.ref_slot = parsed.ref_slot;
+  const counterexamples: unknown[] = [];
+  if (Array.isArray(parsed.checks)) {
+    const projectedChecks: Record<string, unknown>[] = [];
+    for (const check of parsed.checks) {
+      if (isRecord(check) && Array.isArray(check.counterexamples)) {
+        counterexamples.push(...check.counterexamples);
+      }
+      const projectedCheck = projectSubagentCheck(check);
+      if (projectedCheck !== undefined) projectedChecks.push(projectedCheck);
+    }
+    projected.checks = projectedChecks;
+  }
+  if (Array.isArray(parsed.counterexamples)) {
+    counterexamples.push(...parsed.counterexamples);
+  }
+  if (counterexamples.length > 0 || Array.isArray(parsed.counterexamples)) {
+    projected.counterexamples = counterexamples;
+  }
+  if (code !== 0 && code !== null && code !== undefined) {
+    projected.exit_code = code;
+  }
+  return projected;
+}
+
+function classifySubagentFailure(
   stdout: string,
   stderr: string,
   code: number | null | undefined,
 ): string {
-  const parts: string[] = [];
-  if (stdout.trim()) {
-    parts.push(stdout.trimEnd());
+  const combined = `${stdout}\n${stderr}`.toLowerCase();
+  if (
+    combined.includes("task_id already reserved") ||
+    combined.includes("task already active") ||
+    combined.includes("already reserved")
+  ) {
+    return "duplicate_task";
   }
-  if (stderr.trim()) {
-    parts.push(`[stderr]\n${stderr.trimEnd()}`);
+  if (
+    combined.includes("invalid") ||
+    combined.includes("missing field") ||
+    combined.includes("unknown field") ||
+    combined.includes("path cannot contain") ||
+    combined.includes("usage") ||
+    code === 2
+  ) {
+    return "invalid_arguments";
   }
-  const combined =
-    parts.length > 0 ? parts.join("\n\n") : "(subagent produced no output)";
-  const truncated = truncateTail(combined, {
-    maxLines: 200,
-    maxBytes: 32 * 1024,
-  });
-  const body =
-    typeof truncated === "string" ? truncated : truncated.content;
+  if (combined.includes("not found") || combined.includes("no such file")) {
+    return "not_found";
+  }
+  if (combined.includes("timed out") || combined.includes("timeout")) {
+    return "timed_out";
+  }
+  if (combined.includes("cancel")) {
+    return "cancelled";
+  }
+  if (code === null || code === undefined) {
+    return "terminated";
+  }
+  if (code === 0) {
+    return "no_output";
+  }
+  return "cli_error";
+}
+
+export function formatSubagentOutput(
+  stdout: string,
+  stderr: string,
+  code: number | null | undefined,
+): string {
+  const trimmedStdout = stdout.trim();
+  if (trimmedStdout) {
+    try {
+      const parsed: unknown = JSON.parse(trimmedStdout);
+      if (
+        isRecord(parsed) &&
+        (typeof parsed.lifecycle === "string" ||
+          typeof parsed.status === "string" ||
+          typeof parsed.checking === "string" ||
+          typeof parsed.task_id === "string")
+      ) {
+        return JSON.stringify(projectSubagentReceipt(parsed, code), null, 2);
+      }
+    } catch {
+      // Non-JSON stdout falls through to concise structured failure formatting.
+    }
+  }
+  const errorClass = classifySubagentFailure(stdout, stderr, code);
   if (code !== 0 && code !== null && code !== undefined) {
-    return `${body}\n\n[exit code: ${code}]`;
+    return `verity subagent failed (error_class=${errorClass}, exit_code=${code})`;
   }
-  return body;
+  if (code === null || code === undefined) {
+    return `verity subagent failed (error_class=${errorClass}, exit_code=unknown)`;
+  }
+  return `verity subagent produced no structured receipt (error_class=${errorClass})`;
 }
 
 const strings = () => Type.Array(Type.String());
@@ -497,7 +624,7 @@ interface BackgroundJob {
   notified: boolean;
 }
 
-interface CompletedWake {
+export interface CompletedWake {
   taskId: string;
   mode: string;
   elapsedSecs: number;
@@ -507,7 +634,7 @@ interface CompletedWake {
   failureKind?: string;
   evidencePath?: string;
   phase?: string;
-  summary: string;
+  summary?: string;
   isError: boolean;
 }
 
@@ -531,7 +658,7 @@ function extractEvidencePath(delegated: Record<string, unknown> | undefined): st
   return undefined;
 }
 
-function formatWakeBatch(batch: readonly CompletedWake[]): string {
+export function formatWakeBatch(batch: readonly CompletedWake[]): string {
   const header =
     batch.length === 1
       ? `[verity-subagent-complete] Background delegation finished (${batch[0].taskId})`
@@ -544,12 +671,7 @@ function formatWakeBatch(batch: readonly CompletedWake[]): string {
     meta.push(`${item.elapsedSecs}s`);
     const reasonText = item.reason?.trim() || (item.isError ? "failed" : "completed");
     const evidencePart = item.evidencePath ? ` [evidence: ${item.evidencePath}]` : "";
-    const leadLine = `- ${item.taskId} (${meta.join(", ")}): ${reasonText}${evidencePart}`;
-    const summaryText = item.summary.trim();
-    if (summaryText) {
-      return `${leadLine}\n  Worker summary: ${summaryText}`;
-    }
-    return leadLine;
+    return `- ${item.taskId} (${meta.join(", ")}): ${reasonText}${evidencePart}`;
   });
   return `${header}\n${lines.join("\n")}`;
 }
@@ -687,10 +809,11 @@ function registerVeritySubagentTools(pi: ExtensionAPI): void {
       ((params.mode.kind === "tested" || params.mode.kind === "formal") && delegated.checking === "not_checked")) {
       throw new Error("Verity returned an invalid delegation identity or result");
     }
+    const projected = projectSubagentReceipt(delegated, result.code);
     return {
       isError: Boolean(cancellationError) || delegated.lifecycle !== "completed" || delegated.checking === "failed",
       content: [
-        { type: "text" as const, text: JSON.stringify(delegated, null, 2) },
+        { type: "text" as const, text: JSON.stringify(projected, null, 2) },
         ...(cancellationError ? [{ type: "text" as const, text: `Cancellation failed: ${cancellationError}` }] : []),
       ],
       details: { result: delegated, ...(cancellationError ? { cancellationError } : {}) },
@@ -805,27 +928,31 @@ ${response.stderr}`.includes("task is not active")) {
             try {
               const finalized = finalizeDelegationResult(bgResult, params, cancellationError);
               const delegated = isRecord(finalized.details?.result) ? finalized.details.result : undefined;
+              const failureKind = readNonEmptyString(delegated?.failure_kind)
+                ?? readNonEmptyString(delegated?.failureKind);
+              const status = typeof delegated?.lifecycle === "string"
+                ? delegated.lifecycle
+                : (finalized.isError ? "failed" : "completed");
               enqueueCompletion(
                 job,
                 {
                   taskId: params.task_id,
                   mode: params.mode.kind,
                   elapsedSecs,
-                  status: typeof delegated?.lifecycle === "string"
-                    ? delegated.lifecycle
-                    : (finalized.isError ? "failed" : "completed"),
+                  status,
                   checking: typeof delegated?.checking === "string" ? delegated.checking : undefined,
-                  reason: readNonEmptyString(delegated?.reason)
-                    ?? (delegated ? undefined : readNonEmptyString(finalized.content[0]?.text)),
-                  failureKind: readNonEmptyString(delegated?.failure_kind)
-                    ?? readNonEmptyString(delegated?.failureKind),
+                  reason: delegated
+                    ? (failureKind ?? status)
+                    : readNonEmptyString(finalized.content[0]?.text),
+                  failureKind,
                   evidencePath: extractEvidencePath(delegated),
                   phase: readNonEmptyString(delegated?.phase),
-                  summary: typeof delegated?.summary === "string" ? delegated.summary.trim() : "",
+                  summary: "",
                   isError: Boolean(finalized.isError),
                 },
               );
             } catch (error) {
+              const concise = error instanceof Error ? error.message.split(/\r?\n/, 1)[0] : "execution_error";
               enqueueCompletion(
                 job,
                 {
@@ -833,7 +960,7 @@ ${response.stderr}`.includes("task is not active")) {
                   mode: params.mode.kind,
                   elapsedSecs,
                   status: "failed",
-                  reason: String(error),
+                  reason: concise,
                   summary: "",
                   isError: true,
                 },
@@ -845,6 +972,7 @@ ${response.stderr}`.includes("task is not active")) {
             clearTimeout(deadline);
             void Promise.resolve(cancellation).finally(() => cleanupTempFiles(true));
             const elapsedSecs = Math.round(((Date.now() - startedAt) / 1000) * 1000) / 1000;
+            const concise = error instanceof Error ? error.message.split(/\r?\n/, 1)[0] : "execution_error";
             enqueueCompletion(
               job,
               {
@@ -852,7 +980,7 @@ ${response.stderr}`.includes("task is not active")) {
                 mode: params.mode.kind,
                 elapsedSecs,
                 status: "failed",
-                reason: String(error),
+                reason: concise,
                 summary: "",
                 isError: true,
               },
@@ -941,7 +1069,10 @@ ${response.stderr}`.includes("task is not active")) {
         await recordParentSessionLink(repo, params.task_id, parentSessionId);
       }
       if (isRecord(finalized.details?.result)) {
-        onUpdate?.({ content: [{ type: "text", text: JSON.stringify(finalized.details.result) }], details: { result: finalized.details.result } });
+        const projectedText =
+          finalized.content[0]?.text ??
+          JSON.stringify(projectSubagentReceipt(finalized.details.result, result.code));
+        onUpdate?.({ content: [{ type: "text", text: projectedText }], details: { result: finalized.details.result } });
       }
       return finalized;
     },
@@ -967,7 +1098,10 @@ ${response.stderr}`.includes("task is not active")) {
       if (result.code !== 0) throw new Error(formatSubagentOutput(result.stdout, result.stderr, result.code));
       const results = parseCliJson(result.stdout);
       if (!Array.isArray(results)) throw new Error("Verity returned invalid result listing");
-      return { content: [{ type: "text", text: JSON.stringify(results, null, 2) }], details: { results } };
+      const projectedResults = results
+        .filter(isRecord)
+        .map((entry) => projectSubagentReceipt(entry, 0));
+      return { content: [{ type: "text", text: JSON.stringify(projectedResults, null, 2) }], details: { results } };
     },
   });
   pi.registerTool({
@@ -979,7 +1113,8 @@ ${response.stderr}`.includes("task is not active")) {
       const result = await pi.exec(verityBin, ["cleanup", repo, params.task_id, params.expected_candidate], { cwd: repo, signal, timeout: 30_000 });
       if (result.code !== 0) throw new Error(formatSubagentOutput(result.stdout, result.stderr, result.code));
       const cleanup = parseCliJson(result.stdout);
-      return { content: [{ type: "text", text: JSON.stringify(cleanup, null, 2) }], details: { cleanup } };
+      const projectedCleanup = isRecord(cleanup) ? projectSubagentReceipt(cleanup, 0) : {};
+      return { content: [{ type: "text", text: JSON.stringify(projectedCleanup, null, 2) }], details: { cleanup } };
     },
   });
 }

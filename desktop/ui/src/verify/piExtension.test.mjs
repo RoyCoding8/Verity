@@ -245,7 +245,8 @@ test("an active delegation tool executes the staged CLI and reports its argument
   assert.deepEqual(result.activeTools, verityTools);
   assert.equal(result.execution.isError, true);
   assert.notEqual(result.execution.details.exitCode, 0);
-  assert.match(result.execution.content[0].text, /path cannot contain '\.' or '\.\.' segments/);
+  assert.match(result.execution.content[0].text, /error_class=invalid_arguments, exit_code=/);
+  assert.doesNotMatch(result.execution.content[0].text, /path cannot contain/);
   assert.equal(result.execution.details.verdictAvailable, false);
 });
 
@@ -482,7 +483,8 @@ export default function probe(pi) {
       assert.equal(timerCase.wakes[0].msg.customType, "verity-subagent-complete");
       assert.equal(timerCase.wakes[0].msg.display, true);
       assert.deepEqual(timerCase.wakes[0].opts, { deliverAs: "followUp", triggerTurn: true });
-      assert.match(timerCase.wakes[0].msg.content, /bg-timer.*timer done/s);
+      assert.match(timerCase.wakes[0].msg.content, /bg-timer.*status=completed/s);
+      assert.doesNotMatch(timerCase.wakes[0].msg.content, /timer done|Worker summary:/);
 
       for (const { failure, statuses, attemptsBeforeRecovery, attempted, accepted, rendered } of out.recovery) {
         assert.deepEqual(statuses, ["backgrounded", "backgrounded", "backgrounded"], failure);
@@ -501,7 +503,8 @@ export default function probe(pi) {
         }
         assert.deepEqual(accepted.flat(), expectedIds, failure);
         assert.deepEqual(attempted.slice(failedAttempts), accepted, failure);
-        assert.match(rendered, /bg-1.*first finished.*bg-2.*second finished/s, failure);
+        assert.match(rendered, /bg-1.*status=completed.*bg-2.*status=completed/s, failure);
+        assert.doesNotMatch(rendered, /first finished|second finished|Worker summary:/, failure);
       }
 
       assert.equal(fgCase.result.task_id, "fg-zero");
@@ -591,6 +594,264 @@ export default function probe(pi) {
           assert.equal(r.ok, false, `${c.name}: expected rejection`);
         }
       }
+    } finally {
+      lines.close();
+      child.kill();
+      await closed;
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("formatWakeBatch, formatSubagentOutput, and tool handlers never leak worker prose or raw stderr canaries", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "verity-pi-canary-"));
+  const probe = join(dir, "probe-canary.ts");
+  const resultPath = join(dir, "canary-results.json");
+  const summaryCanary = "CANARY_PI_WORKER_SUMMARY_8a7b6c";
+  const reasonCanary = "CANARY_PI_REASON_5d4e3f";
+  const checkReasonCanary = "CANARY_PI_CHECK_REASON_2a1b0c";
+  const stderrCanary = "CANARY_PI_RAW_STDERR_9e8d7c";
+  const evidenceCanary = "CANARY_PI_EVIDENCE_1f2e3d";
+  const worktreeCanary = "/tmp/CANARY_PI_WORKTREE_4c5b6a";
+  try {
+    await writeFile(probe, `
+import { writeFileSync } from "node:fs";
+import verityExtension, { formatSubagentOutput, formatWakeBatch } from ${JSON.stringify(extension.replaceAll("\\", "/"))};
+
+export default function probe(pi) {
+  pi.on("session_start", async () => {
+    const wakeText = formatWakeBatch([
+      {
+        taskId: "canary-bg-1",
+        mode: "tested",
+        elapsedSecs: 4.2,
+        status: "failed",
+        checking: "failed",
+        failureKind: "checker_failed",
+        phase: "checking",
+        reason: "checker_failed",
+        summary: ${JSON.stringify(summaryCanary)},
+        isError: true,
+      },
+    ]);
+
+    const rawDelegationResult = {
+      schema_version: 1,
+      task_id: "canary-sub-1",
+      mode: "tested",
+      lifecycle: "failed",
+      checking: "failed",
+      failure_kind: "checker_failed",
+      phase: "checking",
+      candidate_commit: "a".repeat(40),
+      request_digest: "b".repeat(64),
+      worktree_path: ${JSON.stringify(worktreeCanary)},
+      evidence: [${JSON.stringify(evidenceCanary)}],
+      reason: ${JSON.stringify(reasonCanary)},
+      summary: ${JSON.stringify(summaryCanary)},
+      checks: [
+        {
+          id: "unit-check",
+          outcome: "failed",
+          reason: ${JSON.stringify(checkReasonCanary)},
+          unavailable: false,
+          executed: 2,
+          failed: 1,
+          skipped: 0,
+          case_ids: ["case_one"],
+          evidence: [${JSON.stringify(evidenceCanary)}],
+          counterexamples: [
+            {
+              kind: "code_example",
+              check_id: "unit-check",
+              target: "test.mjs",
+              case_id: "case_one",
+              summary: "assertion failed",
+              scope: "code",
+              replay: "confirmed",
+              evidence_digest: "c".repeat(64),
+            },
+          ],
+        },
+      ],
+    };
+    const receiptStdout = JSON.stringify(rawDelegationResult);
+    const receiptText = formatSubagentOutput(
+      receiptStdout,
+      "line 1\n" + ${JSON.stringify(stderrCanary)} + "\nline 3",
+      1,
+    );
+
+    const errorText = formatSubagentOutput(
+      "",
+      "fatal: " + ${JSON.stringify(stderrCanary)} + "\nstack trace line 2",
+      1,
+    );
+
+    const tools = new Map();
+    const mockPi = {
+      ...pi,
+      on() {},
+      registerProvider() {},
+      registerTool(tool) { tools.set(tool.name, tool); },
+      getThinkingLevel() { return "off"; },
+      async exec(_bin, args) {
+        if (args[0] === "delegate") {
+          return { code: 1, killed: false, stdout: receiptStdout, stderr: ${JSON.stringify(stderrCanary)} };
+        }
+        if (args[0] === "results") {
+          return { code: 0, killed: false, stdout: JSON.stringify([rawDelegationResult]), stderr: ${JSON.stringify(stderrCanary)} };
+        }
+        if (args[0] === "cleanup") {
+          return {
+            code: 0,
+            killed: false,
+            stdout: JSON.stringify({ ...rawDelegationResult, cleaned_up: true }),
+            stderr: ${JSON.stringify(stderrCanary)},
+          };
+        }
+        return { code: 1, killed: false, stdout: "", stderr: ${JSON.stringify(stderrCanary)} };
+      },
+    };
+    process.env.VERITY_DISABLE_SUBAGENT_TOOLS = "0";
+    process.env.VERITY_MCP_BIN = "/mock/verity";
+    verityExtension(mockPi);
+    const ctx = { cwd: ${JSON.stringify(dir.replaceAll("\\", "/"))}, model: { provider: "p", id: "m" }, thinkingLevel: "off" };
+    const delegateUpdates = [];
+    const delegateRes = await tools.get("verity_delegate").execute(
+      "t1",
+      {
+        task_id: "canary-sub-1",
+        goal: "canary check",
+        timeout_secs: 60,
+        max_tool_calls: 2,
+        mode: {
+          kind: "tested",
+          base_ref: "HEAD",
+          write_scope: ["src"],
+          forbidden: [],
+          acceptance: "passes",
+          checks: [{ id: "unit-check", language: "javascript", adapter: "node", project_dir: ".", targets: ["test.mjs"] }],
+        },
+      },
+      undefined,
+      (u) => delegateUpdates.push(u),
+      ctx,
+    );
+    const listRes = await tools.get("verity_list_results").execute("t2", {}, undefined, undefined, ctx);
+    const cleanupRes = await tools.get("verity_cleanup").execute(
+      "t3",
+      { task_id: "canary-sub-1", expected_candidate: "a".repeat(40) },
+      undefined,
+      undefined,
+      ctx,
+    );
+
+    writeFileSync(
+      process.env.VERITY_TEST_TOOL_RESULT,
+      JSON.stringify({
+        wakeText,
+        receiptText,
+        errorText,
+        delegateText: delegateRes.content[0].text,
+        delegateUpdateText: delegateUpdates.at(-1)?.content[0]?.text ?? "",
+        listText: listRes.content[0].text,
+        cleanupText: cleanupRes.content[0].text,
+      }),
+    );
+  });
+}
+`);
+    const child = spawn(process.execPath, [piCli, "--mode", "rpc", "--offline", "--no-session",
+      "--no-extensions", "--no-skills", "--no-prompt-templates", "--no-themes",
+      "-e", probe], {
+      cwd: dir,
+      env: {
+        PATH: process.env.PATH,
+        SystemRoot: process.env.SystemRoot,
+        HOME: dir,
+        USERPROFILE: dir,
+        TEMP: dir,
+        TMP: dir,
+        PI_CODING_AGENT_DIR: join(dir, "agent"),
+        PI_OFFLINE: "1",
+        VERITY_TEST_TOOL_RESULT: resultPath,
+        VERITY_DISABLE_SUBAGENT_TOOLS: "1",
+      },
+    });
+    const closed = new Promise((resolve) => child.once("close", resolve));
+    const lines = createInterface({ input: child.stdout });
+    try {
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("Timed out waiting for canary probe")), 15_000);
+        lines.on("line", (line) => {
+          try {
+            const resp = JSON.parse(line);
+            if (resp.id === "canary-check") { clearTimeout(timer); resolve(resp); }
+          } catch {}
+        });
+        child.once("error", reject);
+        child.stdin.write(JSON.stringify({ type: "get_available_models", id: "canary-check" }) + "\n");
+      });
+      const {
+        wakeText,
+        receiptText,
+        errorText,
+        delegateText,
+        delegateUpdateText,
+        listText,
+        cleanupText,
+      } = JSON.parse(await readFile(resultPath, "utf8"));
+
+      assert.match(wakeText, /canary-bg-1.*status=failed.*checking=failed.*failureKind=checker_failed.*phase=checking/);
+      assert.equal(wakeText.includes(summaryCanary), false);
+      assert.equal(wakeText.includes("Worker summary:"), false);
+
+      const allCanaries = [summaryCanary, reasonCanary, checkReasonCanary, stderrCanary, evidenceCanary, worktreeCanary];
+      for (const [label, text] of [
+        ["receiptText", receiptText],
+        ["delegateText", delegateText],
+        ["delegateUpdateText", delegateUpdateText],
+        ["listText", listText],
+        ["cleanupText", cleanupText],
+      ]) {
+        for (const canary of allCanaries) {
+          assert.equal(text.includes(canary), false, `${label} leaked ${canary}`);
+        }
+      }
+
+      const verifyProjected = (projected, label) => {
+        assert.equal(projected.task_id, "canary-sub-1", label);
+        assert.equal(projected.lifecycle, "failed", label);
+        assert.equal(projected.checking, "failed", label);
+        assert.equal(projected.failure_kind, "checker_failed", label);
+        assert.equal(projected.phase, "checking", label);
+        assert.equal(projected.candidate_commit, "a".repeat(40), label);
+        assert.equal(projected.checks.length, 1, label);
+        assert.equal(projected.checks[0].id, "unit-check", label);
+        assert.equal(projected.checks[0].reason, undefined, label);
+        assert.equal(projected.counterexamples.length, 1, label);
+        assert.equal(projected.counterexamples[0].check_id, "unit-check", label);
+        assert.equal(projected.summary, undefined, label);
+        assert.equal(projected.reason, undefined, label);
+        assert.equal(projected.worktree_path, undefined, label);
+        assert.equal(projected.evidence, undefined, label);
+      };
+
+      verifyProjected(JSON.parse(receiptText), "formatSubagentOutput");
+      verifyProjected(JSON.parse(delegateText), "verity_delegate");
+      verifyProjected(JSON.parse(delegateUpdateText), "verity_delegate onUpdate");
+      const listed = JSON.parse(listText);
+      assert.equal(listed.length, 1);
+      verifyProjected(listed[0], "verity_list_results");
+      const cleaned = JSON.parse(cleanupText);
+      verifyProjected(cleaned, "verity_cleanup");
+      assert.equal(cleaned.cleaned_up, true);
+
+      assert.match(errorText, /error_class=cli_error, exit_code=1/);
+      assert.equal(errorText.includes(stderrCanary), false);
+      assert.equal(errorText.includes("stack trace"), false);
     } finally {
       lines.close();
       child.kill();

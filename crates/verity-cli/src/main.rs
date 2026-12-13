@@ -47,22 +47,36 @@ fn write_stdout_line(line: &str) {
     }
 }
 
-pub(crate) fn cmd_results(repo: &Path) -> Result<(String, Vec<UnreadableTaskResult>), String> {
+fn serialize_result(
+    result: &verity_core::delegation::DelegationResult,
+    consumer_view: bool,
+) -> String {
+    if consumer_view {
+        result.to_consumer_dto(None, Vec::new()).to_json()
+    } else {
+        result.to_json()
+    }
+}
+
+pub(crate) fn cmd_results(
+    repo: &Path,
+    consumer_view: bool,
+) -> Result<(String, Vec<UnreadableTaskResult>), String> {
     let (results, unreadable) = verity_runtime::delegation::list_results_with_errors(repo)?;
     let array_json = format!(
         "[{}]",
         results
             .iter()
-            .map(|result| result.to_json())
+            .map(|result| serialize_result(result, consumer_view))
             .collect::<Vec<_>>()
             .join(",")
     );
     Ok((array_json, unreadable))
 }
 
-pub(crate) fn cmd_review(repo: &Path, task: &str) -> Result<String, String> {
+pub(crate) fn cmd_review(repo: &Path, task: &str, consumer_view: bool) -> Result<String, String> {
     if let Some(result) = verity_runtime::delegation::try_load_result(repo, task)? {
-        return Ok(result.to_json());
+        return Ok(serialize_result(&result, consumer_view));
     }
     let id = TaskId::parse(task).map_err(|e| e.to_string())?;
     load_handoff(repo, &id)
@@ -74,9 +88,10 @@ pub(crate) fn cmd_cleanup(
     repo: &Path,
     task: &str,
     expected_candidate: &str,
+    consumer_view: bool,
 ) -> Result<String, String> {
     verity_runtime::delegation::cleanup(repo, task, expected_candidate)
-        .map(|result| result.to_json())
+        .map(|result| serialize_result(&result, consumer_view))
 }
 
 pub(crate) fn cmd_cancel(repo: &Path, task: &str) -> Result<String, String> {
@@ -175,7 +190,7 @@ fn main() {
                 process::exit(2);
             }
             let (json, unreadable) =
-                cmd_results(Path::new(&args[1])).unwrap_or_else(|error| fail(&error));
+                cmd_results(Path::new(&args[1]), false).unwrap_or_else(|error| fail(&error));
             for entry in unreadable {
                 eprintln!(
                     "warning: unreadable delegation result '{}': {}",
@@ -189,7 +204,7 @@ fn main() {
                 usage();
                 process::exit(2);
             }
-            let json = cmd_cleanup(Path::new(&args[1]), &args[2], &args[3])
+            let json = cmd_cleanup(Path::new(&args[1]), &args[2], &args[3], false)
                 .unwrap_or_else(|error| fail(&error));
             write_stdout_line(&json);
         }
@@ -213,7 +228,7 @@ fn main() {
                 eprintln!("invalid task id: {}", e);
                 process::exit(2);
             });
-            match cmd_review(&repo_dir, &args[2]) {
+            match cmd_review(&repo_dir, &args[2], false) {
                 Ok(json) => write_stdout_line(&json),
                 Err(e) => {
                     eprintln!("review failed: {}", e);
