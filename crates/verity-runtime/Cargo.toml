@@ -7,5 +7,6 @@ description = "Native Pi delegation, retained Git worktrees, independent checks,
 
 [dependencies]
 verity-core = { path = "../verity-core" }
+rusqlite = { version = "0.32", features = ["bundled"] }
 serde_json = "1"
 toml = { version = "0.8", default-features = false, features = ["parse"] }
