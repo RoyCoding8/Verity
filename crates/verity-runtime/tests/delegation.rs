@@ -2250,3 +2250,305 @@ for await (const line of createInterface({{ input: process.stdin }})) {{
         "no passing receipt may be published after cancellation: {events:?}"
     );
 }
+
+#[test]
+fn dag_resolver_enforces_acyclic_deps_early_cutoff_and_integration_rechecks() {
+    use verity_core::SpecDigest;
+    use verity_runtime::delegation::{DagError, DagGraph, DagNode, DagResolver, ResolutionStatus};
+
+    let repo = Repository::new();
+    let mut store = VerificationStore::open_for_repo(repo.path()).unwrap();
+
+    // Fail closed on cycles and missing dependencies before executing any node.
+    let mut cyclic = DagGraph::new();
+    cyclic
+        .add_node(DagNode::unit(
+            "x",
+            SpecDigest::of_spec("rx"),
+            SpecDigest::of_spec("env"),
+            SpecDigest::of_spec("sx"),
+            vec!["y".into()],
+        ))
+        .unwrap()
+        .add_node(DagNode::unit(
+            "y",
+            SpecDigest::of_spec("ry"),
+            SpecDigest::of_spec("env"),
+            SpecDigest::of_spec("sy"),
+            vec!["x".into()],
+        ))
+        .unwrap();
+    let mut executed = 0usize;
+    {
+        let mut resolver = DagResolver::new(&mut store, "dag-fail-closed").unwrap();
+        assert!(matches!(
+            resolver.resolve(&cyclic, &["x"], |_, _| {
+                executed += 1;
+                Ok(serde_json::json!({}))
+            }),
+            Err(DagError::CycleDetected(_))
+        ));
+    }
+    assert_eq!(executed, 0);
+
+    let mut missing = DagGraph::new();
+    missing
+        .add_node(DagNode::unit(
+            "root",
+            SpecDigest::of_spec("rr"),
+            SpecDigest::of_spec("env"),
+            SpecDigest::of_spec("sr"),
+            vec!["absent".into()],
+        ))
+        .unwrap();
+    {
+        let mut resolver = DagResolver::new(&mut store, "dag-fail-closed").unwrap();
+        assert!(matches!(
+            resolver.resolve(&missing, &["root"], |_, _| {
+                executed += 1;
+                Ok(serde_json::json!({}))
+            }),
+            Err(DagError::MissingDependency { ref node, ref dependency })
+                if node == "root" && dependency == "absent"
+        ));
+    }
+    assert_eq!(executed, 0);
+
+    let build_graph = |src_core: &str| {
+        let mut g = DagGraph::new();
+        g.add_node(DagNode::unit(
+            "core",
+            SpecDigest::of_spec("rule-core"),
+            SpecDigest::of_spec("env-v1"),
+            SpecDigest::of_spec(src_core),
+            vec![],
+        ))
+        .unwrap()
+        .add_node(DagNode::unit(
+            "adapter",
+            SpecDigest::of_spec("rule-adapter"),
+            SpecDigest::of_spec("env-v1"),
+            SpecDigest::of_spec("src-adapter"),
+            vec!["core".into()],
+        ))
+        .unwrap()
+        .add_node(DagNode::integration(
+            "e2e",
+            SpecDigest::of_spec("rule-e2e"),
+            SpecDigest::of_spec("env-v1"),
+            SpecDigest::of_spec("src-e2e"),
+            vec!["adapter".into()],
+        ))
+        .unwrap()
+        .add_node(DagNode::unit(
+            "unrelated",
+            SpecDigest::of_spec("rule-unrelated"),
+            SpecDigest::of_spec("env-v1"),
+            SpecDigest::of_spec("src-unrelated"),
+            vec![],
+        ))
+        .unwrap();
+        g
+    };
+
+    // Run 1: demand-driven resolution executes core -> adapter -> e2e and skips unrelated.
+    let mut ran = Vec::new();
+    let r1 = {
+        let mut resolver = DagResolver::new(&mut store, "dag-e2e").unwrap();
+        resolver
+            .resolve(&build_graph("core-v1"), &["e2e"], |node, deps| {
+                ran.push(node.id.clone());
+                match node.id.as_str() {
+                    "core" => Ok(serde_json::json!({"schema": 1, "exports": ["alpha"]})),
+                    "adapter" => Ok(serde_json::json!({"bound": deps["core"].value["exports"]})),
+                    "e2e" => Ok(serde_json::json!({"ok": true, "adapter": deps["adapter"].value})),
+                    other => panic!("unexpected node executed: {other}"),
+                }
+            })
+            .unwrap()
+    };
+    assert_eq!(ran, vec!["core", "adapter", "e2e"]);
+    assert!(!r1.nodes.contains_key("unrelated"));
+    assert_eq!(r1.nodes["adapter"].status, ResolutionStatus::Executed);
+    assert_eq!(r1.nodes["e2e"].status, ResolutionStatus::Executed);
+
+    // Run 2: core source refactors but produces identical whole-output ValueDigest.
+    // adapter (Unit) hits EarlyCutoff without executing; e2e (Integration) MUST recheck.
+    ran.clear();
+    let r2 = {
+        let mut resolver = DagResolver::new(&mut store, "dag-e2e").unwrap();
+        resolver
+            .resolve(&build_graph("core-v2-refactor"), &["e2e"], |node, deps| {
+                ran.push(node.id.clone());
+                match node.id.as_str() {
+                    "core" => Ok(serde_json::json!({"exports": ["alpha"], "schema": 1})),
+                    "adapter" => panic!("unit node adapter should be skipped via early cutoff"),
+                    "e2e" => Ok(serde_json::json!({"ok": true, "adapter": deps["adapter"].value})),
+                    other => panic!("unexpected node executed: {other}"),
+                }
+            })
+            .unwrap()
+    };
+    assert_eq!(ran, vec!["core", "e2e"]);
+    assert_eq!(r2.nodes["core"].status, ResolutionStatus::Executed);
+    assert_eq!(r2.nodes["adapter"].status, ResolutionStatus::EarlyCutoff);
+    assert_eq!(r2.nodes["e2e"].status, ResolutionStatus::Executed);
+    assert_eq!(r2.nodes["adapter"].value_digest, r1.nodes["adapter"].value_digest);
+    assert_ne!(r2.nodes["e2e"].action_digest, r1.nodes["e2e"].action_digest);
+
+    // Run 3: core changes its whole-output ValueDigest -> both adapter and e2e re-execute.
+    ran.clear();
+    let r3 = {
+        let mut resolver = DagResolver::new(&mut store, "dag-e2e").unwrap();
+        resolver
+            .resolve(&build_graph("core-v3-api-change"), &["e2e"], |node, deps| {
+                ran.push(node.id.clone());
+                match node.id.as_str() {
+                    "core" => Ok(serde_json::json!({"schema": 2, "exports": ["alpha", "beta"]})),
+                    "adapter" => Ok(serde_json::json!({"bound": deps["core"].value["exports"]})),
+                    "e2e" => Ok(serde_json::json!({"ok": true, "adapter": deps["adapter"].value})),
+                    other => panic!("unexpected node executed: {other}"),
+                }
+            })
+            .unwrap()
+    };
+    assert_eq!(ran, vec!["core", "adapter", "e2e"]);
+    assert_eq!(r3.nodes["adapter"].status, ResolutionStatus::Executed);
+    assert_ne!(r3.nodes["adapter"].value_digest, r1.nodes["adapter"].value_digest);
+
+    // Persisted edges in SQLite record DependsOnImpl on integration nodes and DerivesFrom/DependsOnValue.
+    let e2e_parents = store
+        .parents_of(r3.nodes["e2e"].derivation_digest.as_spec_digest())
+        .unwrap();
+    assert!(e2e_parents.iter().any(|e| e.edge_kind == EdgeKind::DependsOnImpl));
+    assert!(e2e_parents.iter().any(|e| e.edge_kind == EdgeKind::DependsOnValue));
+    assert!(e2e_parents.iter().any(|e| e.edge_kind == EdgeKind::DerivesFrom));
+}
+
+#[test]
+fn relative_correctness_checks_git_delta_region_and_emits_differential_counterexamples() {
+    use verity_core::RelPath;
+    use verity_runtime::delegation::{
+        evaluate_relative_correctness, DagError, DeltaRegion, RelativeCase,
+        RelativeCorrectnessSpec,
+    };
+
+    let repo = Repository::new();
+    let base = repo.head();
+    let candidate = repo.commit_files(
+        &[("src/value.mjs", "export const value = 2;\n")],
+        "update value inside delta",
+    );
+
+    let spec = RelativeCorrectnessSpec {
+        check_id: "relative-value".into(),
+        base_commit: base.clone(),
+        candidate_commit: candidate.clone(),
+        delta: DeltaRegion::new(
+            vec![RelPath::parse("src/value.mjs").unwrap()],
+            vec!["value-updated".into()],
+        ),
+        scope: ClaimScope::Code,
+        enforce_diff_within_delta: true,
+    };
+
+    let passing_cases = vec![
+        RelativeCase {
+            case_id: "value-updated".into(),
+            target: "tests/value.test.mjs".into(),
+            path: Some(RelPath::parse("src/value.mjs").unwrap()),
+            base_output: serde_json::json!({"value": 1}),
+            candidate_output: serde_json::json!({"value": 2}),
+        },
+        RelativeCase {
+            case_id: "config-preserved".into(),
+            target: "tests/config.test.mjs".into(),
+            path: Some(RelPath::parse("src/config.rs").unwrap()),
+            base_output: serde_json::json!({"ok": true}),
+            candidate_output: serde_json::json!({"ok": true}),
+        },
+    ];
+
+    let report = evaluate_relative_correctness(
+        Some(repo.path()),
+        &spec,
+        &passing_cases,
+        |case| case.candidate_output["value"] == serde_json::json!(2),
+    )
+    .unwrap();
+    assert!(report.passed);
+    assert_eq!(report.diff_paths, vec![RelPath::parse("src/value.mjs").unwrap()]);
+    assert_eq!(report.delta_cases_checked, 1);
+    assert_eq!(report.preserved_cases_checked, 1);
+    assert!(report.counterexamples.is_empty());
+
+    // Regression outside Delta(x) and violation of Q inside Delta(x) both emit DifferentialExample.
+    let regressed_cases = vec![
+        RelativeCase {
+            case_id: "value-updated".into(),
+            target: "tests/value.test.mjs".into(),
+            path: Some(RelPath::parse("src/value.mjs").unwrap()),
+            base_output: serde_json::json!({"value": 1}),
+            candidate_output: serde_json::json!({"value": 99}),
+        },
+        RelativeCase {
+            case_id: "config-preserved".into(),
+            target: "tests/config.test.mjs".into(),
+            path: Some(RelPath::parse("src/config.rs").unwrap()),
+            base_output: serde_json::json!({"ok": true}),
+            candidate_output: serde_json::json!({"ok": false}),
+        },
+    ];
+    let failed = evaluate_relative_correctness(
+        Some(repo.path()),
+        &spec,
+        &regressed_cases,
+        |case| case.candidate_output["value"] == serde_json::json!(2),
+    )
+    .unwrap();
+    assert!(!failed.passed);
+    assert_eq!(failed.counterexamples.len(), 2);
+    for ce in &failed.counterexamples {
+        ce.validate().unwrap();
+        assert!(matches!(ce, CounterexampleV1::DifferentialExample { .. }));
+    }
+
+    // Persist failure report + differential counterexamples into VerificationStore.
+    let mut store = VerificationStore::open_for_repo(repo.path()).unwrap();
+    let receipt = failed
+        .persist(&mut store, "relative-plan", "relative-job-1", 0)
+        .unwrap();
+    let parents = store.parents_of(receipt.primary_digest).unwrap();
+    assert_eq!(
+        parents
+            .iter()
+            .filter(|e| e.edge_kind == EdgeKind::Evidence)
+            .count(),
+        2
+    );
+
+    // Modifying a file outside Delta(x) emits a diff-outside-delta DifferentialExample.
+    let out_of_delta = repo.commit_files(
+        &[("src/config.rs", "fn config() { /* altered outside delta */ }\n")],
+        "touch outside delta",
+    );
+    let mut out_spec = spec.clone();
+    out_spec.candidate_commit = out_of_delta;
+    let out_report =
+        evaluate_relative_correctness(Some(repo.path()), &out_spec, &[], |_| true).unwrap();
+    assert!(!out_report.passed);
+    assert_eq!(out_report.counterexamples.len(), 1);
+    assert!(matches!(
+        &out_report.counterexamples[0],
+        CounterexampleV1::DifferentialExample { target, candidate_summary, .. }
+            if target == "src/config.rs" && candidate_summary.contains("outside Delta(x)")
+    ));
+
+    // Unknown pinned commit fails closed.
+    let mut bad_commit_spec = spec;
+    bad_commit_spec.candidate_commit = CommitOid::parse(&"f".repeat(40)).unwrap();
+    assert!(matches!(
+        evaluate_relative_correctness(Some(repo.path()), &bad_commit_spec, &[], |_| true),
+        Err(DagError::CommitNotFound(_))
+    ));
+}

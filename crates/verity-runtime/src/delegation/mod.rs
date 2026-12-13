@@ -1,6 +1,7 @@
 mod locks;
 mod run;
 mod storage;
+pub mod dag;
 pub mod verification_store;
 
 use crate::git::GitError;
@@ -9,6 +10,11 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use verity_core::TaskId;
 
+pub use dag::{
+    evaluate_relative_correctness, DagError, DagGraph, DagNode, DagResolution, DagResolver,
+    DeltaRegion, NodeKind, RelativeCase, RelativeCorrectnessReport, RelativeCorrectnessSpec,
+    ResolutionStatus, ResolvedNode,
+};
 pub use run::delegate_with_options;
 pub use storage::{
     cancel, cleanup, list_results, list_results_with_errors, load_result, load_transcript,
