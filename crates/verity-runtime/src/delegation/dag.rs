@@ -1,6 +1,6 @@
 use super::verification_store::{
-    EdgeEndpoint, EdgeKind, EdgeSpec, EventKind, ObjectKind, PlanVersion, PublishReceipt,
-    PublishRequest, StoreError, VerificationStore,
+    EdgeEndpoint, EdgeKind, EdgeSpec, EventKind, ObjectKind, PublishReceipt, PublishRequest,
+    StoreError, VerificationStore,
 };
 use crate::git::{self, GitError};
 use serde_json::json;
@@ -100,34 +100,15 @@ pub struct DagNode {
 }
 
 impl DagNode {
-    fn new(
-        kind: NodeKind,
-        id: impl Into<String>,
-        rule_digest: SpecDigest,
-        env_digest: SpecDigest,
-        source_digest: SpecDigest,
-        dependencies: Vec<String>,
-    ) -> Self {
+    fn new(kind: NodeKind, id: impl Into<String>, rule_digest: SpecDigest, env_digest: SpecDigest, source_digest: SpecDigest, dependencies: Vec<String>) -> Self {
         Self { id: id.into(), kind, rule_digest, env_digest, source_digest, dependencies }
     }
 
-    pub fn unit(
-        id: impl Into<String>,
-        rule: SpecDigest,
-        env: SpecDigest,
-        source: SpecDigest,
-        deps: Vec<String>,
-    ) -> Self {
+    pub fn unit(id: impl Into<String>, rule: SpecDigest, env: SpecDigest, source: SpecDigest, deps: Vec<String>) -> Self {
         Self::new(NodeKind::Unit, id, rule, env, source, deps)
     }
 
-    pub fn integration(
-        id: impl Into<String>,
-        rule: SpecDigest,
-        env: SpecDigest,
-        source: SpecDigest,
-        deps: Vec<String>,
-    ) -> Self {
+    pub fn integration(id: impl Into<String>, rule: SpecDigest, env: SpecDigest, source: SpecDigest, deps: Vec<String>) -> Self {
         Self::new(NodeKind::Integration, id, rule, env, source, deps)
     }
 }
@@ -147,10 +128,7 @@ impl DagGraph {
             return Err(DagError::InvalidInput("DAG node id cannot be empty".into()));
         }
         if node.dependencies.iter().any(String::is_empty) {
-            return Err(DagError::InvalidInput(format!(
-                "DAG node '{}' has an empty dependency id",
-                node.id
-            )));
+            return Err(DagError::InvalidInput(format!("DAG node '{}' has an empty dependency id", node.id)));
         }
         if self.nodes.contains_key(&node.id) {
             return Err(DagError::DuplicateNode(node.id));
@@ -165,30 +143,27 @@ impl DagGraph {
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum Color { Visiting, Visited }
 
-        fn dfs(
-            graph: &DagGraph,
-            node_id: &str,
-            colors: &mut BTreeMap<String, Color>,
-            stack: &mut Vec<String>,
+        fn dfs<'g>(
+            graph: &'g DagGraph,
+            node_id: &'g str,
+            colors: &mut BTreeMap<&'g str, Color>,
+            stack: &mut Vec<&'g str>,
             order: &mut Vec<String>,
         ) -> Result<(), DagError> {
             match colors.get(node_id).copied() {
                 Some(Color::Visited) => return Ok(()),
                 Some(Color::Visiting) => {
-                    let start = stack.iter().position(|item| item == node_id).unwrap_or(0);
-                    let mut cycle = stack[start..].to_vec();
+                    let start = stack.iter().position(|&item| item == node_id).unwrap_or(0);
+                    let mut cycle: Vec<String> = stack[start..].iter().map(|&s| s.to_string()).collect();
                     cycle.push(node_id.to_string());
                     return Err(DagError::CycleDetected(cycle));
                 }
                 None => {}
             }
-            let node = graph
-                .nodes
-                .get(node_id)
-                .ok_or_else(|| DagError::MissingNode(node_id.to_string()))?;
+            let node = graph.nodes.get(node_id).ok_or_else(|| DagError::MissingNode(node_id.to_string()))?;
 
-            colors.insert(node_id.to_string(), Color::Visiting);
-            stack.push(node_id.to_string());
+            colors.insert(node_id, Color::Visiting);
+            stack.push(node_id);
 
             let mut deps: Vec<&str> = node.dependencies.iter().map(String::as_str).collect();
             deps.sort_unstable();
@@ -204,17 +179,17 @@ impl DagGraph {
             }
 
             stack.pop();
-            colors.insert(node_id.to_string(), Color::Visited);
+            colors.insert(node_id, Color::Visited);
             order.push(node_id.to_string());
             Ok(())
         }
 
         let (mut colors, mut stack, mut order) = (BTreeMap::new(), Vec::new(), Vec::new());
         for &target in targets {
-            if !self.nodes.contains_key(target) {
-                return Err(DagError::MissingNode(target.to_string()));
-            }
-            dfs(self, target, &mut colors, &mut stack, &mut order)?;
+            let key = self.nodes.get_key_value(target)
+                .map(|(k, _)| k.as_str())
+                .ok_or_else(|| DagError::MissingNode(target.to_string()))?;
+            dfs(self, key, &mut colors, &mut stack, &mut order)?;
         }
         Ok(order)
     }
@@ -252,12 +227,8 @@ pub struct DagResolver<'a> {
     plan_id: String,
 }
 
-fn ensure_plan(store: &mut VerificationStore, plan_id: &str) -> Result<PlanVersion, DagError> {
-    if let Some(existing) = store.latest_plan(plan_id)? {
-        return Ok(existing);
-    }
-    let payload = json!({ "schema": DAG_PLAN_SCHEMA, "plan_id": plan_id });
-    Ok(store.register_plan(plan_id, None, &payload)?)
+fn primary_edge(parent: SpecDigest, kind: EdgeKind) -> EdgeSpec {
+    EdgeSpec { child: EdgeEndpoint::Primary, parent, kind }
 }
 
 fn verify_pinned_commit(repo_dir: &Path, oid: &CommitOid) -> Result<(), DagError> {
@@ -269,10 +240,7 @@ fn verify_pinned_commit(repo_dir: &Path, oid: &CommitOid) -> Result<(), DagError
 }
 
 impl<'a> DagResolver<'a> {
-    pub fn new(
-        store: &'a mut VerificationStore,
-        plan_id: impl Into<String>,
-    ) -> Result<Self, DagError> {
+    pub fn new(store: &'a mut VerificationStore, plan_id: impl Into<String>) -> Result<Self, DagError> {
         let plan_id = plan_id.into();
         if plan_id.is_empty() {
             return Err(DagError::InvalidInput("plan_id cannot be empty".into()));
@@ -292,15 +260,15 @@ impl<'a> DagResolver<'a> {
         F: FnMut(&DagNode, &BTreeMap<String, &ResolvedNode>) -> Result<serde_json::Value, String>,
     {
         let order = graph.validate_reachable(targets)?;
-        let plan = ensure_plan(self.store, &self.plan_id)?;
+        let plan = self.store.ensure_plan(
+            &self.plan_id,
+            &json!({ "schema": DAG_PLAN_SCHEMA, "plan_id": self.plan_id }),
+        )?;
         let mut resolved: BTreeMap<String, ResolvedNode> = BTreeMap::new();
         let mut rebuilt_in_subgraph: BTreeMap<String, bool> = BTreeMap::new();
 
         for node_id in &order {
-            let node = graph
-                .nodes
-                .get(node_id)
-                .ok_or_else(|| DagError::MissingNode(node_id.clone()))?;
+            let node = graph.nodes.get(node_id).ok_or_else(|| DagError::MissingNode(node_id.clone()))?;
 
             let mut upstream_values = BTreeMap::new();
             let mut upstream_derivations = BTreeMap::new();
@@ -328,11 +296,7 @@ impl<'a> DagResolver<'a> {
             let (derivation_digest, value_digest, value, status, rebuilt) = if let Some(cached) =
                 lookup_cached_derivation(self.store, action_digest, &cache_job_id)?
             {
-                let status = if any_upstream_rebuilt {
-                    ResolutionStatus::EarlyCutoff
-                } else {
-                    ResolutionStatus::Cached
-                };
+                let status = if any_upstream_rebuilt { ResolutionStatus::EarlyCutoff } else { ResolutionStatus::Cached };
                 (cached.derivation_digest, cached.value_digest, cached.value, status, any_upstream_rebuilt)
             } else {
                 let dep_views: BTreeMap<String, &ResolvedNode> = node
@@ -341,21 +305,19 @@ impl<'a> DagResolver<'a> {
                     .filter_map(|dep_id| resolved.get(dep_id).map(|r| (dep_id.clone(), r)))
                     .collect();
 
-                let output_value = execute(node, &dep_views).map_err(|reason| {
-                    DagError::ExecutionFailed { node: node.id.clone(), reason }
-                })?;
+                let output_value = execute(node, &dep_views)
+                    .map_err(|reason| DagError::ExecutionFailed { node: node.id.clone(), reason })?;
                 let value_digest = ValueDigest::from_spec_digest(canonical_object_digest(
                     ObjectKind::Value.as_str(),
                     &output_value,
                 )?);
-                let derivation_payload = build_derivation_payload(
-                    node,
-                    action_digest,
-                    value_digest,
-                    &upstream_values,
-                    &upstream_derivations,
-                    &transitive_sources,
-                );
+
+                let mut derivation_payload = action_payload.clone();
+                derivation_payload["schema"] = json!(DAG_DERIVATION_SCHEMA);
+                derivation_payload["action_digest"] = json!(action_digest.to_hex());
+                derivation_payload["value_digest"] = json!(value_digest.to_hex());
+                derivation_payload["upstream_derivations"] = hex_digest_map(&upstream_derivations, |d| d.to_hex());
+                derivation_payload["transitive_sources"] = hex_digest_map(&transitive_sources, |d| d.to_hex());
                 let derivation_digest = DerivationDigest::from_spec_digest(canonical_object_digest(
                     ObjectKind::Derivation.as_str(),
                     &derivation_payload,
@@ -366,27 +328,15 @@ impl<'a> DagResolver<'a> {
                     NodeKind::Integration => EdgeKind::DependsOnImpl,
                 };
                 let mut edges = vec![
-                    EdgeSpec {
-                        child: EdgeEndpoint::Primary,
-                        parent: action_digest.as_spec_digest(),
-                        kind: EdgeKind::DerivesFrom,
-                    },
+                    primary_edge(action_digest.as_spec_digest(), EdgeKind::DerivesFrom),
                     EdgeSpec {
                         child: EdgeEndpoint::Digest(value_digest.as_spec_digest()),
                         parent: derivation_digest.as_spec_digest(),
                         kind: EdgeKind::DerivesFrom,
                     },
                 ];
-                edges.extend(upstream_values.values().map(|v| EdgeSpec {
-                    child: EdgeEndpoint::Primary,
-                    parent: v.as_spec_digest(),
-                    kind: EdgeKind::DependsOnValue,
-                }));
-                edges.extend(upstream_derivations.values().map(|d| EdgeSpec {
-                    child: EdgeEndpoint::Primary,
-                    parent: d.as_spec_digest(),
-                    kind: dep_kind,
-                }));
+                edges.extend(upstream_values.values().map(|v| primary_edge(v.as_spec_digest(), EdgeKind::DependsOnValue)));
+                edges.extend(upstream_derivations.values().map(|d| primary_edge(d.as_spec_digest(), dep_kind)));
 
                 let receipt = self.store.publish(&PublishRequest {
                     job_id: cache_job_id,
@@ -446,10 +396,7 @@ struct CachedDerivation {
     value: serde_json::Value,
 }
 
-fn hex_digest_map<T>(
-    map: &BTreeMap<String, T>,
-    to_hex: impl Fn(&T) -> String,
-) -> serde_json::Value {
+fn hex_digest_map<T>(map: &BTreeMap<String, T>, to_hex: impl Fn(&T) -> String) -> serde_json::Value {
     serde_json::Value::Object(map.iter().map(|(k, v)| (k.clone(), json!(to_hex(v)))).collect())
 }
 
@@ -473,29 +420,6 @@ fn build_action_payload(
     payload
 }
 
-fn build_derivation_payload(
-    node: &DagNode,
-    action_digest: ActionDigest,
-    value_digest: ValueDigest,
-    upstream_values: &BTreeMap<String, ValueDigest>,
-    upstream_derivations: &BTreeMap<String, DerivationDigest>,
-    transitive_sources: &BTreeMap<String, SpecDigest>,
-) -> serde_json::Value {
-    json!({
-        "schema": DAG_DERIVATION_SCHEMA,
-        "node_id": node.id,
-        "kind": node.kind.as_str(),
-        "action_digest": action_digest.to_hex(),
-        "value_digest": value_digest.to_hex(),
-        "rule_digest": node.rule_digest.to_hex(),
-        "env_digest": node.env_digest.to_hex(),
-        "source_digest": node.source_digest.to_hex(),
-        "upstream_values": hex_digest_map(upstream_values, |d| d.to_hex()),
-        "upstream_derivations": hex_digest_map(upstream_derivations, |d| d.to_hex()),
-        "transitive_sources": hex_digest_map(transitive_sources, |d| d.to_hex()),
-    })
-}
-
 fn lookup_cached_derivation(
     store: &VerificationStore,
     action_digest: ActionDigest,
@@ -509,10 +433,7 @@ fn lookup_cached_derivation(
         return Err(corrupt(format!("expected derivation object, found {:?}", deriv_obj.kind)));
     }
     let field = |k: &str| {
-        deriv_obj
-            .payload
-            .get(k)
-            .and_then(serde_json::Value::as_str)
+        deriv_obj.payload.get(k).and_then(serde_json::Value::as_str)
             .ok_or_else(|| corrupt(format!("cached derivation missing {k}")))
     };
     let stored_action = field("action_digest")?;
@@ -521,8 +442,7 @@ fn lookup_cached_derivation(
     }
     let value_digest = ValueDigest::parse(field("value_digest")?)
         .map_err(|err| corrupt(format!("invalid cached value_digest: {err}")))?;
-    let value_obj = store
-        .get_object(value_digest.as_spec_digest())?
+    let value_obj = store.get_object(value_digest.as_spec_digest())?
         .ok_or_else(|| corrupt(format!("cached value object {} missing", value_digest.to_hex())))?;
     if value_obj.kind != ObjectKind::Value {
         return Err(corrupt(format!("expected value object, found {:?}", value_obj.kind)));
@@ -543,10 +463,7 @@ pub struct DeltaRegion {
 }
 
 impl DeltaRegion {
-    pub fn new(
-        changed_paths: Vec<RelPath>,
-        case_ids: impl IntoIterator<Item = String>,
-    ) -> Self {
+    pub fn new(changed_paths: Vec<RelPath>, case_ids: impl IntoIterator<Item = String>) -> Self {
         Self { changed_paths, case_ids: case_ids.into_iter().collect() }
     }
 
@@ -600,21 +517,16 @@ impl RelativeCorrectnessReport {
         job_id: &str,
         slot: u32,
     ) -> Result<PublishReceipt, DagError> {
-        let plan = ensure_plan(store, plan_id)?;
+        let plan = store.ensure_plan(plan_id, &json!({ "schema": DAG_PLAN_SCHEMA, "plan_id": plan_id }))?;
         let mut extra_objects = Vec::with_capacity(self.counterexamples.len());
         let mut edges = Vec::with_capacity(self.counterexamples.len());
 
         for ce in &self.counterexamples {
-            let ce_val = serde_json::to_value(ce).map_err(|err| {
-                DagError::InvalidInput(format!("failed to serialize counterexample: {err}"))
-            })?;
+            let ce_val = serde_json::to_value(ce)
+                .map_err(|err| DagError::InvalidInput(format!("failed to serialize counterexample: {err}")))?;
             let ce_digest = canonical_object_digest(ObjectKind::Counterexample.as_str(), &ce_val)?;
             extra_objects.push((ObjectKind::Counterexample, ce_val));
-            edges.push(EdgeSpec {
-                child: EdgeEndpoint::Primary,
-                parent: ce_digest,
-                kind: EdgeKind::Evidence,
-            });
+            edges.push(primary_edge(ce_digest, EdgeKind::Evidence));
         }
 
         let diff_paths: Vec<&str> = self.diff_paths.iter().map(RelPath::as_str).collect();
@@ -652,13 +564,19 @@ impl RelativeCorrectnessReport {
 fn push_differential_ce(
     out: &mut Vec<CounterexampleV1>,
     spec: &RelativeCorrectnessSpec,
+    kind: &str,
     target: String,
     base_summary: String,
     candidate_summary: String,
-    evidence: serde_json::Value,
+    mut evidence: serde_json::Value,
 ) -> Result<(), DagError> {
-    let evidence_digest =
-        canonical_object_digest(ObjectKind::Evidence.as_str(), &evidence)?.to_hex();
+    if let Some(map) = evidence.as_object_mut() {
+        map.insert("kind".into(), json!(kind));
+        map.insert("check_id".into(), json!(spec.check_id));
+        map.insert("base_commit".into(), json!(spec.base_commit.as_str()));
+        map.insert("candidate_commit".into(), json!(spec.candidate_commit.as_str()));
+    }
+    let evidence_digest = canonical_object_digest(ObjectKind::Evidence.as_str(), &evidence)?.to_hex();
     out.push(CounterexampleV1::DifferentialExample {
         check_id: spec.check_id.clone(),
         target,
@@ -698,6 +616,7 @@ where
                 push_differential_ce(
                     &mut counterexamples,
                     spec,
+                    "diff_outside_delta",
                     changed.as_str().to_string(),
                     format!("commit {} expected unchanged outside Delta(x)", spec.base_commit.as_str()),
                     format!(
@@ -705,13 +624,7 @@ where
                         spec.candidate_commit.as_str(),
                         changed.as_str()
                     ),
-                    json!({
-                        "kind": "diff_outside_delta",
-                        "check_id": spec.check_id,
-                        "base_commit": spec.base_commit.as_str(),
-                        "candidate_commit": spec.candidate_commit.as_str(),
-                        "path": changed.as_str(),
-                    }),
+                    json!({ "path": changed.as_str() }),
                 )?;
             }
         }
@@ -738,14 +651,11 @@ where
             push_differential_ce(
                 &mut counterexamples,
                 spec,
+                kind,
                 format!("{}::{}", case.target, case.case_id),
                 format!("base {} output={base_text}", spec.base_commit.as_str()),
                 format!("candidate {} {reason}: output={candidate_text}", spec.candidate_commit.as_str()),
                 json!({
-                    "kind": kind,
-                    "check_id": spec.check_id,
-                    "base_commit": spec.base_commit.as_str(),
-                    "candidate_commit": spec.candidate_commit.as_str(),
                     "case_id": case.case_id,
                     "target": case.target,
                     "base_output": case.base_output,
