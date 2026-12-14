@@ -160,42 +160,18 @@ fn append_store_tombstone(
     tombstone_reason: &str,
 ) -> Result<(), String> {
     let mut store = VerificationStore::open_for_repo(repo).map_err(|e| e.to_string())?;
-    let plan = match store
-        .latest_plan(&result.task_id)
-        .map_err(|e| e.to_string())?
-    {
-        Some(existing) => existing,
-        None => store
-            .register_plan(
-                &result.task_id,
-                None,
-                &serde_json::json!({
-                    "task_id": result.task_id,
-                    "request_digest": result.request_digest,
-                }),
-            )
-            .map_err(|e| e.to_string())?,
-    };
-    let bindings = store
-        .list_bindings(&result.task_id)
+    let plan = store
+        .ensure_plan(
+            &result.task_id,
+            &serde_json::json!({
+                "task_id": result.task_id,
+                "request_digest": result.request_digest,
+            }),
+        )
         .map_err(|e| e.to_string())?;
-    let mut previous_receipt: Option<(u32, SpecDigest)> = None;
-    for binding in bindings.iter().rev() {
-        if let Some(obj) = store
-            .get_object(binding.object_digest)
-            .map_err(|e| e.to_string())?
-        {
-            if matches!(obj.kind, ObjectKind::Receipt | ObjectKind::Tombstone) {
-                previous_receipt = Some((binding.slot, binding.object_digest));
-                break;
-            }
-        }
-    }
-    let next_slot = bindings
-        .last()
-        .map(|b| b.slot.checked_add(1).ok_or("tombstone slot overflow"))
-        .transpose()?
-        .unwrap_or(0);
+    let (next_slot, previous_receipt) = store
+        .tombstone_slot_state(&result.task_id)
+        .map_err(|e| e.to_string())?;
     let dto = result.to_consumer_dto(Some(u64::from(next_slot)), Vec::new());
     let tombstone_payload = serde_json::json!({
         "schema_version": result.schema_version,
@@ -272,7 +248,7 @@ pub fn try_load_result(repo: &Path, task_id: &str) -> Result<Option<DelegationRe
         if fresh.lifecycle == Lifecycle::Running {
             reconcile_interrupted(&mut fresh);
             let _ = atomic_write(&path, &fresh.to_json());
-            let _ = append_store_tombstone(&repo, &fresh, "controller_interrupted");
+            append_store_tombstone(&repo, &fresh, "controller_interrupted")?;
         }
         result = fresh;
     }

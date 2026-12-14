@@ -21,9 +21,9 @@ pub use storage::{
     try_load_result, UnreadableTaskResult,
 };
 pub use verification_store::{
-    verification_db_path, AuditEvent, EdgeEndpoint, EdgeKind, EdgeSpec, EventKind, ObjectEdge,
-    ObjectKind, ParentBindingRequirement, PlanVersion, PublishReceipt, PublishRequest, SlotBinding,
-    StoreError, StoredObject, VerificationStore,
+    AuditEvent, EdgeEndpoint, EdgeKind, EdgeSpec, EventKind, ObjectEdge, ObjectKind,
+    ParentBindingRequirement, PlanVersion, PublishReceipt, PublishRequest, SlotBinding, StoreError,
+    StoredObject, VerificationStore,
 };
 
 #[derive(Clone)]
