@@ -487,41 +487,9 @@ mod tests {
     #[cfg(not(verus_only))]
     #[test]
     fn digest_newtypes_round_trip_json_and_reject_malformed_digests() {
-        let valid_hex = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
-        let spec = SpecDigest::parse_hex(valid_hex).unwrap();
-
-        let value = ValueDigest::parse(valid_hex).unwrap();
-        let action = ActionDigest::from_spec_digest(spec);
-        let derivation = DerivationDigest::parse(valid_hex).unwrap();
-
-        assert_eq!(value.as_spec_digest(), spec);
-        assert_eq!(action.as_spec_digest(), spec);
-        assert_eq!(derivation.as_spec_digest(), spec);
-        assert_eq!(value.to_string(), valid_hex);
-        assert_eq!(action.to_hex(), valid_hex);
-        assert_eq!(derivation.to_string(), valid_hex);
-
-        let value_json = serde_json::to_string(&value).unwrap();
-        let action_json = serde_json::to_string(&action).unwrap();
-        let derivation_json = serde_json::to_string(&derivation).unwrap();
-        let expected_json = format!("\"{valid_hex}\"");
-        assert_eq!(value_json, expected_json);
-        assert_eq!(action_json, expected_json);
-        assert_eq!(derivation_json, expected_json);
-
-        assert_eq!(
-            serde_json::from_str::<ValueDigest>(&value_json).unwrap(),
-            value
-        );
-        assert_eq!(
-            serde_json::from_str::<ActionDigest>(&action_json).unwrap(),
-            action
-        );
-        assert_eq!(
-            serde_json::from_str::<DerivationDigest>(&derivation_json).unwrap(),
-            derivation
-        );
-
+        let hex = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let spec = SpecDigest::parse_hex(hex).unwrap();
+        let expected_json = format!("\"{hex}\"");
         let malformed = [
             "\"\"",
             "\"abcd\"",
@@ -530,19 +498,22 @@ mod tests {
             "\"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad00\"",
             "12345",
         ];
-        for bad in malformed {
-            assert!(
-                serde_json::from_str::<ValueDigest>(bad).is_err(),
-                "expected ValueDigest rejection for {bad}"
-            );
-            assert!(
-                serde_json::from_str::<ActionDigest>(bad).is_err(),
-                "expected ActionDigest rejection for {bad}"
-            );
-            assert!(
-                serde_json::from_str::<DerivationDigest>(bad).is_err(),
-                "expected DerivationDigest rejection for {bad}"
-            );
+        macro_rules! check_digest {
+            ($ty:ty) => {{
+                let parsed = <$ty>::parse(hex).unwrap();
+                assert_eq!(parsed, <$ty>::from_spec_digest(spec));
+                assert_eq!(parsed.as_spec_digest(), spec);
+                assert_eq!(parsed.to_string(), hex);
+                let json = serde_json::to_string(&parsed).unwrap();
+                assert_eq!(json, expected_json);
+                assert_eq!(serde_json::from_str::<$ty>(&json).unwrap(), parsed);
+                for bad in malformed {
+                    assert!(serde_json::from_str::<$ty>(bad).is_err(), "{bad}");
+                }
+            }};
         }
+        check_digest!(ValueDigest);
+        check_digest!(ActionDigest);
+        check_digest!(DerivationDigest);
     }
 }

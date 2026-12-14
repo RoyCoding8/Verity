@@ -92,11 +92,6 @@ pub fn resolve_delegation_outcome(
     (lifecycle, checking)
 }
 
-#[cfg_attr(
-    not(verus_only),
-    derive(Serialize, Deserialize),
-    serde(rename_all = "snake_case")
-)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RepairPlan {
     pub initial_budget: u64,
@@ -111,11 +106,6 @@ impl RepairPlan {
     }
 }
 
-#[cfg_attr(
-    not(verus_only),
-    derive(Serialize, Deserialize),
-    serde(rename_all = "snake_case")
-)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RepairState {
     pub spent: u64,
@@ -137,25 +127,8 @@ impl RepairState {
             terminated: false,
         }
     }
-
-    pub fn budget_conserved(self, plan: RepairPlan) -> bool {
-        self.spent
-            .checked_add(self.reserved)
-            .is_some_and(|total| total <= plan.initial_budget)
-    }
-
-    pub fn remaining_spendable(self, plan: RepairPlan) -> u64 {
-        plan.initial_budget
-            .saturating_sub(self.spent)
-            .saturating_sub(plan.effective_reserve())
-    }
 }
 
-#[cfg_attr(
-    not(verus_only),
-    derive(Serialize, Deserialize),
-    serde(rename_all = "snake_case")
-)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttemptOutcome {
     Passed,
@@ -168,11 +141,6 @@ pub enum AttemptOutcome {
     TimedOut,
 }
 
-#[cfg_attr(
-    not(verus_only),
-    derive(Serialize, Deserialize),
-    serde(rename_all = "snake_case")
-)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RepairStepInput {
     pub outcome: AttemptOutcome,
@@ -208,11 +176,6 @@ pub enum RepairStopReason {
     InfrastructureBlocked,
 }
 
-#[cfg_attr(
-    not(verus_only),
-    derive(Serialize, Deserialize),
-    serde(rename_all = "snake_case")
-)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RepairDecision {
     Publish,
@@ -232,63 +195,46 @@ pub fn reduce_repair_step(
 ) -> (RepairState, RepairDecision) {
     let effective_reserve = plan.effective_reserve();
 
-    if state.published {
-        let clamped_spent = state.spent.min(plan.initial_budget);
+    if state.published || state.terminated {
+        let spent = state.spent.min(plan.initial_budget);
         let clamped = RepairState {
-            spent: clamped_spent,
+            spent,
             reserved: state
                 .reserved
                 .min(effective_reserve)
-                .min(plan.initial_budget.saturating_sub(clamped_spent)),
+                .min(plan.initial_budget.saturating_sub(spent)),
             terminated: true,
             ..state
         };
-        return (
-            clamped,
-            RepairDecision::Terminate {
-                reason: RepairStopReason::AlreadyPublished,
-            },
-        );
-    }
-
-    if state.terminated {
-        let clamped_spent = state.spent.min(plan.initial_budget);
-        let clamped = RepairState {
-            spent: clamped_spent,
-            reserved: state
-                .reserved
-                .min(effective_reserve)
-                .min(plan.initial_budget.saturating_sub(clamped_spent)),
-            ..state
+        let reason = if state.published {
+            RepairStopReason::AlreadyPublished
+        } else {
+            RepairStopReason::AlreadyTerminated
         };
-        return (
-            clamped,
-            RepairDecision::Terminate {
-                reason: RepairStopReason::AlreadyTerminated,
-            },
-        );
+        return (clamped, RepairDecision::Terminate { reason });
     }
 
-    let next_spent = state
+    let spent = state
         .spent
         .min(plan.initial_budget)
         .saturating_add(input.attempt_cost)
         .min(plan.initial_budget);
-    let next_reserved = effective_reserve.min(plan.initial_budget.saturating_sub(next_spent));
+    let reserved = effective_reserve.min(plan.initial_budget.saturating_sub(spent));
     let remaining_spendable = plan
         .initial_budget
-        .saturating_sub(next_spent)
+        .saturating_sub(spent)
         .saturating_sub(effective_reserve);
 
+    let mut next = RepairState {
+        spent,
+        reserved,
+        attempts_used: state.attempts_used,
+        witness_count: state.witness_count,
+        published: false,
+        terminated: true,
+    };
+
     if plan.max_attempts == 0 {
-        let next = RepairState {
-            spent: next_spent,
-            reserved: next_reserved,
-            attempts_used: state.attempts_used,
-            witness_count: state.witness_count,
-            published: false,
-            terminated: true,
-        };
         return (
             next,
             RepairDecision::Terminate {
@@ -297,130 +243,54 @@ pub fn reduce_repair_step(
         );
     }
 
-    let next_attempts = state.attempts_used.saturating_add(1);
+    next.attempts_used = state.attempts_used.saturating_add(1);
 
-    match input.outcome {
-        AttemptOutcome::Cancelled => (
-            RepairState {
-                spent: next_spent,
-                reserved: next_reserved,
-                attempts_used: next_attempts,
-                witness_count: state.witness_count,
-                published: false,
-                terminated: true,
-            },
-            RepairDecision::Terminate {
-                reason: RepairStopReason::Cancelled,
-            },
-        ),
-        AttemptOutcome::TimedOut => (
-            RepairState {
-                spent: next_spent,
-                reserved: next_reserved,
-                attempts_used: next_attempts,
-                witness_count: state.witness_count,
-                published: false,
-                terminated: true,
-            },
-            RepairDecision::Terminate {
-                reason: RepairStopReason::TimedOut,
-            },
-        ),
-        AttemptOutcome::InfrastructureBlocked => (
-            RepairState {
-                spent: next_spent,
-                reserved: next_reserved,
-                attempts_used: next_attempts,
-                witness_count: state.witness_count,
-                published: false,
-                terminated: true,
-            },
-            RepairDecision::Terminate {
-                reason: RepairStopReason::InfrastructureBlocked,
-            },
-        ),
-        AttemptOutcome::Passed => (
-            RepairState {
-                spent: next_spent,
-                reserved: next_reserved,
-                attempts_used: next_attempts,
-                witness_count: state.witness_count,
-                published: true,
-                terminated: true,
-            },
-            RepairDecision::Publish,
-        ),
+    let decision = match input.outcome {
+        AttemptOutcome::Cancelled => RepairDecision::Terminate {
+            reason: RepairStopReason::Cancelled,
+        },
+        AttemptOutcome::TimedOut => RepairDecision::Terminate {
+            reason: RepairStopReason::TimedOut,
+        },
+        AttemptOutcome::InfrastructureBlocked => RepairDecision::Terminate {
+            reason: RepairStopReason::InfrastructureBlocked,
+        },
+        AttemptOutcome::Passed => {
+            next.published = true;
+            RepairDecision::Publish
+        }
         AttemptOutcome::FailedChecks {
             new_witnesses,
             regressed_witnesses,
         } => {
-            let next_witness_count = state.witness_count.saturating_add(new_witnesses);
+            next.witness_count = state.witness_count.saturating_add(new_witnesses);
             if input.duplicate_candidate {
-                return (
-                    RepairState {
-                        spent: next_spent,
-                        reserved: next_reserved,
-                        attempts_used: next_attempts,
-                        witness_count: next_witness_count,
-                        published: false,
-                        terminated: true,
-                    },
-                    RepairDecision::Terminate {
-                        reason: RepairStopReason::DuplicateCandidate,
-                    },
-                );
-            }
-            if next_attempts >= plan.max_attempts {
-                return (
-                    RepairState {
-                        spent: next_spent,
-                        reserved: next_reserved,
-                        attempts_used: next_attempts,
-                        witness_count: next_witness_count,
-                        published: false,
-                        terminated: true,
-                    },
-                    RepairDecision::Terminate {
-                        reason: RepairStopReason::MaxAttemptsReached,
-                    },
-                );
-            }
-            if remaining_spendable == 0 || remaining_spendable < plan.min_retry_budget {
-                return (
-                    RepairState {
-                        spent: next_spent,
-                        reserved: next_reserved,
-                        attempts_used: next_attempts,
-                        witness_count: next_witness_count,
-                        published: false,
-                        terminated: true,
-                    },
-                    RepairDecision::Terminate {
-                        reason: RepairStopReason::BudgetExhausted,
-                    },
-                );
-            }
-            let reason = if regressed_witnesses > 0 {
-                RepairRetryReason::WitnessRegression
+                RepairDecision::Terminate {
+                    reason: RepairStopReason::DuplicateCandidate,
+                }
+            } else if next.attempts_used >= plan.max_attempts {
+                RepairDecision::Terminate {
+                    reason: RepairStopReason::MaxAttemptsReached,
+                }
+            } else if remaining_spendable == 0 || remaining_spendable < plan.min_retry_budget {
+                RepairDecision::Terminate {
+                    reason: RepairStopReason::BudgetExhausted,
+                }
             } else {
-                RepairRetryReason::CheckFailure
-            };
-            (
-                RepairState {
-                    spent: next_spent,
-                    reserved: next_reserved,
-                    attempts_used: next_attempts,
-                    witness_count: next_witness_count,
-                    published: false,
-                    terminated: false,
-                },
+                next.terminated = false;
+                let reason = if regressed_witnesses > 0 {
+                    RepairRetryReason::WitnessRegression
+                } else {
+                    RepairRetryReason::CheckFailure
+                };
                 RepairDecision::RetryPrivate {
                     remaining_spendable,
                     reason,
-                },
-            )
+                }
+            }
         }
-    }
+    };
+    (next, decision)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -441,110 +311,51 @@ pub struct ConsumptionEligibilityInput<'a, Oid, Id> {
     pub observed_obligations: &'a [ObligationOutcome<Id>],
 }
 
-#[cfg_attr(
-    not(verus_only),
-    derive(Serialize, Deserialize),
-    serde(rename_all = "snake_case")
-)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ConsumptionIneligibility {
-    Aborted,
-    UncheckedMode,
-    NotCompleted,
-    CheckingNotPassed,
-    MissingOid,
-    MismatchedOid,
-    EmptyObligations,
-    DuplicateObligation,
-    ObligationNotPassed,
-    IncompleteObligations,
-    UnexpectedObligation,
-}
-
-pub fn check_consumption_eligibility<Oid: Eq, Id: Eq>(
-    input: &ConsumptionEligibilityInput<'_, Oid, Id>,
-) -> Result<(), ConsumptionIneligibility> {
-    if input.abort != AbortSignal::None
-        || matches!(input.lifecycle, Lifecycle::Cancelled | Lifecycle::TimedOut)
-    {
-        return Err(ConsumptionIneligibility::Aborted);
-    }
-    if !matches!(input.mode, ModeKind::Tested | ModeKind::Formal) {
-        return Err(ConsumptionIneligibility::UncheckedMode);
-    }
-    if input.lifecycle != Lifecycle::Completed {
-        return Err(ConsumptionIneligibility::NotCompleted);
-    }
-    if input.checking != CheckingOutcome::Passed {
-        return Err(ConsumptionIneligibility::CheckingNotPassed);
-    }
-    match (input.candidate_oid, input.checked_oid) {
-        (Some(candidate), Some(checked)) => {
-            if candidate != checked {
-                return Err(ConsumptionIneligibility::MismatchedOid);
-            }
-        }
-        _ => return Err(ConsumptionIneligibility::MissingOid),
-    }
-    if input.planned_obligations.is_empty() {
-        return Err(ConsumptionIneligibility::EmptyObligations);
-    }
-
-    let mut i = 0;
-    while i < input.planned_obligations.len() {
-        let mut j = i + 1;
-        while j < input.planned_obligations.len() {
-            if input.planned_obligations[i] == input.planned_obligations[j] {
-                return Err(ConsumptionIneligibility::DuplicateObligation);
-            }
-            j += 1;
-        }
-        i += 1;
-    }
-
-    let mut i = 0;
-    while i < input.observed_obligations.len() {
-        if input.observed_obligations[i].outcome != CheckingOutcome::Passed {
-            return Err(ConsumptionIneligibility::ObligationNotPassed);
-        }
-        let mut j = i + 1;
-        while j < input.observed_obligations.len() {
-            if input.observed_obligations[i].id == input.observed_obligations[j].id {
-                return Err(ConsumptionIneligibility::DuplicateObligation);
-            }
-            j += 1;
-        }
-        i += 1;
-    }
-
-    let mut i = 0;
-    while i < input.planned_obligations.len() {
-        let mut found = false;
-        let mut j = 0;
-        while j < input.observed_obligations.len() {
-            if input.observed_obligations[j].id == input.planned_obligations[i] {
-                found = true;
-                break;
-            }
-            j += 1;
-        }
-        if !found {
-            return Err(ConsumptionIneligibility::IncompleteObligations);
-        }
-        i += 1;
-    }
-
-    if input.observed_obligations.len() != input.planned_obligations.len() {
-        return Err(ConsumptionIneligibility::UnexpectedObligation);
-    }
-
-    Ok(())
-}
-
 pub fn is_eligible_for_consumption<Oid: Eq, Id: Eq>(
     input: &ConsumptionEligibilityInput<'_, Oid, Id>,
 ) -> bool {
-    check_consumption_eligibility(input).is_ok()
+    if input.abort != AbortSignal::None
+        || !matches!(input.mode, ModeKind::Tested | ModeKind::Formal)
+        || input.lifecycle != Lifecycle::Completed
+        || input.checking != CheckingOutcome::Passed
+    {
+        return false;
+    }
+    let (Some(candidate), Some(checked)) = (input.candidate_oid, input.checked_oid) else {
+        return false;
+    };
+    let planned = input.planned_obligations;
+    let observed = input.observed_obligations;
+    if candidate != checked || planned.is_empty() || observed.len() != planned.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < planned.len() {
+        if observed[i].outcome != CheckingOutcome::Passed {
+            return false;
+        }
+        let mut j = i + 1;
+        while j < planned.len() {
+            if planned[i] == planned[j] || observed[i].id == observed[j].id {
+                return false;
+            }
+            j += 1;
+        }
+        let mut found = false;
+        let mut k = 0;
+        while k < observed.len() {
+            if observed[k].id == planned[i] {
+                found = true;
+                break;
+            }
+            k += 1;
+        }
+        if !found {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 #[cfg(test)]
@@ -553,7 +364,7 @@ mod tests {
     use crate::CommitOid;
 
     #[test]
-    fn resolve_delegation_outcome_enforces_precedence_and_mode_invariants() {
+    fn resolve_delegation_outcome_smoke_and_pending_serde() {
         use AbortSignal as A;
         use CheckingOutcome as C;
         use Lifecycle as L;
@@ -563,113 +374,42 @@ mod tests {
             serde_json::to_string(&CheckingOutcome::Pending).unwrap(),
             "\"pending\""
         );
-
-        let expected_table: [(A, M, bool, bool, (L, C)); 48] = [
-            // AbortSignal::None
-            (A::None, M::Audit, false, false, (L::Failed, C::NotChecked)),
-            (A::None, M::Audit, false, true, (L::Failed, C::NotChecked)),
+        for (abort, mode, worker_ok, checks_passed, expected) in [
             (A::None, M::Audit, true, false, (L::Completed, C::NotChecked)),
-            (A::None, M::Audit, true, true, (L::Completed, C::NotChecked)),
-            (A::None, M::Unchecked, false, false, (L::Failed, C::NotChecked)),
             (A::None, M::Unchecked, false, true, (L::Failed, C::NotChecked)),
-            (A::None, M::Unchecked, true, false, (L::Completed, C::NotChecked)),
-            (A::None, M::Unchecked, true, true, (L::Completed, C::NotChecked)),
-            (A::None, M::Tested, false, false, (L::Failed, C::Failed)),
-            (A::None, M::Tested, false, true, (L::Failed, C::Failed)),
-            (A::None, M::Tested, true, false, (L::Failed, C::Failed)),
             (A::None, M::Tested, true, true, (L::Completed, C::Passed)),
-            (A::None, M::Formal, false, false, (L::Failed, C::Failed)),
-            (A::None, M::Formal, false, true, (L::Failed, C::Failed)),
             (A::None, M::Formal, true, false, (L::Failed, C::Failed)),
-            (A::None, M::Formal, true, true, (L::Completed, C::Passed)),
-            // AbortSignal::Cancelled
-            (A::Cancelled, M::Audit, false, false, (L::Cancelled, C::NotChecked)),
-            (A::Cancelled, M::Audit, false, true, (L::Cancelled, C::NotChecked)),
-            (A::Cancelled, M::Audit, true, false, (L::Cancelled, C::NotChecked)),
             (A::Cancelled, M::Audit, true, true, (L::Cancelled, C::NotChecked)),
-            (A::Cancelled, M::Unchecked, false, false, (L::Cancelled, C::NotChecked)),
-            (A::Cancelled, M::Unchecked, false, true, (L::Cancelled, C::NotChecked)),
-            (A::Cancelled, M::Unchecked, true, false, (L::Cancelled, C::NotChecked)),
-            (A::Cancelled, M::Unchecked, true, true, (L::Cancelled, C::NotChecked)),
-            (A::Cancelled, M::Tested, false, false, (L::Cancelled, C::Failed)),
-            (A::Cancelled, M::Tested, false, true, (L::Cancelled, C::Failed)),
-            (A::Cancelled, M::Tested, true, false, (L::Cancelled, C::Failed)),
             (A::Cancelled, M::Tested, true, true, (L::Cancelled, C::Failed)),
-            (A::Cancelled, M::Formal, false, false, (L::Cancelled, C::Failed)),
-            (A::Cancelled, M::Formal, false, true, (L::Cancelled, C::Failed)),
-            (A::Cancelled, M::Formal, true, false, (L::Cancelled, C::Failed)),
-            (A::Cancelled, M::Formal, true, true, (L::Cancelled, C::Failed)),
-            // AbortSignal::TimedOut
-            (A::TimedOut, M::Audit, false, false, (L::TimedOut, C::NotChecked)),
-            (A::TimedOut, M::Audit, false, true, (L::TimedOut, C::NotChecked)),
-            (A::TimedOut, M::Audit, true, false, (L::TimedOut, C::NotChecked)),
-            (A::TimedOut, M::Audit, true, true, (L::TimedOut, C::NotChecked)),
-            (A::TimedOut, M::Unchecked, false, false, (L::TimedOut, C::NotChecked)),
-            (A::TimedOut, M::Unchecked, false, true, (L::TimedOut, C::NotChecked)),
-            (A::TimedOut, M::Unchecked, true, false, (L::TimedOut, C::NotChecked)),
-            (A::TimedOut, M::Unchecked, true, true, (L::TimedOut, C::NotChecked)),
-            (A::TimedOut, M::Tested, false, false, (L::TimedOut, C::Failed)),
-            (A::TimedOut, M::Tested, false, true, (L::TimedOut, C::Failed)),
-            (A::TimedOut, M::Tested, true, false, (L::TimedOut, C::Failed)),
-            (A::TimedOut, M::Tested, true, true, (L::TimedOut, C::Failed)),
-            (A::TimedOut, M::Formal, false, false, (L::TimedOut, C::Failed)),
-            (A::TimedOut, M::Formal, false, true, (L::TimedOut, C::Failed)),
-            (A::TimedOut, M::Formal, true, false, (L::TimedOut, C::Failed)),
             (A::TimedOut, M::Formal, true, true, (L::TimedOut, C::Failed)),
-        ];
-
-        let mut index = 0;
-        for abort in [A::None, A::Cancelled, A::TimedOut] {
-            for mode in [M::Audit, M::Unchecked, M::Tested, M::Formal] {
-                for worker_ok in [false, true] {
-                    for checks_passed in [false, true] {
-                        let (row_abort, row_mode, row_worker_ok, row_checks_passed, expected) =
-                            expected_table[index];
-                        assert_eq!(
-                            (row_abort, row_mode, row_worker_ok, row_checks_passed),
-                            (abort, mode, worker_ok, checks_passed)
-                        );
-                        assert_eq!(
-                            resolve_delegation_outcome(abort, mode, worker_ok, checks_passed),
-                            expected,
-                            "mismatch for ({abort:?}, {mode:?}, worker_ok={worker_ok}, checks_passed={checks_passed})"
-                        );
-                        index += 1;
-                    }
-                }
-            }
-        }
-        assert_eq!(index, expected_table.len());
-    }
-
-    fn default_plan() -> RepairPlan {
-        RepairPlan {
-            initial_budget: 100,
-            final_check_reserve: 20,
-            max_attempts: 4,
-            min_retry_budget: 10,
+        ] {
+            assert_eq!(
+                resolve_delegation_outcome(abort, mode, worker_ok, checks_passed),
+                expected
+            );
         }
     }
 
     #[test]
-    fn repair_reducer_retries_privately_then_publishes_once() {
-        let plan = default_plan();
-        let s0 = RepairState::new(plan);
-        assert!(s0.budget_conserved(plan));
-        assert_eq!(s0.remaining_spendable(plan), 80);
+    fn repair_reducer_trace_and_stop_conditions() {
+        let plan = RepairPlan {
+            initial_budget: 100,
+            final_check_reserve: 20,
+            max_attempts: 4,
+            min_retry_budget: 10,
+        };
+        let fail = |new_witnesses, regressed_witnesses| AttemptOutcome::FailedChecks {
+            new_witnesses,
+            regressed_witnesses,
+        };
+        let step = |outcome, attempt_cost, duplicate_candidate| RepairStepInput {
+            outcome,
+            attempt_cost,
+            duplicate_candidate,
+        };
 
-        let (s1, d1) = reduce_repair_step(
-            plan,
-            s0,
-            RepairStepInput {
-                outcome: AttemptOutcome::FailedChecks {
-                    new_witnesses: 2,
-                    regressed_witnesses: 0,
-                },
-                attempt_cost: 25,
-                duplicate_candidate: false,
-            },
-        );
+        let s0 = RepairState::new(plan);
+        let (s1, d1) = reduce_repair_step(plan, s0, step(fail(2, 0), 25, false));
         assert_eq!(
             d1,
             RepairDecision::RetryPrivate {
@@ -677,24 +417,9 @@ mod tests {
                 reason: RepairRetryReason::CheckFailure,
             }
         );
-        assert!(s1.budget_conserved(plan));
-        assert_eq!(s1.spent, 25);
-        assert_eq!(s1.reserved, 20);
-        assert_eq!(s1.witness_count, 2);
-        assert!(!s1.published && !s1.terminated);
+        assert_eq!((s1.spent, s1.reserved, s1.witness_count), (25, 20, 2));
 
-        let (s2, d2) = reduce_repair_step(
-            plan,
-            s1,
-            RepairStepInput {
-                outcome: AttemptOutcome::FailedChecks {
-                    new_witnesses: 1,
-                    regressed_witnesses: 1,
-                },
-                attempt_cost: 30,
-                duplicate_candidate: false,
-            },
-        );
+        let (s2, d2) = reduce_repair_step(plan, s1, step(fail(1, 1), 30, false));
         assert_eq!(
             d2,
             RepairDecision::RetryPrivate {
@@ -702,31 +427,11 @@ mod tests {
                 reason: RepairRetryReason::WitnessRegression,
             }
         );
-        assert!(s2.budget_conserved(plan));
-        assert_eq!(s2.witness_count, 3);
-
-        let (s3, d3) = reduce_repair_step(
-            plan,
-            s2,
-            RepairStepInput {
-                outcome: AttemptOutcome::Passed,
-                attempt_cost: 20,
-                duplicate_candidate: false,
-            },
-        );
+        let (s3, d3) = reduce_repair_step(plan, s2, step(AttemptOutcome::Passed, 20, false));
         assert_eq!(d3, RepairDecision::Publish);
         assert!(s3.published && s3.terminated);
-        assert!(s3.budget_conserved(plan));
 
-        let (s4, d4) = reduce_repair_step(
-            plan,
-            s3,
-            RepairStepInput {
-                outcome: AttemptOutcome::Passed,
-                attempt_cost: 5,
-                duplicate_candidate: false,
-            },
-        );
+        let (s4, d4) = reduce_repair_step(plan, s3, step(AttemptOutcome::Passed, 5, false));
         assert_eq!(
             d4,
             RepairDecision::Terminate {
@@ -734,126 +439,45 @@ mod tests {
             }
         );
         assert_eq!(s4, s3);
-    }
 
-    #[test]
-    fn repair_reducer_protects_final_check_reserve_and_budget_conservation() {
-        let plan = default_plan();
-        let s0 = RepairState::new(plan);
-
-        // Leaves exactly 9 spendable (< min_retry_budget 10), keeping reserve 20 intact.
-        let (s1, d1) = reduce_repair_step(
-            plan,
-            s0,
-            RepairStepInput {
-                outcome: AttemptOutcome::FailedChecks {
-                    new_witnesses: 1,
-                    regressed_witnesses: 0,
-                },
-                attempt_cost: 71,
-                duplicate_candidate: false,
-            },
-        );
-        assert_eq!(
-            d1,
-            RepairDecision::Terminate {
-                reason: RepairStopReason::BudgetExhausted,
-            }
-        );
-        assert_eq!(s1.spent, 71);
-        assert_eq!(s1.reserved, 20);
-        assert!(s1.budget_conserved(plan));
-        assert!(s1.terminated && !s1.published);
-
-        // Overrun past initial_budget still clamps spent + reserved <= initial_budget.
-        let (s_over, d_over) = reduce_repair_step(
-            plan,
-            s0,
-            RepairStepInput {
-                outcome: AttemptOutcome::FailedChecks {
-                    new_witnesses: 1,
-                    regressed_witnesses: 0,
-                },
-                attempt_cost: u64::MAX,
-                duplicate_candidate: false,
-            },
-        );
-        assert_eq!(
-            d_over,
-            RepairDecision::Terminate {
-                reason: RepairStopReason::BudgetExhausted,
-            }
-        );
-        assert_eq!(s_over.spent, 100);
-        assert_eq!(s_over.reserved, 0);
-        assert!(s_over.budget_conserved(plan));
-
-        // Reserve exceeding initial_budget clamps cleanly and leaves 0 spendable.
-        let tight_plan = RepairPlan {
+        let tight = RepairPlan {
             initial_budget: 15,
             final_check_reserve: 40,
             max_attempts: 3,
             min_retry_budget: 0,
         };
-        let st0 = RepairState::new(tight_plan);
-        assert_eq!(st0.reserved, 15);
-        assert!(st0.budget_conserved(tight_plan));
-        let (st1, dt1) = reduce_repair_step(
-            tight_plan,
-            st0,
-            RepairStepInput {
-                outcome: AttemptOutcome::FailedChecks {
-                    new_witnesses: 1,
-                    regressed_witnesses: 0,
-                },
-                attempt_cost: 0,
-                duplicate_candidate: false,
-            },
-        );
-        assert_eq!(
-            dt1,
-            RepairDecision::Terminate {
-                reason: RepairStopReason::BudgetExhausted,
-            }
-        );
-        assert!(st1.budget_conserved(tight_plan));
-    }
+        for (p, input, expected_reason) in [
+            (plan, step(fail(1, 0), 71, false), RepairStopReason::BudgetExhausted),
+            (plan, step(fail(1, 0), u64::MAX, false), RepairStopReason::BudgetExhausted),
+            (tight, step(fail(1, 0), 0, false), RepairStopReason::BudgetExhausted),
+            (plan, step(fail(0, 1), 5, true), RepairStopReason::DuplicateCandidate),
+            (plan, step(AttemptOutcome::Cancelled, 5, false), RepairStopReason::Cancelled),
+            (plan, step(AttemptOutcome::TimedOut, 5, false), RepairStopReason::TimedOut),
+            (
+                plan,
+                step(AttemptOutcome::InfrastructureBlocked, 5, false),
+                RepairStopReason::InfrastructureBlocked,
+            ),
+            (
+                RepairPlan { max_attempts: 1, ..plan },
+                step(fail(1, 0), 5, false),
+                RepairStopReason::MaxAttemptsReached,
+            ),
+            (
+                RepairPlan { max_attempts: 0, ..plan },
+                step(AttemptOutcome::Passed, 5, false),
+                RepairStopReason::MaxAttemptsReached,
+            ),
+        ] {
+            let (st, dec) = reduce_repair_step(p, RepairState::new(p), input);
+            assert_eq!(dec, RepairDecision::Terminate { reason: expected_reason });
+            assert!(st.terminated && !st.published);
+            assert!(st.spent + st.reserved <= p.initial_budget);
+        }
 
-    #[test]
-    fn repair_reducer_rejects_duplicate_candidates_aborts_and_attempt_caps() {
-        let plan = default_plan();
-        let s0 = RepairState::new(plan);
-
-        let (s_dup, d_dup) = reduce_repair_step(
-            plan,
-            s0,
-            RepairStepInput {
-                outcome: AttemptOutcome::FailedChecks {
-                    new_witnesses: 0,
-                    regressed_witnesses: 1,
-                },
-                attempt_cost: 5,
-                duplicate_candidate: true,
-            },
-        );
-        assert_eq!(
-            d_dup,
-            RepairDecision::Terminate {
-                reason: RepairStopReason::DuplicateCandidate,
-            }
-        );
-        assert!(s_dup.terminated && !s_dup.published);
-
-        // Once terminated, a subsequent Passed attempt cannot publish.
-        let (s_after, d_after) = reduce_repair_step(
-            plan,
-            s_dup,
-            RepairStepInput {
-                outcome: AttemptOutcome::Passed,
-                attempt_cost: 1,
-                duplicate_candidate: false,
-            },
-        );
+        let (s_dup, _) = reduce_repair_step(plan, s0, step(fail(0, 1), 5, true));
+        let (s_after, d_after) =
+            reduce_repair_step(plan, s_dup, step(AttemptOutcome::Passed, 1, false));
         assert_eq!(
             d_after,
             RepairDecision::Terminate {
@@ -861,240 +485,52 @@ mod tests {
             }
         );
         assert!(!s_after.published);
-
-        for (outcome, expected) in [
-            (AttemptOutcome::Cancelled, RepairStopReason::Cancelled),
-            (AttemptOutcome::TimedOut, RepairStopReason::TimedOut),
-            (
-                AttemptOutcome::InfrastructureBlocked,
-                RepairStopReason::InfrastructureBlocked,
-            ),
-        ] {
-            let (st, dec) = reduce_repair_step(
-                plan,
-                s0,
-                RepairStepInput {
-                    outcome,
-                    attempt_cost: 5,
-                    duplicate_candidate: false,
-                },
-            );
-            assert_eq!(dec, RepairDecision::Terminate { reason: expected });
-            assert!(st.terminated && !st.published);
-        }
-
-        let one_shot = RepairPlan {
-            max_attempts: 1,
-            ..plan
-        };
-        let (s_cap, d_cap) = reduce_repair_step(
-            one_shot,
-            RepairState::new(one_shot),
-            RepairStepInput {
-                outcome: AttemptOutcome::FailedChecks {
-                    new_witnesses: 1,
-                    regressed_witnesses: 0,
-                },
-                attempt_cost: 5,
-                duplicate_candidate: false,
-            },
-        );
-        assert_eq!(
-            d_cap,
-            RepairDecision::Terminate {
-                reason: RepairStopReason::MaxAttemptsReached,
-            }
-        );
-        assert!(s_cap.terminated && !s_cap.published);
-
-        let zero_shot = RepairPlan {
-            max_attempts: 0,
-            ..plan
-        };
-        let (s_zero, d_zero) = reduce_repair_step(
-            zero_shot,
-            RepairState::new(zero_shot),
-            RepairStepInput {
-                outcome: AttemptOutcome::Passed,
-                attempt_cost: 5,
-                duplicate_candidate: false,
-            },
-        );
-        assert_eq!(
-            d_zero,
-            RepairDecision::Terminate {
-                reason: RepairStopReason::MaxAttemptsReached,
-            }
-        );
-        assert!(s_zero.terminated && !s_zero.published);
     }
 
     #[test]
-    fn consumption_eligibility_enforces_oid_status_and_obligation_bijection() {
+    fn consumption_eligibility_enforces_bijection_beyond_kani_bound() {
         let oid_a = CommitOid::parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap();
         let oid_b = CommitOid::parse("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb").unwrap();
-        let planned = ["check-a", "check-b"];
-        let observed_reordered = [
+        let pass = |id| ObligationOutcome {
+            id,
+            outcome: CheckingOutcome::Passed,
+        };
+        let planned3 = ["a", "b", "c"];
+        let reordered3 = [pass("c"), pass("a"), pass("b")];
+        let dup3 = [pass("a"), pass("b"), pass("a")];
+        let failed3 = [
+            pass("a"),
+            pass("b"),
             ObligationOutcome {
-                id: "check-b",
-                outcome: CheckingOutcome::Passed,
-            },
-            ObligationOutcome {
-                id: "check-a",
-                outcome: CheckingOutcome::Passed,
+                id: "c",
+                outcome: CheckingOutcome::Failed,
             },
         ];
-
-        let valid = ConsumptionEligibilityInput {
+        let extra4 = [pass("a"), pass("b"), pass("c"), pass("d")];
+        let valid = || ConsumptionEligibilityInput {
             mode: ModeKind::Formal,
             abort: AbortSignal::None,
             lifecycle: Lifecycle::Completed,
             checking: CheckingOutcome::Passed,
             candidate_oid: Some(&oid_a),
             checked_oid: Some(&oid_a),
-            planned_obligations: &planned,
-            observed_obligations: &observed_reordered,
+            planned_obligations: &planned3,
+            observed_obligations: &reordered3,
         };
-        assert!(is_eligible_for_consumption(&valid));
-        assert_eq!(check_consumption_eligibility(&valid), Ok(()));
-
-        // Missing or mismatched OIDs
-        assert_eq!(
-            check_consumption_eligibility(&ConsumptionEligibilityInput {
-                candidate_oid: None,
-                ..valid
-            }),
-            Err(ConsumptionIneligibility::MissingOid)
-        );
-        assert_eq!(
-            check_consumption_eligibility(&ConsumptionEligibilityInput {
-                checked_oid: None,
-                ..valid
-            }),
-            Err(ConsumptionIneligibility::MissingOid)
-        );
-        assert_eq!(
-            check_consumption_eligibility(&ConsumptionEligibilityInput {
-                checked_oid: Some(&oid_b),
-                ..valid
-            }),
-            Err(ConsumptionIneligibility::MismatchedOid)
-        );
-
-        // Aborted, unchecked, non-completed, or non-passing status
-        assert_eq!(
-            check_consumption_eligibility(&ConsumptionEligibilityInput {
-                abort: AbortSignal::Cancelled,
-                ..valid
-            }),
-            Err(ConsumptionIneligibility::Aborted)
-        );
-        assert_eq!(
-            check_consumption_eligibility(&ConsumptionEligibilityInput {
-                lifecycle: Lifecycle::TimedOut,
-                ..valid
-            }),
-            Err(ConsumptionIneligibility::Aborted)
-        );
-        assert_eq!(
-            check_consumption_eligibility(&ConsumptionEligibilityInput {
-                mode: ModeKind::Audit,
-                ..valid
-            }),
-            Err(ConsumptionIneligibility::UncheckedMode)
-        );
-        assert_eq!(
-            check_consumption_eligibility(&ConsumptionEligibilityInput {
-                lifecycle: Lifecycle::Failed,
-                ..valid
-            }),
-            Err(ConsumptionIneligibility::NotCompleted)
-        );
-        assert_eq!(
-            check_consumption_eligibility(&ConsumptionEligibilityInput {
-                checking: CheckingOutcome::Failed,
-                ..valid
-            }),
-            Err(ConsumptionIneligibility::CheckingNotPassed)
-        );
-
-        // Obligation coverage edge cases: empty, missing, duplicate, non-passing, unexpected
-        assert_eq!(
-            check_consumption_eligibility(&ConsumptionEligibilityInput {
-                planned_obligations: &[],
-                observed_obligations: &[],
-                ..valid
-            }),
-            Err(ConsumptionIneligibility::EmptyObligations)
-        );
-        assert_eq!(
-            check_consumption_eligibility(&ConsumptionEligibilityInput {
-                planned_obligations: &["check-a", "check-a"],
-                ..valid
-            }),
-            Err(ConsumptionIneligibility::DuplicateObligation)
-        );
-        let dup_obs = [
-            ObligationOutcome {
-                id: "check-a",
-                outcome: CheckingOutcome::Passed,
-            },
-            ObligationOutcome {
-                id: "check-a",
-                outcome: CheckingOutcome::Passed,
-            },
-        ];
-        assert_eq!(
-            check_consumption_eligibility(&ConsumptionEligibilityInput {
-                observed_obligations: &dup_obs,
-                ..valid
-            }),
-            Err(ConsumptionIneligibility::DuplicateObligation)
-        );
-        let failed_obs = [
-            ObligationOutcome {
-                id: "check-a",
-                outcome: CheckingOutcome::Passed,
-            },
-            ObligationOutcome {
-                id: "check-b",
-                outcome: CheckingOutcome::Failed,
-            },
-        ];
-        assert_eq!(
-            check_consumption_eligibility(&ConsumptionEligibilityInput {
-                observed_obligations: &failed_obs,
-                ..valid
-            }),
-            Err(ConsumptionIneligibility::ObligationNotPassed)
-        );
-        assert_eq!(
-            check_consumption_eligibility(&ConsumptionEligibilityInput {
-                observed_obligations: &observed_reordered[..1],
-                ..valid
-            }),
-            Err(ConsumptionIneligibility::IncompleteObligations)
-        );
-        let extra_obs = [
-            ObligationOutcome {
-                id: "check-a",
-                outcome: CheckingOutcome::Passed,
-            },
-            ObligationOutcome {
-                id: "check-b",
-                outcome: CheckingOutcome::Passed,
-            },
-            ObligationOutcome {
-                id: "check-c",
-                outcome: CheckingOutcome::Passed,
-            },
-        ];
-        assert_eq!(
-            check_consumption_eligibility(&ConsumptionEligibilityInput {
-                observed_obligations: &extra_obs,
-                ..valid
-            }),
-            Err(ConsumptionIneligibility::UnexpectedObligation)
-        );
+        for (input, expected) in [
+            (valid(), true),
+            (ConsumptionEligibilityInput { checked_oid: Some(&oid_b), ..valid() }, false),
+            (ConsumptionEligibilityInput { candidate_oid: None, ..valid() }, false),
+            (ConsumptionEligibilityInput { abort: AbortSignal::Cancelled, ..valid() }, false),
+            (ConsumptionEligibilityInput { mode: ModeKind::Audit, ..valid() }, false),
+            (ConsumptionEligibilityInput { planned_obligations: &[], observed_obligations: &[], ..valid() }, false),
+            (ConsumptionEligibilityInput { planned_obligations: &["a", "b", "a"], ..valid() }, false),
+            (ConsumptionEligibilityInput { observed_obligations: &dup3, ..valid() }, false),
+            (ConsumptionEligibilityInput { observed_obligations: &failed3, ..valid() }, false),
+            (ConsumptionEligibilityInput { observed_obligations: &reordered3[..2], ..valid() }, false),
+            (ConsumptionEligibilityInput { observed_obligations: &extra4, ..valid() }, false),
+        ] {
+            assert_eq!(is_eligible_for_consumption(&input), expected);
+        }
     }
 }

@@ -261,64 +261,40 @@ mod tests {
 
     #[cfg(not(verus_only))]
     #[test]
-    fn canonical_json_is_deterministic_across_object_key_orders() {
-        let a: serde_json::Value =
-            serde_json::from_str(r#"{"z":1,"a":{"d":true,"b":[1,2],"c":"hi"}}"#).unwrap();
-        let b: serde_json::Value =
-            serde_json::from_str(r#"{"a":{"c":"hi","b":[1,2],"d":true},"z":1}"#).unwrap();
-
-        let bytes_a = canonical_json_bytes(&a).unwrap();
-        let bytes_b = canonical_json_bytes(&b).unwrap();
-        assert_eq!(bytes_a, bytes_b);
-        assert_eq!(
-            String::from_utf8(bytes_a).unwrap(),
-            r#"{"a":{"b":[1,2],"c":"hi","d":true},"z":1}"#
-        );
-
-        let digest_a = canonical_object_digest("value", &a).unwrap();
-        let digest_b = canonical_object_digest("value", &b).unwrap();
-        assert_eq!(digest_a, digest_b);
-    }
-
-    #[cfg(not(verus_only))]
-    #[test]
-    fn canonical_json_is_sensitive_to_array_order() {
-        let first = serde_json::json!({"items": [1, 2, 3]});
-        let swapped = serde_json::json!({"items": [1, 3, 2]});
-
-        assert_ne!(
-            canonical_json_bytes(&first).unwrap(),
-            canonical_json_bytes(&swapped).unwrap()
-        );
-        assert_ne!(
-            canonical_object_digest("value", &first).unwrap(),
-            canonical_object_digest("value", &swapped).unwrap()
-        );
-    }
-
-    #[cfg(not(verus_only))]
-    #[test]
-    fn canonical_json_sorts_object_keys_by_utf16_code_units() {
-        let mut map = serde_json::Map::new();
-        map.insert("\u{E000}".to_string(), serde_json::json!(1));
-        map.insert("\u{10000}".to_string(), serde_json::json!(2));
-        let val = serde_json::Value::Object(map);
-
-        let bytes = canonical_json_bytes(&val).unwrap();
-        let encoded = String::from_utf8(bytes).unwrap();
-        assert_eq!(encoded, "{\"\u{10000}\":2,\"\u{E000}\":1}");
-    }
-
-    #[cfg(not(verus_only))]
-    #[test]
-    fn canonical_json_normalizes_negative_zero() {
+    fn canonical_json_enforces_jcs_ordering_and_normalization() {
         let neg_zero = serde_json::Value::Number(serde_json::Number::from_f64(-0.0).unwrap());
-        let pos_zero = serde_json::json!(0);
-        assert_eq!(
-            canonical_json_bytes(&neg_zero).unwrap(),
-            canonical_json_bytes(&pos_zero).unwrap()
+        let mut utf16_map = serde_json::Map::new();
+        utf16_map.insert("\u{E000}".into(), serde_json::json!(1));
+        utf16_map.insert("\u{10000}".into(), serde_json::json!(2));
+
+        for (value, expected) in [
+            (
+                serde_json::from_str(r#"{"z":1,"a":{"d":true,"b":[1,2],"c":"hi"}}"#).unwrap(),
+                r#"{"a":{"b":[1,2],"c":"hi","d":true},"z":1}"#,
+            ),
+            (
+                serde_json::from_str(r#"{"a":{"c":"hi","b":[1,2],"d":true},"z":1}"#).unwrap(),
+                r#"{"a":{"b":[1,2],"c":"hi","d":true},"z":1}"#,
+            ),
+            (
+                serde_json::Value::Object(utf16_map),
+                "{\"\u{10000}\":2,\"\u{E000}\":1}",
+            ),
+            (neg_zero, "0"),
+        ] {
+            assert_eq!(
+                String::from_utf8(canonical_json_bytes(&value).unwrap()).unwrap(),
+                expected
+            );
+        }
+
+        let a = serde_json::json!({"items": [1, 2, 3]});
+        let b = serde_json::json!({"items": [1, 3, 2]});
+        assert_ne!(canonical_json_bytes(&a).unwrap(), canonical_json_bytes(&b).unwrap());
+        assert_ne!(
+            canonical_object_digest("value", &a).unwrap(),
+            canonical_object_digest("value", &b).unwrap()
         );
-        assert_eq!(canonical_json_bytes(&neg_zero).unwrap(), b"0");
     }
 
     #[cfg(not(verus_only))]

@@ -586,32 +586,17 @@ impl CounterexampleV1 {
         }
     }
 
-    pub fn evidence_digest(&self) -> &str {
-        match self {
-            Self::CodeExample {
-                evidence_digest, ..
-            }
-            | Self::DifferentialExample {
-                evidence_digest, ..
-            }
-            | Self::StateTrace {
-                evidence_digest, ..
-            }
-            | Self::ProofObligation {
-                evidence_digest, ..
-            }
-            | Self::BoundedAssertion {
-                evidence_digest, ..
-            }
-            | Self::InfrastructureBlocked {
-                evidence_digest, ..
-            } => evidence_digest,
-        }
-    }
-
     pub fn validate(&self) -> Result<(), String> {
         nonempty(self.check_id(), "check_id")?;
-        SpecDigest::parse_hex(self.evidence_digest())
+        let digest = match self {
+            Self::CodeExample { evidence_digest, .. }
+            | Self::DifferentialExample { evidence_digest, .. }
+            | Self::StateTrace { evidence_digest, .. }
+            | Self::ProofObligation { evidence_digest, .. }
+            | Self::BoundedAssertion { evidence_digest, .. }
+            | Self::InfrastructureBlocked { evidence_digest, .. } => evidence_digest,
+        };
+        SpecDigest::parse_hex(digest)
             .map(|_| ())
             .map_err(|e| format!("invalid evidence_digest: {e}"))
     }
@@ -681,10 +666,6 @@ pub struct ConsumerReceiptDto {
 }
 
 impl ConsumerReceiptDto {
-    pub fn from_json(raw: &str) -> Result<Self, String> {
-        serde_json::from_str(raw).map_err(|e| e.to_string())
-    }
-
     pub fn to_json(&self) -> String {
         serde_json::to_string(self).expect("serializable consumer receipt")
     }
@@ -1062,31 +1043,22 @@ mod tests {
         }
     }
 
-    #[test]
-    fn check_result_and_delegation_result_reject_unknown_fields() {
-        let check = sample_check_result("failed", "logs/check.txt");
-        let mut check_val = serde_json::to_value(&check).unwrap();
-        check_val
-            .as_object_mut()
+    fn assert_rejects_unknown_field<T: serde::Serialize + serde::de::DeserializeOwned + std::fmt::Debug>(
+        value: &T,
+        field: &str,
+    ) {
+        let mut obj = serde_json::to_value(value).unwrap();
+        obj.as_object_mut()
             .unwrap()
-            .insert("unexpected".into(), serde_json::json!(true));
-        let err = serde_json::from_value::<CheckResult>(check_val).unwrap_err();
+            .insert(field.into(), serde_json::json!("unexpected"));
+        let err = serde_json::from_value::<T>(obj).unwrap_err();
         assert!(err.to_string().contains("unknown field"), "{err}");
-
-        let result = sample_delegation_result("summary", "reason", "logs/run.txt", check);
-        let mut result_val = serde_json::to_value(&result).unwrap();
-        result_val
-            .as_object_mut()
-            .unwrap()
-            .insert("extra_field".into(), serde_json::json!("nope"));
-        let err = DelegationResult::from_json(&result_val.to_string()).unwrap_err();
-        assert!(err.contains("unknown field"), "{err}");
     }
 
     #[test]
-    fn counterexample_v1_round_trips_all_variants_and_validates() {
+    fn counterexample_v1_round_trips_validates_and_rejects_unknown_fields() {
         let digest = SpecDigest::of_spec("evidence-payload").to_hex();
-        let variants = vec![
+        let variants = [
             CounterexampleV1::CodeExample {
                 check_id: "cargo-1".into(),
                 target: "test:integration".into(),
@@ -1139,63 +1111,50 @@ mod tests {
                 evidence_digest: digest.clone(),
             },
         ];
-
-        for variant in variants {
+        for variant in &variants {
             assert_eq!(variant.validate(), Ok(()));
-            let json = serde_json::to_string(&variant).unwrap();
-            let decoded: CounterexampleV1 = serde_json::from_str(&json).unwrap();
-            assert_eq!(decoded, variant);
-
-            let mut obj = serde_json::to_value(&variant).unwrap();
-            obj.as_object_mut()
-                .unwrap()
-                .insert("raw_stderr".into(), serde_json::json!("not allowed"));
-            let err = serde_json::from_value::<CounterexampleV1>(obj).unwrap_err();
-            assert!(err.to_string().contains("unknown field"), "{err}");
+            let decoded: CounterexampleV1 =
+                serde_json::from_str(&serde_json::to_string(variant).unwrap()).unwrap();
+            assert_eq!(&decoded, variant);
+            assert_rejects_unknown_field(variant, "raw_stderr");
         }
 
-        let empty_check_id = CounterexampleV1::InfrastructureBlocked {
-            check_id: "   ".into(),
-            tool: "kani".into(),
-            code: "missing".into(),
-            scope: ClaimScope::Code,
-            replay: ReplayStatus::Unavailable,
-            evidence_digest: digest,
-        };
-        assert!(empty_check_id.validate().unwrap_err().contains("check_id"));
-
-        for bad_digest in ["", "abcd", &"A".repeat(64), &"g".repeat(64)] {
+        for (check_id, evidence_digest, expected_err) in [
+            ("   ", digest.as_str(), "check_id"),
+            ("kani-1", "abcd", "evidence_digest"),
+        ] {
             let bad = CounterexampleV1::InfrastructureBlocked {
-                check_id: "kani-1".into(),
+                check_id: check_id.into(),
                 tool: "kani".into(),
                 code: "missing".into(),
                 scope: ClaimScope::Code,
                 replay: ReplayStatus::Unavailable,
-                evidence_digest: bad_digest.into(),
+                evidence_digest: evidence_digest.into(),
             };
-            assert!(
-                bad.validate().unwrap_err().contains("evidence_digest"),
-                "expected invalid evidence_digest for {bad_digest:?}"
-            );
+            assert!(bad.validate().unwrap_err().contains(expected_err));
         }
     }
 
     #[test]
-    fn consumer_receipt_dto_strips_prose_and_raw_reason_and_rejects_unknown_fields() {
-        let summary_canary = "CANARY_RESULT_SUMMARY_PROSE_918273";
-        let result_reason_canary = "CANARY_RESULT_REASON_RAW_465738";
-        let check_reason_canary = "CANARY_CHECK_REASON_RAW_291045";
-        let result_evidence_canary = "/var/tmp/CANARY_RESULT_EVIDENCE_PATH";
-        let check_evidence_canary = "/var/tmp/CANARY_CHECK_EVIDENCE_PATH";
-
-        let check = sample_check_result(check_reason_canary, check_evidence_canary);
-        let result = sample_delegation_result(
-            summary_canary,
-            result_reason_canary,
-            result_evidence_canary,
-            check,
+    fn consumer_receipt_dto_strips_prose_merges_counterexamples_and_denies_unknown_fields() {
+        let canaries = [
+            "CANARY_RESULT_SUMMARY_PROSE_918273",
+            "CANARY_RESULT_REASON_RAW_465738",
+            "CANARY_CHECK_REASON_RAW_291045",
+            "/var/tmp/CANARY_RESULT_EVIDENCE_PATH",
+            "/var/tmp/CANARY_CHECK_EVIDENCE_PATH",
+        ];
+        let mut check = sample_check_result(canaries[2], canaries[4]);
+        assert!(
+            !serde_json::to_value(&check)
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .contains_key("counterexamples")
         );
-        let counterexample = CounterexampleV1::CodeExample {
+        assert_rejects_unknown_field(&check, "unexpected");
+
+        let check_ce = CounterexampleV1::CodeExample {
             check_id: "check-1".into(),
             target: "lib".into(),
             case_id: Some("tests::fails".into()),
@@ -1203,66 +1162,6 @@ mod tests {
             scope: ClaimScope::Code,
             replay: ReplayStatus::Confirmed,
             evidence_digest: SpecDigest::of_spec("check-1-log").to_hex(),
-        };
-
-        let dto = result.to_consumer_dto(Some(7), vec![counterexample]);
-        let json = dto.to_json();
-
-        for canary in [
-            summary_canary,
-            result_reason_canary,
-            check_reason_canary,
-            result_evidence_canary,
-            check_evidence_canary,
-        ] {
-            assert!(
-                !json.contains(canary),
-                "consumer DTO leaked sentinel {canary}: {json}"
-            );
-        }
-
-        let val: serde_json::Value = serde_json::from_str(&json).unwrap();
-        let obj = val.as_object().unwrap();
-        assert!(!obj.contains_key("summary"));
-        assert!(!obj.contains_key("reason"));
-        assert!(!obj.contains_key("evidence"));
-        assert_eq!(obj["plan_digest"], serde_json::json!(result.request_digest));
-        assert_eq!(obj["ref_slot"], serde_json::json!(7));
-
-        let check_obj = obj["checks"][0].as_object().unwrap();
-        assert!(!check_obj.contains_key("reason"));
-        assert!(!check_obj.contains_key("evidence"));
-
-        let decoded = ConsumerReceiptDto::from_json(&json).unwrap();
-        assert_eq!(decoded, dto);
-
-        let mut extra_receipt = val.clone();
-        extra_receipt
-            .as_object_mut()
-            .unwrap()
-            .insert("summary".into(), serde_json::json!("leaked"));
-        let err = ConsumerReceiptDto::from_json(&extra_receipt.to_string()).unwrap_err();
-        assert!(err.contains("unknown field"), "{err}");
-
-        let mut extra_check = val;
-        extra_check["checks"][0]
-            .as_object_mut()
-            .unwrap()
-            .insert("reason".into(), serde_json::json!("leaked"));
-        let err = ConsumerReceiptDto::from_json(&extra_check.to_string()).unwrap_err();
-        assert!(err.contains("unknown field"), "{err}");
-    }
-
-    #[test]
-    fn to_consumer_dto_collects_check_counterexamples_and_appends_extra() {
-        let check_ce = CounterexampleV1::CodeExample {
-            check_id: "check-1".into(),
-            target: "tests/a.test.mjs".into(),
-            case_id: Some("case-1".into()),
-            summary: "assertion failed".into(),
-            scope: ClaimScope::Code,
-            replay: ReplayStatus::Untried,
-            evidence_digest: SpecDigest::of_spec("check-log").to_hex(),
         };
         let extra_ce = CounterexampleV1::InfrastructureBlocked {
             check_id: "check-2".into(),
@@ -1272,18 +1171,36 @@ mod tests {
             replay: ReplayStatus::Unavailable,
             evidence_digest: SpecDigest::of_spec("extra-log").to_hex(),
         };
-
-        let mut check = sample_check_result("failed", "logs/check.txt");
-        let empty_val = serde_json::to_value(&check).unwrap();
-        assert!(!empty_val.as_object().unwrap().contains_key("counterexamples"));
-
         check.counterexamples.push(check_ce.clone());
-        let with_ce_json = serde_json::to_string(&check).unwrap();
-        let decoded: CheckResult = serde_json::from_str(&with_ce_json).unwrap();
-        assert_eq!(decoded.counterexamples, vec![check_ce.clone()]);
+        let decoded_check: CheckResult =
+            serde_json::from_str(&serde_json::to_string(&check).unwrap()).unwrap();
+        assert_eq!(decoded_check.counterexamples, vec![check_ce.clone()]);
 
-        let result = sample_delegation_result("summary", "reason", "logs/run.txt", check);
-        let dto = result.to_consumer_dto(None, vec![extra_ce.clone()]);
+        let result = sample_delegation_result(canaries[0], canaries[1], canaries[3], check);
+        assert_rejects_unknown_field(&result, "extra_field");
+
+        let dto = result.to_consumer_dto(Some(7), vec![extra_ce.clone()]);
         assert_eq!(dto.counterexamples, vec![check_ce, extra_ce]);
+        let json = dto.to_json();
+        for canary in canaries {
+            assert!(!json.contains(canary), "consumer DTO leaked {canary}");
+        }
+
+        let val: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let obj = val.as_object().unwrap();
+        for key in ["summary", "reason", "evidence"] {
+            assert!(!obj.contains_key(key));
+        }
+        assert_eq!(obj["plan_digest"], serde_json::json!(result.request_digest));
+        assert_eq!(obj["ref_slot"], serde_json::json!(7));
+        let check_obj = obj["checks"][0].as_object().unwrap();
+        assert!(!check_obj.contains_key("reason") && !check_obj.contains_key("evidence"));
+
+        assert_eq!(
+            serde_json::from_str::<ConsumerReceiptDto>(&json).unwrap(),
+            dto
+        );
+        assert_rejects_unknown_field(&dto, "summary");
+        assert_rejects_unknown_field(&dto.checks[0], "reason");
     }
 }

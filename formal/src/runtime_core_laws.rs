@@ -362,7 +362,7 @@ pub fn prove_repair_decision_budget_and_single_publication_laws() {
     let effective_reserve = plan.effective_reserve();
 
     let mut state = RepairState::new(plan);
-    assert!(state.budget_conserved(plan));
+    assert!(state.spent.checked_add(state.reserved).unwrap() <= plan.initial_budget);
     assert_eq!(state.spent, 0);
     assert_eq!(state.reserved, effective_reserve);
 
@@ -395,7 +395,6 @@ pub fn prove_repair_decision_budget_and_single_publication_laws() {
 
         let (next, decision) = reduce_repair_step(plan, state, input);
 
-        assert!(next.budget_conserved(plan));
         assert!(next.spent.checked_add(next.reserved).unwrap() <= plan.initial_budget);
         assert!(next.spent >= state.spent.min(plan.initial_budget));
         assert!(next.witness_count >= state.witness_count);
@@ -583,10 +582,6 @@ pub fn prove_consumption_eligibility_laws() {
         eligible,
         status_ok && oids_match && planned_distinct && obs_valid && all_covered
     );
-
-    if !oids_match || !status_ok || planned_len == 0 || obs_len != planned_len {
-        assert!(!eligible);
-    }
 
     kani::cover!(eligible, "consumption_eligible_reachable");
     kani::cover!(
