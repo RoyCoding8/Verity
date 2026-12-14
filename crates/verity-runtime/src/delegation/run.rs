@@ -59,6 +59,18 @@ fn check_context<'a>(
     })
 }
 
+fn elapsed_ms(since: Instant) -> u64 {
+    since.elapsed().as_millis().min(u64::MAX as u128) as u64
+}
+
+fn write_result(directory: &Path, result: &DelegationResult) -> Result<(), String> {
+    atomic_write(&directory.join("result.json"), &result.to_json())
+}
+
+fn all_checks_passed(checks: &[CheckResult]) -> bool {
+    !checks.is_empty() && checks.iter().all(|c| c.outcome == CheckingOutcome::Passed)
+}
+
 pub fn delegate_with_options(
     request: DelegationRequest,
     options: DelegateOptions,
@@ -128,7 +140,7 @@ pub fn delegate_with_options(
         failure_kind: None,
         phase: None,
     };
-    atomic_write(&directory.join("result.json"), &result.to_json())?;
+    write_result(&directory, &result)?;
     let mut worker_timed_out = false;
     let mut repair_state = None;
     let outcome = git::with_deadline(started, timeout, &options.cancelled, || {
@@ -183,12 +195,7 @@ pub fn delegate_with_options(
         signal => signal,
     };
     let worker_ok = outcome.is_ok();
-    let checks_passed = worker_ok
-        && !result.checks.is_empty()
-        && result
-            .checks
-            .iter()
-            .all(|check| check.outcome == CheckingOutcome::Passed);
+    let checks_passed = worker_ok && all_checks_passed(&result.checks);
     let (lifecycle, checking) =
         resolve_delegation_outcome(abort, request.mode.mode_kind(), worker_ok, checks_passed);
     result.lifecycle = lifecycle;
@@ -228,8 +235,8 @@ pub fn delegate_with_options(
             }
         }
     }
-    result.elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
-    atomic_write(&directory.join("result.json"), &result.to_json())?;
+    result.elapsed_ms = elapsed_ms(started);
+    write_result(&directory, &result)?;
     publish_verification_bundle(
         &repo,
         &plan_version,
@@ -475,7 +482,7 @@ fn run_planned_check(
         }
         DelegationMode::Formal { contract, .. } => {
             result.phase = Some("formal".into());
-            let _ = atomic_write(&directory.join("result.json"), &result.to_json());
+            let _ = write_result(directory, result);
             let check = &contract.checks[check_index];
             Ok(checks::run_formal_with_phase(
                 &context,
@@ -483,7 +490,7 @@ fn run_planned_check(
                 check_index,
                 |phase| {
                     result.phase = Some(phase.to_string());
-                    let _ = atomic_write(&directory.join("result.json"), &result.to_json());
+                    let _ = write_result(directory, result);
                 },
             ))
         }
@@ -566,33 +573,25 @@ fn execute(
     repair_state_out: &mut Option<RepairState>,
 ) -> Result<(), String> {
     let mut frozen = BTreeMap::new();
-    let formal_projects: Vec<_> = match &request.mode {
-        DelegationMode::Formal { contract, .. } => contract
-            .checks
-            .iter()
-            .map(|check| check.project_dir.as_str())
-            .collect(),
-        _ => vec![],
-    };
-    let authoritative: BTreeSet<String> = match &request.mode {
-        DelegationMode::Formal { contract, .. } => contract
-            .checks
-            .iter()
-            .flat_map(|check| {
-                check.artifacts.iter().map(|artifact| {
-                    if check.project_dir == "." {
-                        artifact.path.trim_end_matches('/').to_owned()
-                    } else {
-                        format!(
-                            "{}/{}",
-                            check.project_dir.trim_end_matches('/'),
-                            artifact.path.trim_end_matches('/')
-                        )
-                    }
+    let (formal_projects, authoritative): (Vec<&str>, BTreeSet<String>) = match &request.mode {
+        DelegationMode::Formal { contract, .. } => (
+            contract.checks.iter().map(|c| c.project_dir.as_str()).collect(),
+            contract
+                .checks
+                .iter()
+                .flat_map(|check| {
+                    check.artifacts.iter().map(|artifact| {
+                        let path = artifact.path.trim_end_matches('/');
+                        if check.project_dir == "." {
+                            path.to_owned()
+                        } else {
+                            format!("{}/{path}", check.project_dir.trim_end_matches('/'))
+                        }
+                    })
                 })
-            })
-            .collect(),
-        _ => BTreeSet::new(),
+                .collect(),
+        ),
+        _ => (vec![], BTreeSet::new()),
     };
     let mut baseline_cases: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut base_commit: Option<CommitOid> = None;
@@ -624,7 +623,7 @@ fn execute(
         result.base_commit = Some(base.as_str().into());
         git::update_ref_cas(repo, candidate_reference, &base, None).map_err(ge)?;
         result.candidate_commit = Some(base.as_str().into());
-        atomic_write(&directory.join("result.json"), &result.to_json())?;
+        write_result(directory, result)?;
         base_commit = Some(base);
         worktree
     } else {
@@ -647,19 +646,15 @@ fn execute(
         };
         let evidence = directory.join("baseline-checks");
         private_directory(&evidence)?;
+        let baseline_ctx = || {
+            check_context(repo, &baseline.path, &evidence, deadline, &options.cancelled)
+        };
         let mut number = 0;
         for check in required {
             let mut identities = vec![];
             let project = baseline.path.join(check.project_dir.trim_end_matches('/'));
             let cargo_targets = if check.adapter == TestAdapter::Cargo {
-                let context = check_context(
-                    repo,
-                    &baseline.path,
-                    &evidence,
-                    deadline,
-                    &options.cancelled,
-                )?;
-                let paths = checks::baseline_cargo_targets(&context, check)?;
+                let paths = checks::baseline_cargo_targets(&baseline_ctx()?, check)?;
                 checks::freeze_cargo_targets(repo, base, check, &paths, write_scope, &mut frozen)?;
                 paths
             } else {
@@ -676,13 +671,7 @@ fn execute(
                 }
                 let mut single = check.clone();
                 single.targets = vec![target.clone()];
-                let context = check_context(
-                    repo,
-                    &baseline.path,
-                    &evidence,
-                    deadline,
-                    &options.cancelled,
-                )?;
+                let context = baseline_ctx()?;
                 let discovery = checks::run_test(&context, &single, number);
                 deadline.remaining(&options.cancelled)?;
                 verify_checker_checkout(&baseline.path, base)?;
@@ -715,7 +704,7 @@ fn execute(
             &serde_json::to_string(&frozen).map_err(|e| e.to_string())?,
         )?;
     }
-    atomic_write(&directory.join("result.json"), &result.to_json())?;
+    write_result(directory, result)?;
     let bootstrap = directory.join("verity-worker.ts");
     fs::write(&bootstrap, include_str!("../../resources/verity-worker.ts")).map_err(io)?;
     fs::write(
@@ -759,21 +748,16 @@ fn execute(
     } else {
         1
     };
-    let total_budget_ms = request.execution.timeout_secs.saturating_mul(1_000);
-    let reserve_ms = if checked_mode && max_attempts > 1 {
-        options.final_check_reserve_secs.saturating_mul(1_000)
-    } else {
-        0
-    };
+    let multi_attempt = checked_mode && max_attempts > 1;
     let repair_plan = RepairPlan {
-        initial_budget: total_budget_ms,
-        final_check_reserve: reserve_ms,
-        max_attempts,
-        min_retry_budget: if checked_mode && max_attempts > 1 {
-            1_000
+        initial_budget: request.execution.timeout_secs.saturating_mul(1_000),
+        final_check_reserve: if multi_attempt {
+            options.final_check_reserve_secs.saturating_mul(1_000)
         } else {
             0
         },
+        max_attempts,
+        min_retry_budget: if multi_attempt { 1_000 } else { 0 },
     };
     let record_private = |result: &DelegationResult,
                           attempt_index: u32,
@@ -784,8 +768,17 @@ fn execute(
             plan_version,
             request,
             result,
-            PublishBundleKind::PrivateRepairAttempt { attempt_index, retry_reason, stop_reason },
+            PublishBundleKind::PrivateRepairAttempt {
+                attempt_index,
+                retry_reason,
+                stop_reason,
+            },
         )
+    };
+    let record_stop = |result: &DelegationResult, attempt_index: u32, reason: RepairStopReason| {
+        if max_attempts > 1 {
+            let _ = record_private(result, attempt_index, None, Some(reason));
+        }
     };
     let mut repair_state = RepairState::new(repair_plan);
     let mut step_repair = |outcome: AttemptOutcome, attempt_cost: u64, duplicate_candidate: bool| {
@@ -828,7 +821,7 @@ fn execute(
 
         let remaining = deadline.remaining(&options.cancelled)?;
         let reserve = Duration::from_millis(repair_plan.effective_reserve());
-        cfg.timeout = if checked_mode && max_attempts > 1 && remaining > reserve {
+        cfg.timeout = if multi_attempt && remaining > reserve {
             remaining.saturating_sub(reserve)
         } else {
             remaining
@@ -836,7 +829,7 @@ fn execute(
 
         let prompt = build_worker_prompt(request, repo, &cwd, repair_feedback.as_ref())?;
         result.phase = Some("worker".into());
-        atomic_write(&directory.join("result.json"), &result.to_json())?;
+        write_result(directory, result)?;
         let worker_started = Instant::now();
         let transcript_path = directory.join("transcript.json");
         let mut transcript_builder = TranscriptBuilder::new(task.as_str(), &prompt);
@@ -896,7 +889,7 @@ fn execute(
                         other.to_string()
                     }
                 };
-                let attempt_cost = attempt_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                let attempt_cost = elapsed_ms(attempt_started);
                 let step_outcome = match deadline.abort_signal(&options.cancelled) {
                     AbortSignal::Cancelled => AttemptOutcome::Cancelled,
                     AbortSignal::TimedOut => AttemptOutcome::TimedOut,
@@ -957,7 +950,7 @@ fn execute(
             current_ref_commit = Some(head.clone());
         }
         result.candidate_commit = Some(head.as_str().into());
-        atomic_write(&directory.join("result.json"), &result.to_json())?;
+        write_result(directory, result)?;
         let changed = git::changed_paths(repo, base, &head).map_err(ge)?;
         let (_, scope, forbidden) = request.mode.workspace().ok_or("missing write scope")?;
         let paths = |values: &[String]| {
@@ -981,13 +974,12 @@ fn execute(
 
         let candidate_tree = read_tree_oid(repo, &head)?;
         if seen_failed_trees.contains(&candidate_tree) {
-            let attempt_cost = attempt_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
             let decision = step_repair(
                 AttemptOutcome::FailedChecks {
                     new_witnesses: 0,
                     regressed_witnesses: 0,
                 },
-                attempt_cost,
+                elapsed_ms(attempt_started),
                 true,
             );
             let stop_reason = match decision {
@@ -998,14 +990,12 @@ fn execute(
             result.reason = format!(
                 "duplicate failed candidate tree {candidate_tree} rejected by repair loop"
             );
-            if max_attempts > 1 {
-                let _ = record_private(result, attempt_index, None, Some(stop_reason));
-            }
+            record_stop(result, attempt_index, stop_reason);
             return Err(result.reason.clone());
         }
 
         result.phase = Some("checking".into());
-        let _ = atomic_write(&directory.join("result.json"), &result.to_json());
+        let _ = write_result(directory, result);
         let evidence_dir = if attempt_index == 1 {
             directory.to_path_buf()
         } else {
@@ -1045,57 +1035,11 @@ fn execute(
             Ok(())
         };
 
-        let planned_ids: Vec<String> = planned_check_ids(&request.mode)
-            .into_iter()
-            .map(str::to_string)
-            .collect();
-        let witness_indices: Vec<usize> = planned_ids
-            .iter()
-            .enumerate()
-            .filter(|(_, id)| confirmed_witnesses.contains(id.as_str()))
-            .map(|(idx, _)| idx)
-            .collect();
-        let remaining_indices: Vec<usize> = planned_ids
-            .iter()
-            .enumerate()
-            .filter(|(_, id)| !confirmed_witnesses.contains(id.as_str()))
-            .map(|(idx, _)| idx)
-            .collect();
-
-        // Phase A: Replay accumulated confirmed witnesses W before running the full frozen gate.
-        let mut regressed_witnesses: u32 = 0;
-        let mut witness_regressed = false;
-        for check_index in witness_indices {
-            sync_live_cancel(directory, deadline, &options.cancelled)?;
-            let checked = run_planned_check(
-                request,
-                &baseline_cases,
-                repo,
-                &checker.path,
-                &evidence_dir,
-                directory,
-                deadline,
-                &options.cancelled,
-                check_index,
-                result,
-            )?;
-            let failed = checked.outcome != CheckingOutcome::Passed;
-            let unavailable = checked.unavailable;
-            record(result, checked)?;
-            if unavailable {
-                witness_regressed = true;
-                break;
-            }
-            if failed {
-                regressed_witnesses = regressed_witnesses.saturating_add(1);
-                witness_regressed = true;
-                break;
-            }
-        }
-
-        // Phase B: Run remaining frozen gate checks only if all confirmed witnesses passed.
-        if !witness_regressed {
-            for check_index in remaining_indices {
+        let planned_ids = planned_check_ids(&request.mode);
+        let (witness_indices, remaining_indices): (Vec<usize>, Vec<usize>) =
+            (0..planned_ids.len()).partition(|&idx| confirmed_witnesses.contains(planned_ids[idx]));
+        let run_and_record =
+            |check_index: usize, result: &mut DelegationResult| -> Result<(bool, bool), String> {
                 sync_live_cancel(directory, deadline, &options.cancelled)?;
                 let checked = run_planned_check(
                     request,
@@ -1109,7 +1053,30 @@ fn execute(
                     check_index,
                     result,
                 )?;
+                let (failed, unavailable) =
+                    (checked.outcome != CheckingOutcome::Passed, checked.unavailable);
                 record(result, checked)?;
+                Ok((failed, unavailable))
+            };
+
+        // Phase A: Replay accumulated confirmed witnesses W before running the full frozen gate.
+        let mut regressed_witnesses: u32 = 0;
+        let mut witness_regressed = false;
+        for check_index in witness_indices {
+            let (failed, unavailable) = run_and_record(check_index, result)?;
+            if unavailable || failed {
+                if !unavailable {
+                    regressed_witnesses = regressed_witnesses.saturating_add(1);
+                }
+                witness_regressed = true;
+                break;
+            }
+        }
+
+        // Phase B: Run remaining frozen gate checks only if all confirmed witnesses passed.
+        if !witness_regressed {
+            for check_index in remaining_indices {
+                run_and_record(check_index, result)?;
             }
         }
 
@@ -1129,15 +1096,11 @@ fn execute(
         }
         sync_live_cancel(directory, deadline, &options.cancelled)?;
 
-        let attempt_cost = attempt_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
-        let any_unavailable = result.checks.iter().any(|check| check.unavailable);
-
-        if any_unavailable {
+        let attempt_cost = elapsed_ms(attempt_started);
+        if result.checks.iter().any(|check| check.unavailable) {
             result.reason = failed_checks_summary(&result.checks);
             step_repair(AttemptOutcome::InfrastructureBlocked, attempt_cost, false);
-            if max_attempts > 1 {
-                let _ = record_private(result, attempt_index, None, Some(RepairStopReason::InfrastructureBlocked));
-            }
+            record_stop(result, attempt_index, RepairStopReason::InfrastructureBlocked);
             return Ok(());
         }
 
@@ -1149,14 +1112,8 @@ fn execute(
                 outcome: check.outcome,
             })
             .collect();
-        let planned_refs: Vec<&str> = planned_ids.iter().map(String::as_str).collect();
-        let all_passed = !witness_regressed
-            && !result.checks.is_empty()
-            && result
-                .checks
-                .iter()
-                .all(|check| check.outcome == CheckingOutcome::Passed);
-        let eligible = all_passed
+        let eligible = !witness_regressed
+            && all_checks_passed(&result.checks)
             && is_eligible_for_consumption(&ConsumptionEligibilityInput {
                 mode: request.mode.mode_kind(),
                 abort: deadline.abort_signal(&options.cancelled),
@@ -1164,7 +1121,7 @@ fn execute(
                 checking: CheckingOutcome::Passed,
                 candidate_oid: result.candidate_commit.as_ref(),
                 checked_oid: result.checked_commit.as_ref(),
-                planned_obligations: &planned_refs,
+                planned_obligations: &planned_ids,
                 observed_obligations: &observed,
             });
 
@@ -1212,9 +1169,7 @@ fn execute(
                 ));
             }
             RepairDecision::Terminate { reason: stop_reason } => {
-                if max_attempts > 1 {
-                    let _ = record_private(result, attempt_index, None, Some(stop_reason));
-                }
+                record_stop(result, attempt_index, stop_reason);
                 return Ok(());
             }
             RepairDecision::Publish => {
@@ -1234,16 +1189,13 @@ fn register_delegation_plan(
     let plan_payload = serde_json::to_value(request).map_err(|e| e.to_string())?;
     let expected_digest = canonical_object_digest(ObjectKind::Plan.as_str(), &plan_payload)
         .map_err(|e| e.to_string())?;
-    if let Some(existing) = store.latest_plan(task.as_str()).map_err(|e| e.to_string())? {
-        if existing.plan_digest == expected_digest {
-            return Ok(existing);
-        }
-        return store
-            .register_plan(task.as_str(), Some(existing.revision), &plan_payload)
-            .map_err(|e| e.to_string());
-    }
+    let existing_rev = match store.latest_plan(task.as_str()).map_err(|e| e.to_string())? {
+        Some(existing) if existing.plan_digest == expected_digest => return Ok(existing),
+        Some(existing) => Some(existing.revision),
+        None => None,
+    };
     store
-        .register_plan(task.as_str(), None, &plan_payload)
+        .register_plan(task.as_str(), existing_rev, &plan_payload)
         .map_err(|e| e.to_string())
 }
 
@@ -1313,17 +1265,14 @@ fn publish_verification_bundle(
         .put_derivation(&derivation_payload)
         .map_err(|e| e.to_string())?;
 
+    let primary_edge = |parent, kind| EdgeSpec {
+        child: EdgeEndpoint::Primary,
+        parent,
+        kind,
+    };
     let mut edges = vec![
-        EdgeSpec {
-            child: EdgeEndpoint::Primary,
-            parent: plan.plan_digest,
-            kind: EdgeKind::DerivesFrom,
-        },
-        EdgeSpec {
-            child: EdgeEndpoint::Primary,
-            parent: derivation_digest.as_spec_digest(),
-            kind: EdgeKind::DerivesFrom,
-        },
+        primary_edge(plan.plan_digest, EdgeKind::DerivesFrom),
+        primary_edge(derivation_digest.as_spec_digest(), EdgeKind::DerivesFrom),
     ];
 
     for check in &result.checks {
@@ -1338,11 +1287,7 @@ fn publish_verification_bundle(
         let ev_digest = store
             .put_object(ObjectKind::Evidence, &evidence_payload)
             .map_err(|e| e.to_string())?;
-        edges.push(EdgeSpec {
-            child: EdgeEndpoint::Primary,
-            parent: ev_digest,
-            kind: EdgeKind::Evidence,
-        });
+        edges.push(primary_edge(ev_digest, EdgeKind::Evidence));
     }
 
     let counterexamples = match kind {
@@ -1362,11 +1307,7 @@ fn publish_verification_bundle(
         let ce_digest = store
             .put_object(ObjectKind::Counterexample, &ce_payload)
             .map_err(|e| e.to_string())?;
-        edges.push(EdgeSpec {
-            child: EdgeEndpoint::Primary,
-            parent: ce_digest,
-            kind: EdgeKind::Evidence,
-        });
+        edges.push(primary_edge(ce_digest, EdgeKind::Evidence));
         diagnostic_refs.push(serde_json::json!({
             "ref": slot,
             "check_id": ce.check_id(),
@@ -1437,22 +1378,41 @@ fn publish_verification_bundle(
         }
     };
 
-    let primary_pub = store
-        .publish(&PublishRequest {
-            job_id: job_id.clone(),
-            plan_id: plan.plan_id.clone(),
-            expected_plan_revision: plan.revision,
-            expected_plan_digest: Some(plan.plan_digest),
-            slot: 0,
-            primary_kind,
-            primary_payload,
-            extra_objects: Vec::new(),
-            parent_bindings: Vec::new(),
-            edges,
-            event_kind,
-            event_detail,
-        })
-        .map_err(|e| e.to_string())?;
+    let publish_slot = |store: &mut VerificationStore,
+                        slot: u32,
+                        primary_kind: ObjectKind,
+                        primary_payload: serde_json::Value,
+                        parent_bindings: Vec<ParentBindingRequirement>,
+                        edges: Vec<EdgeSpec>,
+                        event_kind: EventKind,
+                        event_detail: serde_json::Value| {
+        store
+            .publish(&PublishRequest {
+                job_id: job_id.clone(),
+                plan_id: plan.plan_id.clone(),
+                expected_plan_revision: plan.revision,
+                expected_plan_digest: Some(plan.plan_digest),
+                slot,
+                primary_kind,
+                primary_payload,
+                extra_objects: Vec::new(),
+                parent_bindings,
+                edges,
+                event_kind,
+                event_detail,
+            })
+            .map_err(|e| e.to_string())
+    };
+    let primary_pub = publish_slot(
+        &mut store,
+        0,
+        primary_kind,
+        primary_payload,
+        Vec::new(),
+        edges,
+        event_kind,
+        event_detail,
+    )?;
 
     for (slot, check_id, ce_payload) in diagnostic_entries {
         let mut diag_detail = serde_json::json!({
@@ -1463,30 +1423,20 @@ fn publish_verification_bundle(
         if let Some(attempt_index) = attempt_field {
             diag_detail["attempt"] = serde_json::json!(attempt_index);
         }
-        store
-            .publish(&PublishRequest {
+        publish_slot(
+            &mut store,
+            slot,
+            ObjectKind::Counterexample,
+            ce_payload,
+            vec![ParentBindingRequirement {
                 job_id: job_id.clone(),
-                plan_id: plan.plan_id.clone(),
-                expected_plan_revision: plan.revision,
-                expected_plan_digest: Some(plan.plan_digest),
-                slot,
-                primary_kind: ObjectKind::Counterexample,
-                primary_payload: ce_payload,
-                extra_objects: Vec::new(),
-                parent_bindings: vec![ParentBindingRequirement {
-                    job_id: job_id.clone(),
-                    slot: 0,
-                    expected_digest: primary_pub.primary_digest,
-                }],
-                edges: vec![EdgeSpec {
-                    child: EdgeEndpoint::Primary,
-                    parent: primary_pub.primary_digest,
-                    kind: EdgeKind::DerivesFrom,
-                }],
-                event_kind: EventKind::Published,
-                event_detail: diag_detail,
-            })
-            .map_err(|e| e.to_string())?;
+                slot: 0,
+                expected_digest: primary_pub.primary_digest,
+            }],
+            vec![primary_edge(primary_pub.primary_digest, EdgeKind::DerivesFrom)],
+            EventKind::Published,
+            diag_detail,
+        )?;
     }
 
     Ok(bound_diagnostics)

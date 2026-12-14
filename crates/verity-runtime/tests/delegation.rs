@@ -13,8 +13,8 @@ use verity_runtime::checks::{
     freeze_baseline, run_formal, validate_added_runner_configs, validate_baseline, CheckContext,
 };
 use verity_runtime::delegation::{
-    candidate_ref, cleanup, delegate_with_options, list_results, load_result, DelegateOptions,
-    EdgeKind, EventKind, ObjectKind, VerificationStore,
+    candidate_ref, cleanup, delegate_with_options, list_results, load_result, AuditEvent,
+    DelegateOptions, EdgeKind, EventKind, ObjectKind, SlotBinding, StoredObject, VerificationStore,
 };
 use verity_runtime::git::{commit_worktree_changes, read_ref, run_git};
 
@@ -1453,6 +1453,153 @@ fn missing_kani_records_formal_phase_and_omits_checked_commit() {
     assert!(result.checks[0].unavailable, "{result:?}");
 }
 
+struct RepairFixture {
+    dir: TempDir,
+    script: std::path::PathBuf,
+    counter_file: std::path::PathBuf,
+    prompts_file: std::path::PathBuf,
+}
+
+impl RepairFixture {
+    fn new(prefix: &str, on_prompt_body: &str) -> Self {
+        let dir = TempDir::new(prefix);
+        let counter_file = dir.path().join("attempt.txt");
+        let prompts_file = dir.path().join("prompts.jsonl");
+        let script = dir.path().join("worker.mjs");
+        let counter = serde_json::to_string(&counter_file).unwrap();
+        let prompts = serde_json::to_string(&prompts_file).unwrap();
+        fs::write(
+            &script,
+            format!(
+                r#"import {{ createInterface }} from 'node:readline';
+import {{ appendFileSync, existsSync, readFileSync, writeFileSync }} from 'node:fs';
+import {{ spawnSync }} from 'node:child_process';
+
+const counterFile = {counter};
+const promptsFile = {prompts};
+const emit = value => process.stdout.write(JSON.stringify(value) + '\n');
+const git = args => {{
+  const res = spawnSync('git', args, {{ cwd: process.cwd(), encoding: 'utf8' }});
+  if (res.status !== 0) throw new Error(res.stderr);
+  return res.stdout.trim();
+}};
+const commit = (files, msg, allowEmpty = false) => {{
+  if (files.length) git(['add', ...files]);
+  const args = ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit'];
+  if (allowEmpty) args.push('--allow-empty');
+  args.push('-m', msg);
+  git(args);
+}};
+const onPrompt = (attempt, req) => {{
+{on_prompt_body}
+}};
+
+for await (const line of createInterface({{ input: process.stdin }})) {{
+  const req = JSON.parse(line);
+  if (req.type === 'set_model' || req.type === 'set_thinking_level') {{
+    emit({{ type: 'response', id: req.id, command: req.type, success: true }});
+  }} else if (req.type === 'get_state') {{
+    emit({{
+      type: 'response', id: req.id, command: req.type, success: true,
+      data: {{ model: {{ provider: 'fixture', id: 'model' }}, thinkingLevel: 'off' }},
+    }});
+  }} else if (req.type === 'prompt') {{
+    const attempt = existsSync(counterFile) ? Number(readFileSync(counterFile, 'utf8').trim()) + 1 : 1;
+    writeFileSync(counterFile, String(attempt));
+    appendFileSync(promptsFile, JSON.stringify({{ attempt, message: req.message }}) + '\n');
+    const summary = onPrompt(attempt, req);
+    emit({{ type: 'message_update', delta: JSON.stringify({{ candidate_commit: git(['rev-parse', 'HEAD']), summary }}) }});
+    emit({{ type: 'agent_settled' }});
+  }}
+}}
+"#
+            ),
+        )
+        .unwrap();
+        Self {
+            dir,
+            script,
+            counter_file,
+            prompts_file,
+        }
+    }
+
+    fn path(&self, name: &str) -> std::path::PathBuf {
+        self.dir.path().join(name)
+    }
+
+    fn options(&self, max_repair_attempts: u32, final_check_reserve_secs: u64) -> DelegateOptions {
+        self.options_with_cancel(
+            max_repair_attempts,
+            final_check_reserve_secs,
+            Arc::new(AtomicBool::new(false)),
+        )
+    }
+
+    fn options_with_cancel(
+        &self,
+        max_repair_attempts: u32,
+        final_check_reserve_secs: u64,
+        cancelled: Arc<AtomicBool>,
+    ) -> DelegateOptions {
+        DelegateOptions {
+            pi_program: Some("node".into()),
+            pi_args: vec![self.script.to_string_lossy().into_owned()],
+            providers_json: Some(
+                r#"[{"id":"fixture","base_url":"http://127.0.0.1:1/v1","api":"openai_compatible","models":["model"],"api_key_env":null}]"#
+                    .into(),
+            ),
+            provider_keys: BTreeMap::new(),
+            cancelled,
+            max_repair_attempts,
+            final_check_reserve_secs,
+        }
+    }
+
+    fn attempts(&self) -> usize {
+        fs::read_to_string(&self.counter_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap()
+    }
+
+    fn prompts(&self) -> Vec<String> {
+        fs::read_to_string(&self.prompts_file)
+            .unwrap()
+            .lines()
+            .map(|l| {
+                serde_json::from_str::<serde_json::Value>(l).unwrap()["message"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect()
+    }
+}
+
+fn repair_request(repo: &Repository, task_id: &str) -> DelegationRequest {
+    let mut request = repo.request(task_id, "tested");
+    request.execution.timeout_secs = 30;
+    request
+}
+
+fn resolve_slot(store: &VerificationStore, job_id: &str, slot: u32) -> (SlotBinding, StoredObject) {
+    store
+        .resolve_slot(job_id, slot)
+        .unwrap()
+        .unwrap_or_else(|| panic!("expected slot {slot} for {job_id}"))
+}
+
+fn terminal_events(store: &VerificationStore, job_id: &str) -> Vec<AuditEvent> {
+    store
+        .events_for_job(job_id)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.detail["role"] == "terminal_receipt")
+        .collect()
+}
+
 #[test]
 fn cargo_checks_isolate_target_dir_catch_negative_control_and_append_immutable_store_slots() {
     let dir = TempDir::new("verity-cargo-iso");
@@ -1462,16 +1609,10 @@ fn cargo_checks_isolate_target_dir_catch_negative_control_and_append_immutable_s
 fn cargo_target_dir_is_isolated() {{
     let actual = std::env::var("CARGO_TARGET_DIR").expect("CARGO_TARGET_DIR must be set");
     assert!(!actual.is_empty());
-    assert!(
-        !actual.ends_with("shared-host-target"),
-        "expected isolated target dir, got {{actual}}"
-    );
+    assert!(!actual.ends_with("shared-host-target"), "expected isolated target dir, got {{actual}}");
     let host = {host_target:?};
     if !host.is_empty() {{
-        assert_ne!(
-            actual, host,
-            "candidate/control Cargo check must not inherit host CARGO_TARGET_DIR"
-        );
+        assert_ne!(actual, host, "candidate/control Cargo check must not inherit host CARGO_TARGET_DIR");
     }}
 }}
 
@@ -1504,12 +1645,8 @@ fn returns_expected_answer() {{
     );
 
     // Inline worker fixture that introduces a wrong-body mutation (negative control).
-    let worker_dir = TempDir::new("verity-cargo-worker");
-    let worker_script = write_fake_worker_script(
-        worker_dir.path(),
-        "mutate-worker.mjs",
-        None,
-        None,
+    let fx = RepairFixture::new(
+        "verity-cargo-worker",
         r#"writeFileSync('src/lib.rs', 'pub fn answer() -> i32 { 0 }\n');
 commit(['src/lib.rs'], 'wrong body');
 return 'mutated answer to 0';"#,
@@ -1544,9 +1681,7 @@ return 'mutated answer to 0';"#,
         },
     };
 
-    let opts = repair_worker_options(&worker_script, 1, 0, Arc::new(AtomicBool::new(false)));
-
-    let result = delegate_with_options(request, opts).unwrap();
+    let result = delegate_with_options(request, fx.options(1, 0)).unwrap();
     assert_eq!(result.lifecycle, Lifecycle::Failed, "{result:?}");
     assert_eq!(result.checking, CheckingOutcome::Failed, "{result:?}");
     assert_eq!(result.checks.len(), 1, "{result:?}");
@@ -1561,10 +1696,7 @@ return 'mutated answer to 0';"#,
     let plan = store.latest_plan(task_id).unwrap().expect("plan registered");
     assert_eq!(plan.revision, 1);
 
-    let (slot0_binding, slot0_obj) = store
-        .resolve_slot(task_id, 0)
-        .unwrap()
-        .expect("slot 0 receipt");
+    let (slot0_binding, slot0_obj) = resolve_slot(&store, task_id, 0);
     assert_eq!(slot0_obj.kind, ObjectKind::Receipt);
     assert_eq!(slot0_obj.payload["ref_slot"], 0);
     assert_eq!(slot0_obj.payload["consumer_receipt"]["ref_slot"], 0);
@@ -1573,10 +1705,12 @@ return 'mutated answer to 0';"#,
         slot0_obj.payload["build_derivation"]["target_isolation"],
         verity_runtime::checks::CARGO_TARGET_ISOLATION_MODE
     );
-    let deriv_hex = slot0_obj.payload["build_derivation"]["derivation_digest"]
-        .as_str()
-        .expect("derivation_digest");
-    let deriv_digest = verity_core::SpecDigest::parse_hex(deriv_hex).unwrap();
+    let deriv_digest = verity_core::SpecDigest::parse_hex(
+        slot0_obj.payload["build_derivation"]["derivation_digest"]
+            .as_str()
+            .expect("derivation_digest"),
+    )
+    .unwrap();
     let deriv_obj = store
         .get_object(deriv_digest)
         .unwrap()
@@ -1588,12 +1722,11 @@ return 'mutated answer to 0';"#,
     );
 
     let receipt_parents = store.parents_of(slot0_binding.object_digest).unwrap();
-    assert!(receipt_parents.iter().any(|e| {
-        e.parent_digest == deriv_digest && e.edge_kind == EdgeKind::DerivesFrom
-    }));
-    assert!(receipt_parents.iter().any(|e| {
-        e.parent_digest == plan.plan_digest && e.edge_kind == EdgeKind::DerivesFrom
-    }));
+    for expected_parent in [deriv_digest, plan.plan_digest] {
+        assert!(receipt_parents.iter().any(|e| {
+            e.parent_digest == expected_parent && e.edge_kind == EdgeKind::DerivesFrom
+        }));
+    }
 
     let diag_refs = slot0_obj.payload["diagnostic_refs"]
         .as_array()
@@ -1602,10 +1735,7 @@ return 'mutated answer to 0';"#,
     assert_eq!(diag_refs[0]["ref"], 1);
     assert_eq!(diag_refs[0]["check_id"], "cargo-iso");
 
-    let (_, slot1_obj) = store
-        .resolve_slot(task_id, 1)
-        .unwrap()
-        .expect("slot 1 diagnostic");
+    let (_, slot1_obj) = resolve_slot(&store, task_id, 1);
     assert_eq!(slot1_obj.kind, ObjectKind::Counterexample);
     assert_eq!(slot1_obj.payload["kind"], "code_example");
     assert_eq!(
@@ -1615,20 +1745,13 @@ return 'mutated answer to 0';"#,
 
     // Cleanup appends an immutable tombstone at slot 2 without mutating slot 0.
     let candidate_commit = result.candidate_commit.as_deref().unwrap();
-    let cleaned = cleanup(dir.path(), task_id, candidate_commit).unwrap();
-    assert!(cleaned.cleaned_up);
+    assert!(cleanup(dir.path(), task_id, candidate_commit).unwrap().cleaned_up);
 
-    let (slot0_after, slot0_obj_after) = store
-        .resolve_slot(task_id, 0)
-        .unwrap()
-        .expect("slot 0 preserved");
+    let (slot0_after, slot0_obj_after) = resolve_slot(&store, task_id, 0);
     assert_eq!(slot0_after.object_digest, slot0_binding.object_digest);
     assert_eq!(slot0_obj_after.payload["consumer_receipt"]["cleaned_up"], false);
 
-    let (slot2_binding, slot2_obj) = store
-        .resolve_slot(task_id, 2)
-        .unwrap()
-        .expect("slot 2 tombstone");
+    let (slot2_binding, slot2_obj) = resolve_slot(&store, task_id, 2);
     assert_eq!(slot2_obj.kind, ObjectKind::Tombstone);
     assert_eq!(slot2_obj.payload["tombstone_reason"], "cleaned_up");
     assert_eq!(slot2_obj.payload["previous_receipt_slot"], 0);
@@ -1638,107 +1761,18 @@ return 'mutated answer to 0';"#,
     assert!(tombstone_parents.iter().any(|e| {
         e.parent_digest == slot0_binding.object_digest && e.edge_kind == EdgeKind::PreviousReceipt
     }));
-
-    let events = store.events_for_job(task_id).unwrap();
-    assert!(events.iter().any(|e| e.event_kind == EventKind::Tombstoned));
-}
-
-
-fn write_fake_worker_script(
-    dir: &Path,
-    name: &str,
-    counter_file: Option<&Path>,
-    prompts_file: Option<&Path>,
-    on_prompt_body: &str,
-) -> std::path::PathBuf {
-    let script = dir.join(name);
-    let counter = serde_json::to_string(&counter_file).unwrap();
-    let prompts = serde_json::to_string(&prompts_file).unwrap();
-    fs::write(
-        &script,
-        format!(
-            r#"import {{ createInterface }} from 'node:readline';
-import {{ appendFileSync, existsSync, readFileSync, writeFileSync }} from 'node:fs';
-import {{ spawnSync }} from 'node:child_process';
-
-const counterFile = {counter};
-const promptsFile = {prompts};
-const emit = value => process.stdout.write(JSON.stringify(value) + '\n');
-const git = args => {{
-  const res = spawnSync('git', args, {{ cwd: process.cwd(), encoding: 'utf8' }});
-  if (res.status !== 0) throw new Error(res.stderr);
-  return res.stdout.trim();
-}};
-const commit = (files, msg, allowEmpty = false) => {{
-  if (files.length) git(['add', ...files]);
-  const args = ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit'];
-  if (allowEmpty) args.push('--allow-empty');
-  args.push('-m', msg);
-  git(args);
-}};
-const onPrompt = (attempt, req) => {{
-{on_prompt_body}
-}};
-
-for await (const line of createInterface({{ input: process.stdin }})) {{
-  const req = JSON.parse(line);
-  if (req.type === 'set_model' || req.type === 'set_thinking_level') {{
-    emit({{ type: 'response', id: req.id, command: req.type, success: true }});
-  }} else if (req.type === 'get_state') {{
-    emit({{
-      type: 'response', id: req.id, command: req.type, success: true,
-      data: {{ model: {{ provider: 'fixture', id: 'model' }}, thinkingLevel: 'off' }},
-    }});
-  }} else if (req.type === 'prompt') {{
-    let attempt = 1;
-    if (counterFile) {{
-      attempt = existsSync(counterFile) ? Number(readFileSync(counterFile, 'utf8').trim()) + 1 : 1;
-      writeFileSync(counterFile, String(attempt));
-    }}
-    if (promptsFile) appendFileSync(promptsFile, JSON.stringify({{ attempt, message: req.message }}) + '\n');
-    const summary = onPrompt(attempt, req);
-    emit({{ type: 'message_update', delta: JSON.stringify({{ candidate_commit: git(['rev-parse', 'HEAD']), summary }}) }});
-    emit({{ type: 'agent_settled' }});
-  }}
-}}
-"#
-        ),
-    )
-    .unwrap();
-    script
-}
-
-fn repair_worker_options(
-    script_path: &Path,
-    max_repair_attempts: u32,
-    final_check_reserve_secs: u64,
-    cancelled: Arc<AtomicBool>,
-) -> DelegateOptions {
-    DelegateOptions {
-        pi_program: Some("node".into()),
-        pi_args: vec![script_path.to_string_lossy().into_owned()],
-        providers_json: Some(
-            r#"[{"id":"fixture","base_url":"http://127.0.0.1:1/v1","api":"openai_compatible","models":["model"],"api_key_env":null}]"#
-                .into(),
-        ),
-        provider_keys: BTreeMap::new(),
-        cancelled,
-        max_repair_attempts,
-        final_check_reserve_secs,
-    }
+    assert!(store
+        .events_for_job(task_id)
+        .unwrap()
+        .iter()
+        .any(|e| e.event_kind == EventKind::Tombstoned));
 }
 
 #[test]
 fn repair_loop_recovers_after_two_private_failures_and_publishes_once() {
     let repo = Repository::new();
-    let worker_dir = TempDir::new("verity-repair-3rd-pass");
-    let counter_file = worker_dir.path().join("attempt.txt");
-    let prompts_file = worker_dir.path().join("prompts.jsonl");
-    let worker_script = write_fake_worker_script(
-        worker_dir.path(),
-        "repair-worker.mjs",
-        Some(&counter_file),
-        Some(&prompts_file),
+    let fx = RepairFixture::new(
+        "verity-repair-3rd-pass",
         r#"const nextValue = attempt === 1 ? 10 : attempt === 2 ? 20 : 2;
 if (attempt === 1) process.stderr.write('CANARY_STDERR_4KIB_MUST_NOT_LEAK\n');
 writeFileSync('src/value.mjs', `export const value = ${nextValue};\n`);
@@ -1747,28 +1781,16 @@ return `CANARY_PROSE_ATTEMPT_${attempt}`;"#,
     );
 
     let task_id = "repair-two-fail-third-pass";
-    let mut request = repo.request(task_id, "tested");
-    request.execution.timeout_secs = 30;
-    let opts = repair_worker_options(&worker_script, 4, 2, Arc::new(AtomicBool::new(false)));
-
-    let result = delegate_with_options(request, opts).unwrap();
+    let result = delegate_with_options(repair_request(&repo, task_id), fx.options(4, 2)).unwrap();
     assert_eq!(result.lifecycle, Lifecycle::Completed, "{result:?}");
     assert_eq!(result.checking, CheckingOutcome::Passed, "{result:?}");
     assert_eq!(result.checked_commit, result.candidate_commit);
-    assert_eq!(
-        fs::read_to_string(&counter_file).unwrap().trim(),
-        "3",
-        "expected exactly 3 attempts"
-    );
+    assert_eq!(fx.attempts(), 3, "expected exactly 3 attempts");
 
     // Verify repair prompt on attempt 2 received structured diagnostic ref without raw stderr or prose.
-    let prompts: Vec<serde_json::Value> = fs::read_to_string(&prompts_file)
-        .unwrap()
-        .lines()
-        .map(|l| serde_json::from_str(l).unwrap())
-        .collect();
+    let prompts = fx.prompts();
     assert_eq!(prompts.len(), 3);
-    let prompt2 = prompts[1]["message"].as_str().unwrap();
+    let prompt2 = &prompts[1];
     assert!(
         prompt2.contains("Controller repair diagnostic")
             && prompt2.contains(r#""retry_reason":"check_failure""#)
@@ -1781,25 +1803,21 @@ return `CANARY_PROSE_ATTEMPT_${attempt}`;"#,
 
     // Verify VerificationStore: single shared plan_digest, private failed attempts, single final consumer publication.
     let store = VerificationStore::open_for_repo(repo.path()).unwrap();
-    let plan = store.latest_plan(task_id).unwrap().expect("plan registered");
-    assert_eq!(plan.revision, 1);
+    assert_eq!(store.latest_plan(task_id).unwrap().expect("plan").revision, 1);
 
     for attempt in [1, 2] {
         let private_job = format!("{task_id}:repair:{attempt}");
-        let (binding, obj) = store
-            .resolve_slot(&private_job, 0)
-            .unwrap()
-            .expect("private attempt slot 0");
+        let (binding, obj) = resolve_slot(&store, &private_job, 0);
         assert_eq!(obj.kind, ObjectKind::Action);
         assert_eq!(binding.plan_revision, 1);
         assert_eq!(obj.payload["attempt"], attempt);
-        let (_, diag) = store
-            .resolve_slot(&private_job, 1)
-            .unwrap()
-            .expect("private diagnostic slot 1");
+        let (_, diag) = resolve_slot(&store, &private_job, 1);
         assert_eq!(diag.kind, ObjectKind::Counterexample);
-        let events = store.events_for_job(&private_job).unwrap();
-        assert!(events.iter().any(|e| e.event_kind == EventKind::Failed));
+        assert!(store
+            .events_for_job(&private_job)
+            .unwrap()
+            .iter()
+            .any(|e| e.event_kind == EventKind::Failed));
     }
     assert!(
         store
@@ -1809,30 +1827,31 @@ return `CANARY_PROSE_ATTEMPT_${attempt}`;"#,
         "passing attempt 3 must publish directly to consumer slot 0, not as a private failure"
     );
 
-    let (_, slot0) = store
-        .resolve_slot(task_id, 0)
-        .unwrap()
-        .expect("single consumer receipt at slot 0");
+    let (_, slot0) = resolve_slot(&store, task_id, 0);
     assert_eq!(slot0.kind, ObjectKind::Receipt);
     assert_eq!(slot0.payload["consumer_receipt"]["lifecycle"], "completed");
     assert_eq!(slot0.payload["consumer_receipt"]["checking"], "passed");
 
-    let consumer_events = store.events_for_job(task_id).unwrap();
-    let terminal_events: Vec<_> = consumer_events
-        .iter()
-        .filter(|e| e.detail["role"] == "terminal_receipt")
-        .collect();
-    assert_eq!(terminal_events.len(), 1, "{consumer_events:?}");
-    assert_eq!(terminal_events[0].event_kind, EventKind::Published);
-    assert_eq!(terminal_events[0].detail["repair_attempts"], 3);
+    let terminals = terminal_events(&store, task_id);
+    assert_eq!(terminals.len(), 1, "{terminals:?}");
+    assert_eq!(terminals[0].event_kind, EventKind::Published);
+    assert_eq!(terminals[0].detail["repair_attempts"], 3);
 }
 
 #[test]
 fn repair_loop_rejects_duplicate_failed_candidate_tree_immediately() {
     let repo = Repository::new();
-    let worker_dir = TempDir::new("verity-repair-dup-tree");
-    let counter_file = worker_dir.path().join("attempt.txt");
-    let check_runs_file = worker_dir.path().join("check-runs.txt");
+    let fx = RepairFixture::new(
+        "verity-repair-dup-tree",
+        r#"if (attempt === 1) {
+  writeFileSync('src/value.mjs', 'export const value = 99;\n');
+  commit(['src/value.mjs'], 'wrong-value');
+} else {
+  commit([], 'noop-retry', true);
+}
+return `attempt ${attempt}`;"#,
+    );
+    let check_runs_file = fx.path("check-runs.txt");
     repo.commit_files(
         &[(
             "tests/value.test.mjs",
@@ -1849,26 +1868,8 @@ fn repair_loop_rejects_duplicate_failed_candidate_tree_immediately() {
         "track candidate test executions",
     );
 
-    let worker_script = write_fake_worker_script(
-        worker_dir.path(),
-        "dup-worker.mjs",
-        Some(&counter_file),
-        None,
-        r#"if (attempt === 1) {
-  writeFileSync('src/value.mjs', 'export const value = 99;\n');
-  commit(['src/value.mjs'], 'wrong-value');
-} else {
-  commit([], 'noop-retry', true);
-}
-return `attempt ${attempt}`;"#,
-    );
-
     let task_id = "repair-dup-tree";
-    let mut request = repo.request(task_id, "tested");
-    request.execution.timeout_secs = 30;
-    let opts = repair_worker_options(&worker_script, 4, 1, Arc::new(AtomicBool::new(false)));
-
-    let result = delegate_with_options(request, opts).unwrap();
+    let result = delegate_with_options(repair_request(&repo, task_id), fx.options(4, 1)).unwrap();
     assert_eq!(result.lifecycle, Lifecycle::Failed, "{result:?}");
     assert_eq!(result.checking, CheckingOutcome::Failed, "{result:?}");
     assert_eq!(result.failure_kind, Some(FailureKind::ControllerRejected));
@@ -1878,8 +1879,8 @@ return `attempt ${attempt}`;"#,
         result.reason
     );
     assert_eq!(
-        fs::read_to_string(&counter_file).unwrap().trim(),
-        "2",
+        fx.attempts(),
+        2,
         "must stop immediately on duplicate candidate without running attempt 3"
     );
     let runs = fs::read_to_string(&check_runs_file).unwrap_or_default();
@@ -1890,25 +1891,24 @@ return `attempt ${attempt}`;"#,
     );
 
     let store = VerificationStore::open_for_repo(repo.path()).unwrap();
-    let (_, priv2) = store
-        .resolve_slot(&format!("{task_id}:repair:2"), 0)
-        .unwrap()
-        .expect("private duplicate rejection recorded");
+    let (_, priv2) = resolve_slot(&store, &format!("{task_id}:repair:2"), 0);
     assert_eq!(priv2.payload["stop_reason"], "duplicate_candidate");
-    let (_, slot0) = store
-        .resolve_slot(task_id, 0)
-        .unwrap()
-        .expect("terminal failed receipt");
+    let (_, slot0) = resolve_slot(&store, task_id, 0);
     assert_eq!(slot0.payload["consumer_receipt"]["lifecycle"], "failed");
 }
 
 #[test]
 fn repair_loop_catches_witness_regression_before_full_gate() {
     let repo = Repository::new();
-    let worker_dir = TempDir::new("verity-repair-witness-reg");
-    let counter_file = worker_dir.path().join("attempt.txt");
-    let prompts_file = worker_dir.path().join("prompts.jsonl");
-    let beta_runs_file = worker_dir.path().join("beta-runs.txt");
+    let fx = RepairFixture::new(
+        "verity-repair-witness-reg",
+        r#"const aVal = attempt === 1 ? 10 : attempt === 2 ? 20 : 1;
+writeFileSync('src/a.mjs', `export const a = ${aVal};\n`);
+writeFileSync('src/b.mjs', 'export const b = 1;\n');
+commit(['src/a.mjs', 'src/b.mjs'], `attempt-${attempt}`);
+return `attempt ${attempt}`;"#,
+    );
+    let beta_runs_file = fx.path("beta-runs.txt");
 
     repo.commit_files(
         &[
@@ -1937,48 +1937,20 @@ fn repair_loop_catches_witness_regression_before_full_gate() {
         "two-check witness regression fixture",
     );
 
-    let worker_script = write_fake_worker_script(
-        worker_dir.path(),
-        "witness-worker.mjs",
-        Some(&counter_file),
-        Some(&prompts_file),
-        r#"const aVal = attempt === 1 ? 10 : attempt === 2 ? 20 : 1;
-writeFileSync('src/a.mjs', `export const a = ${aVal};\n`);
-writeFileSync('src/b.mjs', 'export const b = 1;\n');
-commit(['src/a.mjs', 'src/b.mjs'], `attempt-${attempt}`);
-return `attempt ${attempt}`;"#,
-    );
-
     let task_id = "repair-witness-regression";
-    let mut request = repo.request(task_id, "tested");
-    request.execution.timeout_secs = 30;
+    let mut request = repair_request(&repo, task_id);
     request.mode = DelegationMode::Tested {
         base_ref: "HEAD".into(),
         write_scope: vec!["src".into()],
         forbidden: vec![],
         acceptance: "alpha and beta pass".into(),
         checks: vec![
-            test_check(
-                "alpha",
-                Language::JavaScript,
-                TestAdapter::Node,
-                ".",
-                &["tests/alpha.test.mjs"],
-                &[],
-            ),
-            test_check(
-                "beta",
-                Language::JavaScript,
-                TestAdapter::Node,
-                ".",
-                &["tests/beta.test.mjs"],
-                &[],
-            ),
+            test_check("alpha", Language::JavaScript, TestAdapter::Node, ".", &["tests/alpha.test.mjs"], &[]),
+            test_check("beta", Language::JavaScript, TestAdapter::Node, ".", &["tests/beta.test.mjs"], &[]),
         ],
     };
-    let opts = repair_worker_options(&worker_script, 4, 2, Arc::new(AtomicBool::new(false)));
 
-    let result = delegate_with_options(request, opts).unwrap();
+    let result = delegate_with_options(request, fx.options(4, 2)).unwrap();
     assert_eq!(result.lifecycle, Lifecycle::Completed, "{result:?}");
     assert_eq!(result.checking, CheckingOutcome::Passed, "{result:?}");
     assert_eq!(result.checks.len(), 2);
@@ -1991,34 +1963,32 @@ return `attempt ${attempt}`;"#,
         "beta must be skipped on attempt 2 when witness alpha regresses: {beta_runs:?}"
     );
 
-    let prompts: Vec<serde_json::Value> = fs::read_to_string(&prompts_file)
-        .unwrap()
-        .lines()
-        .map(|l| serde_json::from_str(l).unwrap())
-        .collect();
+    let prompts = fx.prompts();
     assert_eq!(prompts.len(), 3);
-    let prompt3 = prompts[2]["message"].as_str().unwrap();
     assert!(
-        prompt3.contains(r#""retry_reason":"witness_regression""#)
-            && prompt3.contains(r#""witness_check_ids":["alpha"]"#)
-            && prompt3.contains(r#""ref":1"#),
-        "expected witness_regression diagnostic on attempt 3: {prompt3}"
+        prompts[2].contains(r#""retry_reason":"witness_regression""#)
+            && prompts[2].contains(r#""witness_check_ids":["alpha"]"#)
+            && prompts[2].contains(r#""ref":1"#),
+        "expected witness_regression diagnostic on attempt 3: {}",
+        prompts[2]
     );
 
     let store = VerificationStore::open_for_repo(repo.path()).unwrap();
-    let (_, priv2) = store
-        .resolve_slot(&format!("{task_id}:repair:2"), 0)
-        .unwrap()
-        .expect("private attempt 2 recorded");
+    let (_, priv2) = resolve_slot(&store, &format!("{task_id}:repair:2"), 0);
     assert_eq!(priv2.payload["retry_reason"], "witness_regression");
 }
 
 #[test]
 fn repair_loop_cancellation_stops_cleanly_before_publication() {
     let repo = Repository::new();
-    let worker_dir = TempDir::new("verity-repair-cancel");
-    let counter_file = worker_dir.path().join("attempt.txt");
-    let ready_file = worker_dir.path().join("witness-replay-ready");
+    let fx = RepairFixture::new(
+        "verity-repair-cancel",
+        r#"const nextValue = attempt === 1 ? 10 : 2;
+writeFileSync('src/value.mjs', `export const value = ${nextValue};\n`);
+commit(['src/value.mjs'], `attempt-${attempt}`);
+return `attempt ${attempt}`;"#,
+    );
+    let ready_file = fx.path("witness-replay-ready");
 
     repo.commit_files(
         &[(
@@ -2039,22 +2009,10 @@ fn repair_loop_cancellation_stops_cleanly_before_publication() {
         "block witness replay on attempt 2",
     );
 
-    let worker_script = write_fake_worker_script(
-        worker_dir.path(),
-        "cancel-worker.mjs",
-        Some(&counter_file),
-        None,
-        r#"const nextValue = attempt === 1 ? 10 : 2;
-writeFileSync('src/value.mjs', `export const value = ${nextValue};\n`);
-commit(['src/value.mjs'], `attempt-${attempt}`);
-return `attempt ${attempt}`;"#,
-    );
-
     let task_id = "repair-cancel-before-pub";
-    let mut request = repo.request(task_id, "tested");
-    request.execution.timeout_secs = 30;
+    let request = repair_request(&repo, task_id);
     let cancelled = Arc::new(AtomicBool::new(false));
-    let opts = repair_worker_options(&worker_script, 3, 1, cancelled.clone());
+    let opts = fx.options_with_cancel(3, 1, cancelled.clone());
 
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -2073,13 +2031,7 @@ return `attempt ${attempt}`;"#,
         store.resolve_slot(task_id, 0).unwrap().is_none(),
         "consumer slot 0 must remain unpublished during private repair"
     );
-    assert!(
-        store
-            .resolve_slot(&format!("{task_id}:repair:1"), 0)
-            .unwrap()
-            .is_some(),
-        "private attempt 1 should be recorded in SQLite"
-    );
+    let _ = resolve_slot(&store, &format!("{task_id}:repair:1"), 0);
 
     cancelled.store(true, Ordering::Relaxed);
     let result = rx
@@ -2089,25 +2041,16 @@ return `attempt ${attempt}`;"#,
     assert_eq!(result.lifecycle, Lifecycle::Cancelled, "{result:?}");
     assert_eq!(result.checking, CheckingOutcome::Failed, "{result:?}");
 
-    let (_, slot0) = store
-        .resolve_slot(task_id, 0)
-        .unwrap()
-        .expect("cancelled terminal receipt");
+    let (_, slot0) = resolve_slot(&store, task_id, 0);
     assert_eq!(slot0.payload["consumer_receipt"]["lifecycle"], "cancelled");
     assert_ne!(slot0.payload["consumer_receipt"]["checking"], "passed");
 
-    let events = store.events_for_job(task_id).unwrap();
-    let terminal_events: Vec<_> = events
-        .iter()
-        .filter(|e| e.detail["role"] == "terminal_receipt")
-        .collect();
-    assert_eq!(terminal_events.len(), 1, "{events:?}");
-    assert_eq!(terminal_events[0].event_kind, EventKind::Cancelled);
+    let terminals = terminal_events(&store, task_id);
+    assert_eq!(terminals.len(), 1, "{terminals:?}");
+    assert_eq!(terminals[0].event_kind, EventKind::Cancelled);
     assert!(
-        !terminal_events
-            .iter()
-            .any(|e| e.event_kind == EventKind::Published),
-        "no passing receipt may be published after cancellation: {events:?}"
+        !terminals.iter().any(|e| e.event_kind == EventKind::Published),
+        "no passing receipt may be published after cancellation: {terminals:?}"
     );
 }
 
@@ -2172,45 +2115,49 @@ fn dag_resolver_enforces_acyclic_deps_early_cutoff_and_integration_rechecks() {
         g
     };
 
-    // Run 1: demand-driven resolution executes core -> adapter -> e2e and skips unrelated.
-    let mut ran = Vec::new();
-    let r1 = {
-        let mut resolver = DagResolver::new(&mut store, "dag-e2e").unwrap();
-        resolver
-            .resolve(&build_graph("core-v1"), &["e2e"], |node, deps| {
+    let run_dag = |store: &mut VerificationStore,
+                   src_core: &str,
+                   core_val: serde_json::Value,
+                   allow_adapter: bool| {
+        let mut ran = Vec::new();
+        let mut resolver = DagResolver::new(store, "dag-e2e").unwrap();
+        let res = resolver
+            .resolve(&build_graph(src_core), &["e2e"], |node, deps| {
                 ran.push(node.id.clone());
                 match node.id.as_str() {
-                    "core" => Ok(serde_json::json!({"schema": 1, "exports": ["alpha"]})),
-                    "adapter" => Ok(serde_json::json!({"bound": deps["core"].value["exports"]})),
-                    "e2e" => Ok(serde_json::json!({"ok": true, "adapter": deps["adapter"].value})),
-                    other => panic!("unexpected node executed: {other}"),
-                }
-            })
-            .unwrap()
-    };
-    assert_eq!(ran, vec!["core", "adapter", "e2e"]);
-    assert!(!r1.nodes.contains_key("unrelated"));
-    assert_eq!(r1.nodes["adapter"].status, ResolutionStatus::Executed);
-    assert_eq!(r1.nodes["e2e"].status, ResolutionStatus::Executed);
-
-    // Run 2: core source refactors but produces identical whole-output ValueDigest.
-    // adapter (Unit) hits EarlyCutoff without executing; e2e (Integration) MUST recheck.
-    ran.clear();
-    let r2 = {
-        let mut resolver = DagResolver::new(&mut store, "dag-e2e").unwrap();
-        resolver
-            .resolve(&build_graph("core-v2-refactor"), &["e2e"], |node, deps| {
-                ran.push(node.id.clone());
-                match node.id.as_str() {
-                    "core" => Ok(serde_json::json!({"exports": ["alpha"], "schema": 1})),
+                    "core" => Ok(core_val.clone()),
+                    "adapter" if allow_adapter => {
+                        Ok(serde_json::json!({"bound": deps["core"].value["exports"]}))
+                    }
                     "adapter" => panic!("unit node adapter should be skipped via early cutoff"),
                     "e2e" => Ok(serde_json::json!({"ok": true, "adapter": deps["adapter"].value})),
                     other => panic!("unexpected node executed: {other}"),
                 }
             })
-            .unwrap()
+            .unwrap();
+        (ran, res)
     };
-    assert_eq!(ran, vec!["core", "e2e"]);
+
+    // Run 1: demand-driven resolution executes core -> adapter -> e2e and skips unrelated.
+    let (ran1, r1) = run_dag(
+        &mut store,
+        "core-v1",
+        serde_json::json!({"schema": 1, "exports": ["alpha"]}),
+        true,
+    );
+    assert_eq!(ran1, vec!["core", "adapter", "e2e"]);
+    assert!(!r1.nodes.contains_key("unrelated"));
+    assert_eq!(r1.nodes["adapter"].status, ResolutionStatus::Executed);
+    assert_eq!(r1.nodes["e2e"].status, ResolutionStatus::Executed);
+
+    // Run 2: core refactors with identical ValueDigest -> adapter hits EarlyCutoff; e2e MUST recheck.
+    let (ran2, r2) = run_dag(
+        &mut store,
+        "core-v2-refactor",
+        serde_json::json!({"exports": ["alpha"], "schema": 1}),
+        false,
+    );
+    assert_eq!(ran2, vec!["core", "e2e"]);
     assert_eq!(r2.nodes["core"].status, ResolutionStatus::Executed);
     assert_eq!(r2.nodes["adapter"].status, ResolutionStatus::EarlyCutoff);
     assert_eq!(r2.nodes["e2e"].status, ResolutionStatus::Executed);
@@ -2218,22 +2165,13 @@ fn dag_resolver_enforces_acyclic_deps_early_cutoff_and_integration_rechecks() {
     assert_ne!(r2.nodes["e2e"].action_digest, r1.nodes["e2e"].action_digest);
 
     // Run 3: core changes its whole-output ValueDigest -> both adapter and e2e re-execute.
-    ran.clear();
-    let r3 = {
-        let mut resolver = DagResolver::new(&mut store, "dag-e2e").unwrap();
-        resolver
-            .resolve(&build_graph("core-v3-api-change"), &["e2e"], |node, deps| {
-                ran.push(node.id.clone());
-                match node.id.as_str() {
-                    "core" => Ok(serde_json::json!({"schema": 2, "exports": ["alpha", "beta"]})),
-                    "adapter" => Ok(serde_json::json!({"bound": deps["core"].value["exports"]})),
-                    "e2e" => Ok(serde_json::json!({"ok": true, "adapter": deps["adapter"].value})),
-                    other => panic!("unexpected node executed: {other}"),
-                }
-            })
-            .unwrap()
-    };
-    assert_eq!(ran, vec!["core", "adapter", "e2e"]);
+    let (ran3, r3) = run_dag(
+        &mut store,
+        "core-v3-api-change",
+        serde_json::json!({"schema": 2, "exports": ["alpha", "beta"]}),
+        true,
+    );
+    assert_eq!(ran3, vec!["core", "adapter", "e2e"]);
     assert_eq!(r3.nodes["adapter"].status, ResolutionStatus::Executed);
     assert_ne!(r3.nodes["adapter"].value_digest, r1.nodes["adapter"].value_digest);
 
@@ -2241,9 +2179,9 @@ fn dag_resolver_enforces_acyclic_deps_early_cutoff_and_integration_rechecks() {
     let e2e_parents = store
         .parents_of(r3.nodes["e2e"].derivation_digest.as_spec_digest())
         .unwrap();
-    assert!(e2e_parents.iter().any(|e| e.edge_kind == EdgeKind::DependsOnImpl));
-    assert!(e2e_parents.iter().any(|e| e.edge_kind == EdgeKind::DependsOnValue));
-    assert!(e2e_parents.iter().any(|e| e.edge_kind == EdgeKind::DerivesFrom));
+    for kind in [EdgeKind::DependsOnImpl, EdgeKind::DependsOnValue, EdgeKind::DerivesFrom] {
+        assert!(e2e_parents.iter().any(|e| e.edge_kind == kind), "missing {kind:?}");
+    }
 }
 
 #[test]
@@ -2273,27 +2211,29 @@ fn relative_correctness_checks_git_delta_region_and_emits_differential_counterex
         enforce_diff_within_delta: true,
     };
 
-    let passing_cases = vec![
-        RelativeCase {
-            case_id: "value-updated".into(),
-            target: "tests/value.test.mjs".into(),
-            path: Some(RelPath::parse("src/value.mjs").unwrap()),
-            base_output: serde_json::json!({"value": 1}),
-            candidate_output: serde_json::json!({"value": 2}),
-        },
-        RelativeCase {
-            case_id: "config-preserved".into(),
-            target: "tests/config.test.mjs".into(),
-            path: Some(RelPath::parse("src/config.rs").unwrap()),
-            base_output: serde_json::json!({"ok": true}),
-            candidate_output: serde_json::json!({"ok": true}),
-        },
-    ];
+    let make_cases = |val: i64, ok: bool| {
+        vec![
+            RelativeCase {
+                case_id: "value-updated".into(),
+                target: "tests/value.test.mjs".into(),
+                path: Some(RelPath::parse("src/value.mjs").unwrap()),
+                base_output: serde_json::json!({"value": 1}),
+                candidate_output: serde_json::json!({"value": val}),
+            },
+            RelativeCase {
+                case_id: "config-preserved".into(),
+                target: "tests/config.test.mjs".into(),
+                path: Some(RelPath::parse("src/config.rs").unwrap()),
+                base_output: serde_json::json!({"ok": true}),
+                candidate_output: serde_json::json!({"ok": ok}),
+            },
+        ]
+    };
 
     let report = evaluate_relative_correctness(
         Some(repo.path()),
         &spec,
-        &passing_cases,
+        &make_cases(2, true),
         |case| case.candidate_output["value"] == serde_json::json!(2),
     )
     .unwrap();
@@ -2304,26 +2244,10 @@ fn relative_correctness_checks_git_delta_region_and_emits_differential_counterex
     assert!(report.counterexamples.is_empty());
 
     // Regression outside Delta(x) and violation of Q inside Delta(x) both emit DifferentialExample.
-    let regressed_cases = vec![
-        RelativeCase {
-            case_id: "value-updated".into(),
-            target: "tests/value.test.mjs".into(),
-            path: Some(RelPath::parse("src/value.mjs").unwrap()),
-            base_output: serde_json::json!({"value": 1}),
-            candidate_output: serde_json::json!({"value": 99}),
-        },
-        RelativeCase {
-            case_id: "config-preserved".into(),
-            target: "tests/config.test.mjs".into(),
-            path: Some(RelPath::parse("src/config.rs").unwrap()),
-            base_output: serde_json::json!({"ok": true}),
-            candidate_output: serde_json::json!({"ok": false}),
-        },
-    ];
     let failed = evaluate_relative_correctness(
         Some(repo.path()),
         &spec,
-        &regressed_cases,
+        &make_cases(99, false),
         |case| case.candidate_output["value"] == serde_json::json!(2),
     )
     .unwrap();
@@ -2341,10 +2265,7 @@ fn relative_correctness_checks_git_delta_region_and_emits_differential_counterex
         .unwrap();
     let parents = store.parents_of(receipt.primary_digest).unwrap();
     assert_eq!(
-        parents
-            .iter()
-            .filter(|e| e.edge_kind == EdgeKind::Evidence)
-            .count(),
+        parents.iter().filter(|e| e.edge_kind == EdgeKind::Evidence).count(),
         2
     );
 
