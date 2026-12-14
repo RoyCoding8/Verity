@@ -1505,47 +1505,15 @@ fn returns_expected_answer() {{
 
     // Inline worker fixture that introduces a wrong-body mutation (negative control).
     let worker_dir = TempDir::new("verity-cargo-worker");
-    let worker_script = worker_dir.path().join("mutate-worker.mjs");
-    fs::write(
-        &worker_script,
-        r#"import { createInterface } from 'node:readline';
-import { writeFileSync } from 'node:fs';
-import { spawnSync } from 'node:child_process';
-
-const emit = value => process.stdout.write(JSON.stringify(value) + '\n');
-const git = args => {
-  const res = spawnSync('git', args, { cwd: process.cwd(), encoding: 'utf8' });
-  if (res.status !== 0) throw new Error(res.stderr);
-  return res.stdout.trim();
-};
-
-for await (const line of createInterface({ input: process.stdin })) {
-  const req = JSON.parse(line);
-  if (req.type === 'set_model' || req.type === 'set_thinking_level') {
-    emit({ type: 'response', id: req.id, command: req.type, success: true });
-  } else if (req.type === 'get_state') {
-    emit({
-      type: 'response',
-      id: req.id,
-      command: req.type,
-      success: true,
-      data: { model: { provider: 'fixture', id: 'model' }, thinkingLevel: 'off' },
-    });
-  } else if (req.type === 'prompt') {
-    writeFileSync('src/lib.rs', 'pub fn answer() -> i32 { 0 }\n');
-    git(['add', 'src/lib.rs']);
-    git(['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-m', 'wrong body']);
-    const candidate = git(['rev-parse', 'HEAD']);
-    emit({
-      type: 'message_update',
-      delta: JSON.stringify({ candidate_commit: candidate, summary: 'mutated answer to 0' }),
-    });
-    emit({ type: 'agent_settled' });
-  }
-}
-"#,
-    )
-    .unwrap();
+    let worker_script = write_fake_worker_script(
+        worker_dir.path(),
+        "mutate-worker.mjs",
+        None,
+        None,
+        r#"writeFileSync('src/lib.rs', 'pub fn answer() -> i32 { 0 }\n');
+commit(['src/lib.rs'], 'wrong body');
+return 'mutated answer to 0';"#,
+    );
 
     let task_id = "cargo-iso-neg-control";
     let request = DelegationRequest {
@@ -1576,17 +1544,7 @@ for await (const line of createInterface({ input: process.stdin })) {
         },
     };
 
-    let opts = DelegateOptions {
-        pi_program: Some("node".into()),
-        pi_args: vec![worker_script.to_string_lossy().into_owned()],
-        providers_json: Some(
-            r#"[{"id":"fixture","base_url":"http://127.0.0.1:1/v1","api":"openai_compatible","models":["model"],"api_key_env":null}]"#
-                .into(),
-        ),
-        provider_keys: BTreeMap::new(),
-        cancelled: Arc::new(AtomicBool::new(false)),
-        ..DelegateOptions::default()
-    };
+    let opts = repair_worker_options(&worker_script, 1, 0, Arc::new(AtomicBool::new(false)));
 
     let result = delegate_with_options(request, opts).unwrap();
     assert_eq!(result.lifecycle, Lifecycle::Failed, "{result:?}");
@@ -1686,6 +1644,70 @@ for await (const line of createInterface({ input: process.stdin })) {
 }
 
 
+fn write_fake_worker_script(
+    dir: &Path,
+    name: &str,
+    counter_file: Option<&Path>,
+    prompts_file: Option<&Path>,
+    on_prompt_body: &str,
+) -> std::path::PathBuf {
+    let script = dir.join(name);
+    let counter = serde_json::to_string(&counter_file).unwrap();
+    let prompts = serde_json::to_string(&prompts_file).unwrap();
+    fs::write(
+        &script,
+        format!(
+            r#"import {{ createInterface }} from 'node:readline';
+import {{ appendFileSync, existsSync, readFileSync, writeFileSync }} from 'node:fs';
+import {{ spawnSync }} from 'node:child_process';
+
+const counterFile = {counter};
+const promptsFile = {prompts};
+const emit = value => process.stdout.write(JSON.stringify(value) + '\n');
+const git = args => {{
+  const res = spawnSync('git', args, {{ cwd: process.cwd(), encoding: 'utf8' }});
+  if (res.status !== 0) throw new Error(res.stderr);
+  return res.stdout.trim();
+}};
+const commit = (files, msg, allowEmpty = false) => {{
+  if (files.length) git(['add', ...files]);
+  const args = ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit'];
+  if (allowEmpty) args.push('--allow-empty');
+  args.push('-m', msg);
+  git(args);
+}};
+const onPrompt = (attempt, req) => {{
+{on_prompt_body}
+}};
+
+for await (const line of createInterface({{ input: process.stdin }})) {{
+  const req = JSON.parse(line);
+  if (req.type === 'set_model' || req.type === 'set_thinking_level') {{
+    emit({{ type: 'response', id: req.id, command: req.type, success: true }});
+  }} else if (req.type === 'get_state') {{
+    emit({{
+      type: 'response', id: req.id, command: req.type, success: true,
+      data: {{ model: {{ provider: 'fixture', id: 'model' }}, thinkingLevel: 'off' }},
+    }});
+  }} else if (req.type === 'prompt') {{
+    let attempt = 1;
+    if (counterFile) {{
+      attempt = existsSync(counterFile) ? Number(readFileSync(counterFile, 'utf8').trim()) + 1 : 1;
+      writeFileSync(counterFile, String(attempt));
+    }}
+    if (promptsFile) appendFileSync(promptsFile, JSON.stringify({{ attempt, message: req.message }}) + '\n');
+    const summary = onPrompt(attempt, req);
+    emit({{ type: 'message_update', delta: JSON.stringify({{ candidate_commit: git(['rev-parse', 'HEAD']), summary }}) }});
+    emit({{ type: 'agent_settled' }});
+  }}
+}}
+"#
+        ),
+    )
+    .unwrap();
+    script
+}
+
 fn repair_worker_options(
     script_path: &Path,
     max_repair_attempts: u32,
@@ -1712,60 +1734,17 @@ fn repair_loop_recovers_after_two_private_failures_and_publishes_once() {
     let worker_dir = TempDir::new("verity-repair-3rd-pass");
     let counter_file = worker_dir.path().join("attempt.txt");
     let prompts_file = worker_dir.path().join("prompts.jsonl");
-    let worker_script = worker_dir.path().join("repair-worker.mjs");
-    fs::write(
-        &worker_script,
-        format!(
-            r#"import {{ createInterface }} from 'node:readline';
-import {{ appendFileSync, existsSync, readFileSync, writeFileSync }} from 'node:fs';
-import {{ spawnSync }} from 'node:child_process';
-
-const counterFile = {counter};
-const promptsFile = {prompts};
-const emit = value => process.stdout.write(JSON.stringify(value) + '\n');
-const git = args => {{
-  const res = spawnSync('git', args, {{ cwd: process.cwd(), encoding: 'utf8' }});
-  if (res.status !== 0) throw new Error(res.stderr);
-  return res.stdout.trim();
-}};
-
-for await (const line of createInterface({{ input: process.stdin }})) {{
-  const req = JSON.parse(line);
-  if (req.type === 'set_model' || req.type === 'set_thinking_level') {{
-    emit({{ type: 'response', id: req.id, command: req.type, success: true }});
-  }} else if (req.type === 'get_state') {{
-    emit({{
-      type: 'response',
-      id: req.id,
-      command: req.type,
-      success: true,
-      data: {{ model: {{ provider: 'fixture', id: 'model' }}, thinkingLevel: 'off' }},
-    }});
-  }} else if (req.type === 'prompt') {{
-    const attempt = existsSync(counterFile) ? Number(readFileSync(counterFile, 'utf8').trim()) + 1 : 1;
-    writeFileSync(counterFile, String(attempt));
-    appendFileSync(promptsFile, JSON.stringify({{ attempt, message: req.message }}) + '\n');
-    const nextValue = attempt === 1 ? 10 : attempt === 2 ? 20 : 2;
-    if (attempt === 1) {{
-      process.stderr.write('CANARY_STDERR_4KIB_MUST_NOT_LEAK\n');
-    }}
-    writeFileSync('src/value.mjs', `export const value = ${{nextValue}};\n`);
-    git(['add', 'src/value.mjs']);
-    git(['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-m', `attempt-${{attempt}}`]);
-    const candidate = git(['rev-parse', 'HEAD']);
-    emit({{
-      type: 'message_update',
-      delta: JSON.stringify({{ candidate_commit: candidate, summary: `CANARY_PROSE_ATTEMPT_${{attempt}}` }}),
-    }});
-    emit({{ type: 'agent_settled' }});
-  }}
-}}
-"#,
-            counter = serde_json::to_string(&counter_file).unwrap(),
-            prompts = serde_json::to_string(&prompts_file).unwrap(),
-        ),
-    )
-    .unwrap();
+    let worker_script = write_fake_worker_script(
+        worker_dir.path(),
+        "repair-worker.mjs",
+        Some(&counter_file),
+        Some(&prompts_file),
+        r#"const nextValue = attempt === 1 ? 10 : attempt === 2 ? 20 : 2;
+if (attempt === 1) process.stderr.write('CANARY_STDERR_4KIB_MUST_NOT_LEAK\n');
+writeFileSync('src/value.mjs', `export const value = ${nextValue};\n`);
+commit(['src/value.mjs'], `attempt-${attempt}`);
+return `CANARY_PROSE_ATTEMPT_${attempt}`;"#,
+    );
 
     let task_id = "repair-two-fail-third-pass";
     let mut request = repo.request(task_id, "tested");
@@ -1870,58 +1849,19 @@ fn repair_loop_rejects_duplicate_failed_candidate_tree_immediately() {
         "track candidate test executions",
     );
 
-    let worker_script = worker_dir.path().join("dup-worker.mjs");
-    fs::write(
-        &worker_script,
-        format!(
-            r#"import {{ createInterface }} from 'node:readline';
-import {{ existsSync, readFileSync, writeFileSync }} from 'node:fs';
-import {{ spawnSync }} from 'node:child_process';
-
-const counterFile = {counter};
-const emit = value => process.stdout.write(JSON.stringify(value) + '\n');
-const git = args => {{
-  const res = spawnSync('git', args, {{ cwd: process.cwd(), encoding: 'utf8' }});
-  if (res.status !== 0) throw new Error(res.stderr);
-  return res.stdout.trim();
-}};
-
-for await (const line of createInterface({{ input: process.stdin }})) {{
-  const req = JSON.parse(line);
-  if (req.type === 'set_model' || req.type === 'set_thinking_level') {{
-    emit({{ type: 'response', id: req.id, command: req.type, success: true }});
-  }} else if (req.type === 'get_state') {{
-    emit({{
-      type: 'response',
-      id: req.id,
-      command: req.type,
-      success: true,
-      data: {{ model: {{ provider: 'fixture', id: 'model' }}, thinkingLevel: 'off' }},
-    }});
-  }} else if (req.type === 'prompt') {{
-    const attempt = existsSync(counterFile) ? Number(readFileSync(counterFile, 'utf8').trim()) + 1 : 1;
-    writeFileSync(counterFile, String(attempt));
-    if (attempt === 1) {{
-      writeFileSync('src/value.mjs', 'export const value = 99;\n');
-      git(['add', 'src/value.mjs']);
-      git(['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-m', 'wrong-value']);
-    }} else {{
-      // New commit SHA with identical Git tree OID (no-op retry).
-      git(['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '--allow-empty', '-m', 'noop-retry']);
-    }}
-    const candidate = git(['rev-parse', 'HEAD']);
-    emit({{
-      type: 'message_update',
-      delta: JSON.stringify({{ candidate_commit: candidate, summary: `attempt ${{attempt}}` }}),
-    }});
-    emit({{ type: 'agent_settled' }});
-  }}
-}}
-"#,
-            counter = serde_json::to_string(&counter_file).unwrap(),
-        ),
-    )
-    .unwrap();
+    let worker_script = write_fake_worker_script(
+        worker_dir.path(),
+        "dup-worker.mjs",
+        Some(&counter_file),
+        None,
+        r#"if (attempt === 1) {
+  writeFileSync('src/value.mjs', 'export const value = 99;\n');
+  commit(['src/value.mjs'], 'wrong-value');
+} else {
+  commit([], 'noop-retry', true);
+}
+return `attempt ${attempt}`;"#,
+    );
 
     let task_id = "repair-dup-tree";
     let mut request = repo.request(task_id, "tested");
@@ -1997,59 +1937,17 @@ fn repair_loop_catches_witness_regression_before_full_gate() {
         "two-check witness regression fixture",
     );
 
-    let worker_script = worker_dir.path().join("witness-worker.mjs");
-    fs::write(
-        &worker_script,
-        format!(
-            r#"import {{ createInterface }} from 'node:readline';
-import {{ appendFileSync, existsSync, readFileSync, writeFileSync }} from 'node:fs';
-import {{ spawnSync }} from 'node:child_process';
-
-const counterFile = {counter};
-const promptsFile = {prompts};
-const emit = value => process.stdout.write(JSON.stringify(value) + '\n');
-const git = args => {{
-  const res = spawnSync('git', args, {{ cwd: process.cwd(), encoding: 'utf8' }});
-  if (res.status !== 0) throw new Error(res.stderr);
-  return res.stdout.trim();
-}};
-
-for await (const line of createInterface({{ input: process.stdin }})) {{
-  const req = JSON.parse(line);
-  if (req.type === 'set_model' || req.type === 'set_thinking_level') {{
-    emit({{ type: 'response', id: req.id, command: req.type, success: true }});
-  }} else if (req.type === 'get_state') {{
-    emit({{
-      type: 'response',
-      id: req.id,
-      command: req.type,
-      success: true,
-      data: {{ model: {{ provider: 'fixture', id: 'model' }}, thinkingLevel: 'off' }},
-    }});
-  }} else if (req.type === 'prompt') {{
-    const attempt = existsSync(counterFile) ? Number(readFileSync(counterFile, 'utf8').trim()) + 1 : 1;
-    writeFileSync(counterFile, String(attempt));
-    appendFileSync(promptsFile, JSON.stringify({{ attempt, message: req.message }}) + '\n');
-    const aVal = attempt === 1 ? 10 : attempt === 2 ? 20 : 1;
-    const bVal = 1;
-    writeFileSync('src/a.mjs', `export const a = ${{aVal}};\n`);
-    writeFileSync('src/b.mjs', `export const b = ${{bVal}};\n`);
-    git(['add', 'src/a.mjs', 'src/b.mjs']);
-    git(['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-m', `attempt-${{attempt}}`]);
-    const candidate = git(['rev-parse', 'HEAD']);
-    emit({{
-      type: 'message_update',
-      delta: JSON.stringify({{ candidate_commit: candidate, summary: `attempt ${{attempt}}` }}),
-    }});
-    emit({{ type: 'agent_settled' }});
-  }}
-}}
-"#,
-            counter = serde_json::to_string(&counter_file).unwrap(),
-            prompts = serde_json::to_string(&prompts_file).unwrap(),
-        ),
-    )
-    .unwrap();
+    let worker_script = write_fake_worker_script(
+        worker_dir.path(),
+        "witness-worker.mjs",
+        Some(&counter_file),
+        Some(&prompts_file),
+        r#"const aVal = attempt === 1 ? 10 : attempt === 2 ? 20 : 1;
+writeFileSync('src/a.mjs', `export const a = ${aVal};\n`);
+writeFileSync('src/b.mjs', 'export const b = 1;\n');
+commit(['src/a.mjs', 'src/b.mjs'], `attempt-${attempt}`);
+return `attempt ${attempt}`;"#,
+    );
 
     let task_id = "repair-witness-regression";
     let mut request = repo.request(task_id, "tested");
@@ -2141,54 +2039,16 @@ fn repair_loop_cancellation_stops_cleanly_before_publication() {
         "block witness replay on attempt 2",
     );
 
-    let worker_script = worker_dir.path().join("cancel-worker.mjs");
-    fs::write(
-        &worker_script,
-        format!(
-            r#"import {{ createInterface }} from 'node:readline';
-import {{ existsSync, readFileSync, writeFileSync }} from 'node:fs';
-import {{ spawnSync }} from 'node:child_process';
-
-const counterFile = {counter};
-const emit = value => process.stdout.write(JSON.stringify(value) + '\n');
-const git = args => {{
-  const res = spawnSync('git', args, {{ cwd: process.cwd(), encoding: 'utf8' }});
-  if (res.status !== 0) throw new Error(res.stderr);
-  return res.stdout.trim();
-}};
-
-for await (const line of createInterface({{ input: process.stdin }})) {{
-  const req = JSON.parse(line);
-  if (req.type === 'set_model' || req.type === 'set_thinking_level') {{
-    emit({{ type: 'response', id: req.id, command: req.type, success: true }});
-  }} else if (req.type === 'get_state') {{
-    emit({{
-      type: 'response',
-      id: req.id,
-      command: req.type,
-      success: true,
-      data: {{ model: {{ provider: 'fixture', id: 'model' }}, thinkingLevel: 'off' }},
-    }});
-  }} else if (req.type === 'prompt') {{
-    const attempt = existsSync(counterFile) ? Number(readFileSync(counterFile, 'utf8').trim()) + 1 : 1;
-    writeFileSync(counterFile, String(attempt));
-    const nextValue = attempt === 1 ? 10 : 2;
-    writeFileSync('src/value.mjs', `export const value = ${{nextValue}};\n`);
-    git(['add', 'src/value.mjs']);
-    git(['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-m', `attempt-${{attempt}}`]);
-    const candidate = git(['rev-parse', 'HEAD']);
-    emit({{
-      type: 'message_update',
-      delta: JSON.stringify({{ candidate_commit: candidate, summary: `attempt ${{attempt}}` }}),
-    }});
-    emit({{ type: 'agent_settled' }});
-  }}
-}}
-"#,
-            counter = serde_json::to_string(&counter_file).unwrap(),
-        ),
-    )
-    .unwrap();
+    let worker_script = write_fake_worker_script(
+        worker_dir.path(),
+        "cancel-worker.mjs",
+        Some(&counter_file),
+        None,
+        r#"const nextValue = attempt === 1 ? 10 : 2;
+writeFileSync('src/value.mjs', `export const value = ${nextValue};\n`);
+commit(['src/value.mjs'], `attempt-${attempt}`);
+return `attempt ${attempt}`;"#,
+    );
 
     let task_id = "repair-cancel-before-pub";
     let mut request = repo.request(task_id, "tested");
@@ -2260,94 +2120,55 @@ fn dag_resolver_enforces_acyclic_deps_early_cutoff_and_integration_rechecks() {
     let mut store = VerificationStore::open_for_repo(repo.path()).unwrap();
 
     // Fail closed on cycles and missing dependencies before executing any node.
+    let unit = |id: &str, src: &str, deps: &[&str]| {
+        DagNode::unit(
+            id,
+            SpecDigest::of_spec(&format!("rule-{id}")),
+            SpecDigest::of_spec("env-v1"),
+            SpecDigest::of_spec(src),
+            deps.iter().map(|d| (*d).into()).collect(),
+        )
+    };
     let mut cyclic = DagGraph::new();
-    cyclic
-        .add_node(DagNode::unit(
-            "x",
-            SpecDigest::of_spec("rx"),
-            SpecDigest::of_spec("env"),
-            SpecDigest::of_spec("sx"),
-            vec!["y".into()],
-        ))
-        .unwrap()
-        .add_node(DagNode::unit(
-            "y",
-            SpecDigest::of_spec("ry"),
-            SpecDigest::of_spec("env"),
-            SpecDigest::of_spec("sy"),
-            vec!["x".into()],
-        ))
-        .unwrap();
-    let mut executed = 0usize;
-    {
-        let mut resolver = DagResolver::new(&mut store, "dag-fail-closed").unwrap();
-        assert!(matches!(
-            resolver.resolve(&cyclic, &["x"], |_, _| {
-                executed += 1;
-                Ok(serde_json::json!({}))
-            }),
-            Err(DagError::CycleDetected(_))
-        ));
-    }
-    assert_eq!(executed, 0);
-
+    cyclic.add_node(unit("x", "sx", &["y"])).unwrap().add_node(unit("y", "sy", &["x"])).unwrap();
     let mut missing = DagGraph::new();
-    missing
-        .add_node(DagNode::unit(
-            "root",
-            SpecDigest::of_spec("rr"),
-            SpecDigest::of_spec("env"),
-            SpecDigest::of_spec("sr"),
-            vec!["absent".into()],
-        ))
-        .unwrap();
-    {
+    missing.add_node(unit("root", "sr", &["absent"])).unwrap();
+    let mut executed = 0usize;
+    for (graph, target, is_cycle) in [(&cyclic, "x", true), (&missing, "root", false)] {
         let mut resolver = DagResolver::new(&mut store, "dag-fail-closed").unwrap();
-        assert!(matches!(
-            resolver.resolve(&missing, &["root"], |_, _| {
+        let err = resolver
+            .resolve(graph, &[target], |_, _| {
                 executed += 1;
                 Ok(serde_json::json!({}))
-            }),
-            Err(DagError::MissingDependency { ref node, ref dependency })
-                if node == "root" && dependency == "absent"
-        ));
+            })
+            .unwrap_err();
+        if is_cycle {
+            assert!(matches!(err, DagError::CycleDetected(_)), "{err:?}");
+        } else {
+            assert!(
+                matches!(err, DagError::MissingDependency { ref node, ref dependency } if node == "root" && dependency == "absent"),
+                "{err:?}"
+            );
+        }
     }
     assert_eq!(executed, 0);
 
     let build_graph = |src_core: &str| {
         let mut g = DagGraph::new();
-        g.add_node(DagNode::unit(
-            "core",
-            SpecDigest::of_spec("rule-core"),
-            SpecDigest::of_spec("env-v1"),
-            SpecDigest::of_spec(src_core),
-            vec![],
-        ))
-        .unwrap()
-        .add_node(DagNode::unit(
-            "adapter",
-            SpecDigest::of_spec("rule-adapter"),
-            SpecDigest::of_spec("env-v1"),
-            SpecDigest::of_spec("src-adapter"),
-            vec!["core".into()],
-        ))
-        .unwrap()
-        .add_node(DagNode::integration(
-            "e2e",
-            SpecDigest::of_spec("rule-e2e"),
-            SpecDigest::of_spec("env-v1"),
-            SpecDigest::of_spec("src-e2e"),
-            vec!["adapter".into()],
-        ))
-        .unwrap()
-        .add_node(DagNode::unit(
-            "unrelated",
-            SpecDigest::of_spec("rule-unrelated"),
-            SpecDigest::of_spec("env-v1"),
-            SpecDigest::of_spec("src-unrelated"),
-            vec![],
-        ))
-        .unwrap();
+        g.add_node(unit("core", src_core, &[]))
+            .unwrap()
+            .add_node(unit("adapter", "src-adapter", &["core"]))
+            .unwrap()
+            .add_node(DagNode::integration(
+                "e2e",
+                SpecDigest::of_spec("rule-e2e"),
+                SpecDigest::of_spec("env-v1"),
+                SpecDigest::of_spec("src-e2e"),
+                vec!["adapter".into()],
+            ))
+            .unwrap()
+            .add_node(unit("unrelated", "src-unrelated", &[]))
+            .unwrap();
         g
     };
 

@@ -11,7 +11,9 @@ use std::time::Duration;
 pub use verity_core::check_policy::{
     parse_libtest, validate_lean_axioms, validate_tlc, validate_verus,
 };
-use verity_core::delegation::{CheckResult, CheckingOutcome};
+use verity_core::delegation::{
+    CheckResult, CheckingOutcome, ClaimScope, CounterexampleV1, FormalCheck, ReplayStatus,
+};
 
 pub(crate) use baseline::{
     baseline_cargo_targets, freeze_cargo_targets, freeze_runner_configs, validate_added_configs,
@@ -90,7 +92,7 @@ pub(super) fn files_evidence_digest(files: &[String], fallback: &str) -> String 
     text_evidence_digest(&combined)
 }
 
-pub(super) fn compact_line(text: &str, max_chars: usize) -> String {
+pub(crate) fn compact_line(text: &str, max_chars: usize) -> String {
     let mut out = String::new();
     let mut count = 0usize;
     for word in text.split_whitespace() {
@@ -110,6 +112,75 @@ pub(super) fn compact_line(text: &str, max_chars: usize) -> String {
         }
     }
     out
+}
+
+pub(super) fn infra_blocked(
+    check_id: &str,
+    tool: &str,
+    code: &str,
+    scope: ClaimScope,
+    evidence_digest: String,
+) -> CounterexampleV1 {
+    CounterexampleV1::InfrastructureBlocked {
+        check_id: check_id.into(),
+        tool: tool.into(),
+        code: code.into(),
+        scope,
+        replay: ReplayStatus::Unavailable,
+        evidence_digest,
+    }
+}
+
+pub(super) fn proof_obligation(
+    check: &FormalCheck,
+    obligation: impl Into<String>,
+    goal: impl Into<String>,
+    evidence_digest: String,
+) -> CounterexampleV1 {
+    CounterexampleV1::ProofObligation {
+        check_id: check.id.clone(),
+        obligation: obligation.into(),
+        goal: goal.into(),
+        scope: check.scope,
+        replay: ReplayStatus::Untried,
+        evidence_digest,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn push_code_examples(
+    out: &mut Vec<CounterexampleV1>,
+    check_id: &str,
+    target: &str,
+    adapter_name: &str,
+    failed_cases: Vec<(String, String)>,
+    fallback_case_id: Option<String>,
+    fallback_summary: String,
+    evidence_digest: String,
+) {
+    if failed_cases.is_empty() {
+        out.push(CounterexampleV1::CodeExample {
+            check_id: check_id.into(),
+            target: target.into(),
+            case_id: fallback_case_id,
+            summary: fallback_summary,
+            scope: ClaimScope::Code,
+            replay: ReplayStatus::Untried,
+            evidence_digest,
+        });
+    } else {
+        for (case_id, label) in failed_cases {
+            out.push(CounterexampleV1::CodeExample {
+                check_id: check_id.into(),
+                target: target.into(),
+                case_id: Some(case_id),
+                summary: format!("{adapter_name} test case {label} failed"),
+                scope: ClaimScope::Code,
+                replay: ReplayStatus::Untried,
+                evidence_digest: evidence_digest.clone(),
+            });
+        }
+    }
 }
 
 pub(super) fn classify_infrastructure_code(reason: &str) -> &'static str {
@@ -343,14 +414,14 @@ mod tests {
     use std::time::Instant;
     use verity_core::delegation::*;
 
-    struct CheckSandbox {
+    pub(super) struct CheckSandbox {
         root: PathBuf,
         repo: PathBuf,
         evidence: PathBuf,
     }
 
     impl CheckSandbox {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             use std::sync::atomic::{AtomicU64, Ordering};
             static NEXT: AtomicU64 = AtomicU64::new(0);
             let root = std::env::temp_dir().join(format!(
@@ -397,7 +468,7 @@ mod tests {
             );
         }
 
-        fn write_files(&self, files: &[(&str, &str)]) {
+        pub(super) fn write_files(&self, files: &[(&str, &str)]) {
             for (rel, content) in files {
                 let path = self.repo.join(rel);
                 if let Some(parent) = path.parent() {
@@ -413,7 +484,7 @@ mod tests {
             self.git_ok(&["commit", "-m", msg]);
         }
 
-        fn context<'a>(&'a self, timeout: Duration, cancelled: &'a AtomicBool) -> CheckContext<'a> {
+        pub(super) fn context<'a>(&'a self, timeout: Duration, cancelled: &'a AtomicBool) -> CheckContext<'a> {
             CheckContext {
                 repo: &self.repo,
                 checkout: &self.repo,
@@ -437,7 +508,7 @@ mod tests {
         }
     }
 
-    fn test_check(
+    pub(super) fn test_check(
         id: &str,
         language: Language,
         adapter: TestAdapter,
@@ -1108,19 +1179,21 @@ mod tests {
     }
 
     #[cfg(unix)]
+    struct RestoreEnv(&'static str, Option<std::ffi::OsString>);
+    #[cfg(unix)]
+    impl Drop for RestoreEnv {
+        fn drop(&mut self) {
+            match self.1.take() {
+                Some(val) => std::env::set_var(self.0, val),
+                None => std::env::remove_var(self.0),
+            }
+        }
+    }
+
+    #[cfg(unix)]
     #[test]
     fn formal_proof_failure_reports_nonzero_executed_and_failed_counts() {
         use std::os::unix::fs::PermissionsExt;
-
-        struct RestoreEnv(Option<std::ffi::OsString>);
-        impl Drop for RestoreEnv {
-            fn drop(&mut self) {
-                match self.0.take() {
-                    Some(val) => std::env::set_var("VERITY_VERUS", val),
-                    None => std::env::remove_var("VERITY_VERUS"),
-                }
-            }
-        }
 
         let spec = "proof fn req() ensures true {}\n";
         let sb = CheckSandbox::git_repo(&[("spec.rs", spec)], false);
@@ -1132,7 +1205,7 @@ mod tests {
         .unwrap();
         fs::set_permissions(&fake_verus, fs::Permissions::from_mode(0o755)).unwrap();
 
-        let _restore = RestoreEnv(std::env::var_os("VERITY_VERUS"));
+        let _restore = RestoreEnv("VERITY_VERUS", std::env::var_os("VERITY_VERUS"));
         std::env::set_var("VERITY_VERUS", &fake_verus);
 
         let check = formal_check(
@@ -1173,16 +1246,6 @@ mod tests {
     #[test]
     fn formal_adapters_emit_structured_counterexamples_without_embedding_raw_stderr() {
         use std::os::unix::fs::PermissionsExt;
-
-        struct RestoreEnv(&'static str, Option<std::ffi::OsString>);
-        impl Drop for RestoreEnv {
-            fn drop(&mut self) {
-                match self.1.take() {
-                    Some(val) => std::env::set_var(self.0, val),
-                    None => std::env::remove_var(self.0),
-                }
-            }
-        }
 
         // 1. Unavailable formal tool (TLAPS) -> InfrastructureBlocked with valid 64-hex digest.
         let sb = CheckSandbox::git_repo(&[("Spec.tla", "---- MODULE Spec ----\n====\n")], false);

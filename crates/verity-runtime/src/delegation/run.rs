@@ -230,7 +230,13 @@ pub fn delegate_with_options(
     }
     result.elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
     atomic_write(&directory.join("result.json"), &result.to_json())?;
-    publish_terminal_receipt(&repo, &plan_version, &request, &result, repair_state)?;
+    publish_verification_bundle(
+        &repo,
+        &plan_version,
+        &request,
+        &result,
+        PublishBundleKind::TerminalReceipt { repair_state },
+    )?;
     record_terminal_run_log(&repo, &result);
     Ok(result)
 }
@@ -485,27 +491,13 @@ fn run_planned_check(
     }
 }
 
-fn compact_diagnostic_summary(text: &str) -> String {
-    let mut out = String::new();
-    for (idx, word) in text.split_whitespace().enumerate() {
-        if idx > 0 {
-            if out.len() + 1 >= 240 {
-                break;
-            }
-            out.push(' ');
-        }
-        let remaining = 240usize.saturating_sub(out.len());
-        if remaining == 0 {
-            break;
-        }
-        for ch in word.chars() {
-            if out.len() + ch.len_utf8() > 240 {
-                return out;
-            }
-            out.push(ch);
-        }
-    }
-    out
+fn failed_checks_summary(checks: &[CheckResult]) -> String {
+    checks
+        .iter()
+        .filter(|check| check.outcome != CheckingOutcome::Passed)
+        .map(|check| format!("{}: {}", check.id, check.reason))
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 fn extract_attempt_counterexamples(result: &DelegationResult) -> Vec<CounterexampleV1> {
@@ -521,7 +513,7 @@ fn extract_attempt_counterexamples(result: &DelegationResult) -> Vec<Counterexam
                 check_id: check.id.clone(),
                 target: check.id.clone(),
                 case_id: None,
-                summary: compact_diagnostic_summary(&check.reason),
+                summary: checks::compact_line(&check.reason, 240),
                 scope: check.scope.unwrap_or(ClaimScope::Code),
                 replay: ReplayStatus::Confirmed,
                 evidence_digest: SpecDigest::of_spec(&check.reason).to_hex(),
@@ -783,7 +775,33 @@ fn execute(
             0
         },
     };
+    let record_private = |result: &DelegationResult,
+                          attempt_index: u32,
+                          retry_reason: Option<RepairRetryReason>,
+                          stop_reason: Option<RepairStopReason>| {
+        publish_verification_bundle(
+            repo,
+            plan_version,
+            request,
+            result,
+            PublishBundleKind::PrivateRepairAttempt { attempt_index, retry_reason, stop_reason },
+        )
+    };
     let mut repair_state = RepairState::new(repair_plan);
+    let mut step_repair = |outcome: AttemptOutcome, attempt_cost: u64, duplicate_candidate: bool| {
+        let (next_state, decision) = reduce_repair_step(
+            repair_plan,
+            repair_state,
+            RepairStepInput {
+                outcome,
+                attempt_cost,
+                duplicate_candidate,
+            },
+        );
+        repair_state = next_state;
+        *repair_state_out = Some(repair_state);
+        decision
+    };
     let mut seen_failed_trees: BTreeSet<String> = BTreeSet::new();
     let mut confirmed_witnesses: BTreeSet<String> = BTreeSet::new();
     let mut repair_feedback: Option<serde_json::Value> = None;
@@ -797,16 +815,7 @@ fn execute(
             } else {
                 AttemptOutcome::TimedOut
             };
-            let (next_state, _) = reduce_repair_step(
-                repair_plan,
-                repair_state,
-                RepairStepInput {
-                    outcome,
-                    attempt_cost: 0,
-                    duplicate_candidate: false,
-                },
-            );
-            *repair_state_out = Some(next_state);
+            step_repair(outcome, 0, false);
             return Err(err);
         }
 
@@ -856,54 +865,48 @@ fn execute(
             &transcript_path,
             &transcript_builder.render(worked_duration_secs),
         );
-        let worker = worker_outcome.map_err(|error| {
-            total_tool_calls = total_tool_calls.saturating_add(error.tool_calls());
-            result.tool_calls = total_tool_calls;
-            let err_msg = match error {
-                PiRpcError::Timeout { .. } => {
-                    *worker_timed_out = true;
-                    result.failure_kind = Some(FailureKind::Timeout);
-                    "worker timed out".to_string()
-                }
-                PiRpcError::InactivityTimeout { .. } => {
-                    *worker_timed_out = true;
-                    result.failure_kind = Some(FailureKind::Timeout);
-                    "worker timed out due to inactivity".to_string()
-                }
-                PiRpcError::ToolCallBudgetExceeded { .. } => {
-                    result.failure_kind = Some(FailureKind::BudgetExceeded);
-                    error.to_string()
-                }
-                PiRpcError::Protocol { ref message, .. }
-                    if verity_core::pi_wire::is_upstream_unavailable_error(message) =>
-                {
-                    result.failure_kind = Some(FailureKind::UpstreamUnavailable);
-                    error.to_string()
-                }
-                other => {
-                    result.failure_kind = Some(FailureKind::WorkerError);
-                    other.to_string()
-                }
-            };
-            let attempt_cost = attempt_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
-            let step_outcome = match deadline.abort_signal(&options.cancelled) {
-                AbortSignal::Cancelled => AttemptOutcome::Cancelled,
-                AbortSignal::TimedOut => AttemptOutcome::TimedOut,
-                AbortSignal::None if *worker_timed_out => AttemptOutcome::TimedOut,
-                AbortSignal::None => AttemptOutcome::InfrastructureBlocked,
-            };
-            let (next_state, _) = reduce_repair_step(
-                repair_plan,
-                repair_state,
-                RepairStepInput {
-                    outcome: step_outcome,
-                    attempt_cost,
-                    duplicate_candidate: false,
-                },
-            );
-            *repair_state_out = Some(next_state);
-            err_msg
-        })?;
+        let worker = match worker_outcome {
+            Ok(worker) => worker,
+            Err(error) => {
+                total_tool_calls = total_tool_calls.saturating_add(error.tool_calls());
+                result.tool_calls = total_tool_calls;
+                let err_msg = match error {
+                    PiRpcError::Timeout { .. } => {
+                        *worker_timed_out = true;
+                        result.failure_kind = Some(FailureKind::Timeout);
+                        "worker timed out".to_string()
+                    }
+                    PiRpcError::InactivityTimeout { .. } => {
+                        *worker_timed_out = true;
+                        result.failure_kind = Some(FailureKind::Timeout);
+                        "worker timed out due to inactivity".to_string()
+                    }
+                    PiRpcError::ToolCallBudgetExceeded { .. } => {
+                        result.failure_kind = Some(FailureKind::BudgetExceeded);
+                        error.to_string()
+                    }
+                    PiRpcError::Protocol { ref message, .. }
+                        if verity_core::pi_wire::is_upstream_unavailable_error(message) =>
+                    {
+                        result.failure_kind = Some(FailureKind::UpstreamUnavailable);
+                        error.to_string()
+                    }
+                    other => {
+                        result.failure_kind = Some(FailureKind::WorkerError);
+                        other.to_string()
+                    }
+                };
+                let attempt_cost = attempt_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                let step_outcome = match deadline.abort_signal(&options.cancelled) {
+                    AbortSignal::Cancelled => AttemptOutcome::Cancelled,
+                    AbortSignal::TimedOut => AttemptOutcome::TimedOut,
+                    AbortSignal::None if *worker_timed_out => AttemptOutcome::TimedOut,
+                    AbortSignal::None => AttemptOutcome::InfrastructureBlocked,
+                };
+                step_repair(step_outcome, attempt_cost, false);
+                return Err(err_msg);
+            }
+        };
         total_tool_calls = total_tool_calls.saturating_add(worker.tool_calls);
         result.tool_calls = total_tool_calls;
         result.summary = worker.final_text.clone();
@@ -979,20 +982,14 @@ fn execute(
         let candidate_tree = read_tree_oid(repo, &head)?;
         if seen_failed_trees.contains(&candidate_tree) {
             let attempt_cost = attempt_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
-            let (next_state, decision) = reduce_repair_step(
-                repair_plan,
-                repair_state,
-                RepairStepInput {
-                    outcome: AttemptOutcome::FailedChecks {
-                        new_witnesses: 0,
-                        regressed_witnesses: 0,
-                    },
-                    attempt_cost,
-                    duplicate_candidate: true,
+            let decision = step_repair(
+                AttemptOutcome::FailedChecks {
+                    new_witnesses: 0,
+                    regressed_witnesses: 0,
                 },
+                attempt_cost,
+                true,
             );
-            repair_state = next_state;
-            *repair_state_out = Some(repair_state);
             let stop_reason = match decision {
                 RepairDecision::Terminate { reason } => reason,
                 _ => RepairStopReason::DuplicateCandidate,
@@ -1002,15 +999,7 @@ fn execute(
                 "duplicate failed candidate tree {candidate_tree} rejected by repair loop"
             );
             if max_attempts > 1 {
-                let _ = record_private_repair_attempt(
-                    repo,
-                    plan_version,
-                    request,
-                    result,
-                    attempt_index,
-                    None,
-                    Some(stop_reason),
-                );
+                let _ = record_private(result, attempt_index, None, Some(stop_reason));
             }
             return Err(result.reason.clone());
         }
@@ -1144,34 +1133,10 @@ fn execute(
         let any_unavailable = result.checks.iter().any(|check| check.unavailable);
 
         if any_unavailable {
-            result.reason = result
-                .checks
-                .iter()
-                .filter(|check| check.outcome != CheckingOutcome::Passed)
-                .map(|check| format!("{}: {}", check.id, check.reason))
-                .collect::<Vec<_>>()
-                .join("; ");
-            let (next_state, _) = reduce_repair_step(
-                repair_plan,
-                repair_state,
-                RepairStepInput {
-                    outcome: AttemptOutcome::InfrastructureBlocked,
-                    attempt_cost,
-                    duplicate_candidate: false,
-                },
-            );
-            repair_state = next_state;
-            *repair_state_out = Some(repair_state);
+            result.reason = failed_checks_summary(&result.checks);
+            step_repair(AttemptOutcome::InfrastructureBlocked, attempt_cost, false);
             if max_attempts > 1 {
-                let _ = record_private_repair_attempt(
-                    repo,
-                    plan_version,
-                    request,
-                    result,
-                    attempt_index,
-                    None,
-                    Some(RepairStopReason::InfrastructureBlocked),
-                );
+                let _ = record_private(result, attempt_index, None, Some(RepairStopReason::InfrastructureBlocked));
             }
             return Ok(());
         }
@@ -1204,18 +1169,7 @@ fn execute(
             });
 
         if eligible {
-            let (next_state, decision) = reduce_repair_step(
-                repair_plan,
-                repair_state,
-                RepairStepInput {
-                    outcome: AttemptOutcome::Passed,
-                    attempt_cost,
-                    duplicate_candidate: false,
-                },
-            );
-            repair_state = next_state;
-            *repair_state_out = Some(repair_state);
-            if decision == RepairDecision::Publish {
+            if step_repair(AttemptOutcome::Passed, attempt_cost, false) == RepairDecision::Publish {
                 result.reason = "every required check passed on the exact candidate commit".into();
                 return Ok(());
             }
@@ -1230,51 +1184,24 @@ fn execute(
                 new_witnesses = new_witnesses.saturating_add(1);
             }
         }
+        let summary = failed_checks_summary(&result.checks);
         result.reason = if witness_regressed {
-            let summary = result
-                .checks
-                .iter()
-                .filter(|check| check.outcome != CheckingOutcome::Passed)
-                .map(|check| format!("{}: {}", check.id, check.reason))
-                .collect::<Vec<_>>()
-                .join("; ");
             format!("witness regression: {summary}")
         } else {
-            result
-                .checks
-                .iter()
-                .filter(|check| check.outcome != CheckingOutcome::Passed)
-                .map(|check| format!("{}: {}", check.id, check.reason))
-                .collect::<Vec<_>>()
-                .join("; ")
+            summary
         };
 
-        let (next_state, decision) = reduce_repair_step(
-            repair_plan,
-            repair_state,
-            RepairStepInput {
-                outcome: AttemptOutcome::FailedChecks {
-                    new_witnesses,
-                    regressed_witnesses,
-                },
-                attempt_cost,
-                duplicate_candidate: false,
+        let decision = step_repair(
+            AttemptOutcome::FailedChecks {
+                new_witnesses,
+                regressed_witnesses,
             },
+            attempt_cost,
+            false,
         );
-        repair_state = next_state;
-        *repair_state_out = Some(repair_state);
-
         match decision {
             RepairDecision::RetryPrivate { reason, .. } => {
-                let diagnostics = record_private_repair_attempt(
-                    repo,
-                    plan_version,
-                    request,
-                    result,
-                    attempt_index,
-                    Some(reason),
-                    None,
-                )?;
+                let diagnostics = record_private(result, attempt_index, Some(reason), None)?;
                 repair_feedback = Some(build_repair_feedback(
                     attempt_index + 1,
                     max_attempts,
@@ -1286,15 +1213,7 @@ fn execute(
             }
             RepairDecision::Terminate { reason: stop_reason } => {
                 if max_attempts > 1 {
-                    let _ = record_private_repair_attempt(
-                        repo,
-                        plan_version,
-                        request,
-                        result,
-                        attempt_index,
-                        None,
-                        Some(stop_reason),
-                    );
+                    let _ = record_private(result, attempt_index, None, Some(stop_reason));
                 }
                 return Ok(());
             }
@@ -1328,17 +1247,25 @@ fn register_delegation_plan(
         .map_err(|e| e.to_string())
 }
 
-fn record_private_repair_attempt(
+enum PublishBundleKind {
+    PrivateRepairAttempt {
+        attempt_index: u32,
+        retry_reason: Option<RepairRetryReason>,
+        stop_reason: Option<RepairStopReason>,
+    },
+    TerminalReceipt {
+        repair_state: Option<RepairState>,
+    },
+}
+
+fn publish_verification_bundle(
     repo: &Path,
     plan: &PlanVersion,
     request: &DelegationRequest,
     result: &DelegationResult,
-    attempt_index: u32,
-    retry_reason: Option<RepairRetryReason>,
-    stop_reason: Option<RepairStopReason>,
+    kind: PublishBundleKind,
 ) -> Result<Vec<(u32, CounterexampleV1)>, String> {
     let mut store = VerificationStore::open_for_repo(repo).map_err(|e| e.to_string())?;
-    let private_job_id = format!("{}:repair:{}", result.task_id, attempt_index);
     let has_cargo_check = matches!(
         &request.mode,
         DelegationMode::Tested { checks, .. }
@@ -1360,9 +1287,12 @@ fn record_private_repair_attempt(
             })
         })
         .collect();
-    let derivation_payload = serde_json::json!({
+    let attempt_field = match kind {
+        PublishBundleKind::PrivateRepairAttempt { attempt_index, .. } => Some(attempt_index),
+        PublishBundleKind::TerminalReceipt { .. } => None,
+    };
+    let mut derivation_payload = serde_json::json!({
         "schema_version": SCHEMA_VERSION,
-        "attempt": attempt_index,
         "mode": result.mode,
         "target_isolation": target_isolation,
         "base_commit": result.base_commit,
@@ -1370,6 +1300,15 @@ fn record_private_repair_attempt(
         "checked_commit": result.checked_commit,
         "checks": check_versions,
     });
+    if let Some(attempt_index) = attempt_field {
+        derivation_payload["attempt"] = serde_json::json!(attempt_index);
+    } else {
+        derivation_payload["cargo_incremental"] = if has_cargo_check {
+            serde_json::json!(0)
+        } else {
+            serde_json::Value::Null
+        };
+    }
     let derivation_digest = store
         .put_derivation(&derivation_payload)
         .map_err(|e| e.to_string())?;
@@ -1388,13 +1327,14 @@ fn record_private_repair_attempt(
     ];
 
     for check in &result.checks {
-        let check_dto = ConsumerCheckDto::from(check);
-        let evidence_payload = serde_json::json!({
+        let mut evidence_payload = serde_json::json!({
             "schema_version": SCHEMA_VERSION,
-            "attempt": attempt_index,
-            "check": check_dto,
+            "check": ConsumerCheckDto::from(check),
             "evidence_artifact_count": check.evidence.len(),
         });
+        if let Some(attempt_index) = attempt_field {
+            evidence_payload["attempt"] = serde_json::json!(attempt_index);
+        }
         let ev_digest = store
             .put_object(ObjectKind::Evidence, &evidence_payload)
             .map_err(|e| e.to_string())?;
@@ -1405,7 +1345,14 @@ fn record_private_repair_attempt(
         });
     }
 
-    let counterexamples = extract_attempt_counterexamples(result);
+    let counterexamples = match kind {
+        PublishBundleKind::PrivateRepairAttempt { .. } => extract_attempt_counterexamples(result),
+        PublishBundleKind::TerminalReceipt { .. } => result
+            .checks
+            .iter()
+            .flat_map(|check| check.counterexamples.iter().cloned())
+            .collect(),
+    };
     let mut diagnostic_entries = Vec::with_capacity(counterexamples.len());
     let mut diagnostic_refs = Vec::with_capacity(counterexamples.len());
     let mut bound_diagnostics = Vec::with_capacity(counterexamples.len());
@@ -1428,45 +1375,97 @@ fn record_private_repair_attempt(
         bound_diagnostics.push((slot, ce));
     }
 
-    let attempt_payload = serde_json::json!({
-        "schema_version": SCHEMA_VERSION,
-        "plan_id": plan.plan_id,
-        "plan_revision": plan.revision,
-        "attempt": attempt_index,
-        "candidate_commit": result.candidate_commit,
-        "checked_commit": result.checked_commit,
-        "checks": result.checks.iter().map(ConsumerCheckDto::from).collect::<Vec<_>>(),
-        "retry_reason": retry_reason,
-        "stop_reason": stop_reason,
-        "diagnostic_refs": diagnostic_refs,
-    });
-
-    let attempt_pub = store
-        .publish(&PublishRequest {
-            job_id: private_job_id.clone(),
-            plan_id: plan.plan_id.clone(),
-            expected_plan_revision: plan.revision,
-            expected_plan_digest: Some(plan.plan_digest),
-            slot: 0,
-            primary_kind: ObjectKind::Action,
-            primary_payload: attempt_payload,
-            extra_objects: Vec::new(),
-            parent_bindings: Vec::new(),
-            edges,
-            event_kind: EventKind::Failed,
-            event_detail: serde_json::json!({
+    let (job_id, primary_kind, primary_payload, event_kind, event_detail) = match kind {
+        PublishBundleKind::PrivateRepairAttempt {
+            attempt_index,
+            retry_reason,
+            stop_reason,
+        } => (
+            format!("{}:repair:{}", result.task_id, attempt_index),
+            ObjectKind::Action,
+            serde_json::json!({
+                "schema_version": SCHEMA_VERSION,
+                "plan_id": plan.plan_id,
+                "plan_revision": plan.revision,
+                "attempt": attempt_index,
+                "candidate_commit": result.candidate_commit,
+                "checked_commit": result.checked_commit,
+                "checks": result.checks.iter().map(ConsumerCheckDto::from).collect::<Vec<_>>(),
+                "retry_reason": retry_reason,
+                "stop_reason": stop_reason,
+                "diagnostic_refs": diagnostic_refs,
+            }),
+            EventKind::Failed,
+            serde_json::json!({
                 "role": "private_repair_attempt",
                 "attempt": attempt_index,
                 "retry_reason": retry_reason,
                 "stop_reason": stop_reason,
             }),
+        ),
+        PublishBundleKind::TerminalReceipt { repair_state } => {
+            let event_kind = match result.lifecycle {
+                Lifecycle::Completed => EventKind::Published,
+                Lifecycle::Cancelled => EventKind::Cancelled,
+                Lifecycle::Failed | Lifecycle::TimedOut | Lifecycle::Running => EventKind::Failed,
+            };
+            (
+                result.task_id.clone(),
+                ObjectKind::Receipt,
+                serde_json::json!({
+                    "schema_version": SCHEMA_VERSION,
+                    "plan_id": plan.plan_id,
+                    "plan_revision": plan.revision,
+                    "ref_slot": 0u64,
+                    "consumer_receipt": result.to_consumer_dto(Some(0), Vec::new()),
+                    "build_derivation": {
+                        "target_isolation": target_isolation,
+                        "derivation_digest": derivation_digest.as_spec_digest().to_hex(),
+                    },
+                    "diagnostic_refs": diagnostic_refs,
+                }),
+                event_kind,
+                serde_json::json!({
+                    "role": "terminal_receipt",
+                    "lifecycle": result.lifecycle,
+                    "checking": result.checking,
+                    "target_isolation": target_isolation,
+                    "repair_attempts": repair_state.map(|s| s.attempts_used),
+                    "witness_count": repair_state.map(|s| s.witness_count),
+                }),
+            )
+        }
+    };
+
+    let primary_pub = store
+        .publish(&PublishRequest {
+            job_id: job_id.clone(),
+            plan_id: plan.plan_id.clone(),
+            expected_plan_revision: plan.revision,
+            expected_plan_digest: Some(plan.plan_digest),
+            slot: 0,
+            primary_kind,
+            primary_payload,
+            extra_objects: Vec::new(),
+            parent_bindings: Vec::new(),
+            edges,
+            event_kind,
+            event_detail,
         })
         .map_err(|e| e.to_string())?;
 
     for (slot, check_id, ce_payload) in diagnostic_entries {
+        let mut diag_detail = serde_json::json!({
+            "role": "repair_diagnostic",
+            "check_id": check_id,
+            "ref": slot,
+        });
+        if let Some(attempt_index) = attempt_field {
+            diag_detail["attempt"] = serde_json::json!(attempt_index);
+        }
         store
             .publish(&PublishRequest {
-                job_id: private_job_id.clone(),
+                job_id: job_id.clone(),
                 plan_id: plan.plan_id.clone(),
                 expected_plan_revision: plan.revision,
                 expected_plan_digest: Some(plan.plan_digest),
@@ -1475,347 +1474,20 @@ fn record_private_repair_attempt(
                 primary_payload: ce_payload,
                 extra_objects: Vec::new(),
                 parent_bindings: vec![ParentBindingRequirement {
-                    job_id: private_job_id.clone(),
+                    job_id: job_id.clone(),
                     slot: 0,
-                    expected_digest: attempt_pub.primary_digest,
+                    expected_digest: primary_pub.primary_digest,
                 }],
                 edges: vec![EdgeSpec {
                     child: EdgeEndpoint::Primary,
-                    parent: attempt_pub.primary_digest,
+                    parent: primary_pub.primary_digest,
                     kind: EdgeKind::DerivesFrom,
                 }],
                 event_kind: EventKind::Published,
-                event_detail: serde_json::json!({
-                    "role": "repair_diagnostic",
-                    "attempt": attempt_index,
-                    "check_id": check_id,
-                    "ref": slot,
-                }),
+                event_detail: diag_detail,
             })
             .map_err(|e| e.to_string())?;
     }
 
     Ok(bound_diagnostics)
-}
-
-fn publish_terminal_receipt(
-    repo: &Path,
-    plan: &PlanVersion,
-    request: &DelegationRequest,
-    result: &DelegationResult,
-    repair_state: Option<RepairState>,
-) -> Result<(), String> {
-    let mut store = VerificationStore::open_for_repo(repo).map_err(|e| e.to_string())?;
-    let has_cargo_check = matches!(
-        &request.mode,
-        DelegationMode::Tested { checks, .. }
-            if checks.iter().any(|check| check.adapter == TestAdapter::Cargo)
-    );
-    let target_isolation = if has_cargo_check {
-        checks::CARGO_TARGET_ISOLATION_MODE
-    } else {
-        "not_applicable"
-    };
-    let check_versions: Vec<serde_json::Value> = result
-        .checks
-        .iter()
-        .map(|check| {
-            serde_json::json!({
-                "id": check.id,
-                "outcome": check.outcome,
-                "version": check.version,
-            })
-        })
-        .collect();
-    let derivation_payload = serde_json::json!({
-        "schema_version": SCHEMA_VERSION,
-        "mode": result.mode,
-        "target_isolation": target_isolation,
-        "cargo_incremental": if has_cargo_check { serde_json::json!(0) } else { serde_json::Value::Null },
-        "base_commit": result.base_commit,
-        "candidate_commit": result.candidate_commit,
-        "checked_commit": result.checked_commit,
-        "checks": check_versions,
-    });
-    let derivation_digest = store
-        .put_derivation(&derivation_payload)
-        .map_err(|e| e.to_string())?;
-
-    let mut edges = vec![
-        EdgeSpec {
-            child: EdgeEndpoint::Primary,
-            parent: plan.plan_digest,
-            kind: EdgeKind::DerivesFrom,
-        },
-        EdgeSpec {
-            child: EdgeEndpoint::Primary,
-            parent: derivation_digest.as_spec_digest(),
-            kind: EdgeKind::DerivesFrom,
-        },
-    ];
-
-    for check in &result.checks {
-        let check_dto = ConsumerCheckDto::from(check);
-        let evidence_payload = serde_json::json!({
-            "schema_version": SCHEMA_VERSION,
-            "check": check_dto,
-            "evidence_artifact_count": check.evidence.len(),
-        });
-        let ev_digest = store
-            .put_object(ObjectKind::Evidence, &evidence_payload)
-            .map_err(|e| e.to_string())?;
-        edges.push(EdgeSpec {
-            child: EdgeEndpoint::Primary,
-            parent: ev_digest,
-            kind: EdgeKind::Evidence,
-        });
-    }
-
-    let counterexamples: Vec<&CounterexampleV1> = result
-        .checks
-        .iter()
-        .flat_map(|check| check.counterexamples.iter())
-        .collect();
-    let mut diagnostic_entries = Vec::with_capacity(counterexamples.len());
-    let mut diagnostic_refs = Vec::with_capacity(counterexamples.len());
-    for (idx, ce) in counterexamples.into_iter().enumerate() {
-        let slot = u32::try_from(idx + 1).map_err(|_| "diagnostic slot overflow".to_string())?;
-        let ce_payload = serde_json::to_value(ce).map_err(|e| e.to_string())?;
-        let ce_digest = store
-            .put_object(ObjectKind::Counterexample, &ce_payload)
-            .map_err(|e| e.to_string())?;
-        edges.push(EdgeSpec {
-            child: EdgeEndpoint::Primary,
-            parent: ce_digest,
-            kind: EdgeKind::Evidence,
-        });
-        diagnostic_refs.push(serde_json::json!({
-            "ref": slot,
-            "check_id": ce.check_id(),
-        }));
-        diagnostic_entries.push((slot, ce.check_id().to_string(), ce_payload));
-    }
-
-    let consumer_dto = result.to_consumer_dto(Some(0), Vec::new());
-    let receipt_payload = serde_json::json!({
-        "schema_version": SCHEMA_VERSION,
-        "plan_id": plan.plan_id,
-        "plan_revision": plan.revision,
-        "ref_slot": 0u64,
-        "consumer_receipt": consumer_dto,
-        "build_derivation": {
-            "target_isolation": target_isolation,
-            "derivation_digest": derivation_digest.as_spec_digest().to_hex(),
-        },
-        "diagnostic_refs": diagnostic_refs,
-    });
-
-    let event_kind = match result.lifecycle {
-        Lifecycle::Completed => EventKind::Published,
-        Lifecycle::Cancelled => EventKind::Cancelled,
-        Lifecycle::Failed | Lifecycle::TimedOut | Lifecycle::Running => EventKind::Failed,
-    };
-    let receipt_pub = store
-        .publish(&PublishRequest {
-            job_id: result.task_id.clone(),
-            plan_id: plan.plan_id.clone(),
-            expected_plan_revision: plan.revision,
-            expected_plan_digest: Some(plan.plan_digest),
-            slot: 0,
-            primary_kind: ObjectKind::Receipt,
-            primary_payload: receipt_payload,
-            extra_objects: Vec::new(),
-            parent_bindings: Vec::new(),
-            edges,
-            event_kind,
-            event_detail: serde_json::json!({
-                "role": "terminal_receipt",
-                "lifecycle": result.lifecycle,
-                "checking": result.checking,
-                "target_isolation": target_isolation,
-                "repair_attempts": repair_state.map(|s| s.attempts_used),
-                "witness_count": repair_state.map(|s| s.witness_count),
-            }),
-        })
-        .map_err(|e| e.to_string())?;
-
-    for (slot, check_id, ce_payload) in diagnostic_entries {
-        store
-            .publish(&PublishRequest {
-                job_id: result.task_id.clone(),
-                plan_id: plan.plan_id.clone(),
-                expected_plan_revision: plan.revision,
-                expected_plan_digest: Some(plan.plan_digest),
-                slot,
-                primary_kind: ObjectKind::Counterexample,
-                primary_payload: ce_payload,
-                extra_objects: Vec::new(),
-                parent_bindings: vec![ParentBindingRequirement {
-                    job_id: result.task_id.clone(),
-                    slot: 0,
-                    expected_digest: receipt_pub.primary_digest,
-                }],
-                edges: vec![EdgeSpec {
-                    child: EdgeEndpoint::Primary,
-                    parent: receipt_pub.primary_digest,
-                    kind: EdgeKind::DerivesFrom,
-                }],
-                event_kind: EventKind::Published,
-                event_detail: serde_json::json!({
-                    "role": "repair_diagnostic",
-                    "check_id": check_id,
-                    "ref": slot,
-                }),
-            })
-            .map_err(|e| e.to_string())?;
-    }
-
-    Ok(())
-}
-
-#[cfg(test)]
-fn resolve_consumer_receipt(
-    store: &VerificationStore,
-    job_id: &str,
-    slot: u32,
-) -> Result<Option<ConsumerReceiptDto>, String> {
-    let Some((_, obj)) = store.resolve_slot(job_id, slot).map_err(|e| e.to_string())? else {
-        return Ok(None);
-    };
-    if !matches!(obj.kind, ObjectKind::Receipt | ObjectKind::Tombstone) {
-        return Err(format!("slot {slot} is not a receipt or tombstone"));
-    }
-    let raw = obj
-        .payload
-        .get("consumer_receipt")
-        .ok_or_else(|| format!("slot {slot} missing consumer_receipt"))?;
-    let mut dto: ConsumerReceiptDto =
-        serde_json::from_value(raw.clone()).map_err(|e| e.to_string())?;
-    dto.ref_slot = Some(u64::from(slot));
-    Ok(Some(dto))
-}
-
-#[cfg(test)]
-fn resolve_repair_diagnostic(
-    store: &VerificationStore,
-    job_id: &str,
-    slot: u32,
-) -> Result<Option<CounterexampleV1>, String> {
-    let Some((_, obj)) = store.resolve_slot(job_id, slot).map_err(|e| e.to_string())? else {
-        return Ok(None);
-    };
-    if obj.kind != ObjectKind::Counterexample {
-        return Err(format!("slot {slot} is not a counterexample"));
-    }
-    let ce: CounterexampleV1 =
-        serde_json::from_value(obj.payload).map_err(|e| e.to_string())?;
-    Ok(Some(ce))
-}
-
-#[cfg(test)]
-mod store_projection_tests {
-    use super::*;
-    use crate::git;
-
-    #[test]
-    fn publish_and_resolve_slots_project_consumer_receipt_and_repair_diagnostics() {
-        let root = std::env::temp_dir().join(format!(
-            "verity-run-store-proj-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).unwrap();
-        assert!(git::run_git(&root, &["init", "-b", "main"])
-            .unwrap()
-            .status
-            .success());
-
-        let request = DelegationRequest {
-            repo_path: root.to_string_lossy().into_owned(),
-            task_id: "slot-proj-task".into(),
-            retry_of: None,
-            goal: "verify slot projection".into(),
-            execution: Execution {
-                provider: "fixture".into(),
-                model: "model".into(),
-                thinking: None,
-                timeout_secs: 15,
-                max_tool_calls: 4,
-            },
-            mode: DelegationMode::Audit,
-        };
-        let task = TaskId::parse(&request.task_id).unwrap();
-        let plan = register_delegation_plan(&root, &task, &request).unwrap();
-        assert_eq!(plan.revision, 1);
-
-        let ce = CounterexampleV1::CodeExample {
-            check_id: "unit".into(),
-            target: "lib".into(),
-            case_id: Some("lib::fails".into()),
-            summary: "case failed".into(),
-            scope: ClaimScope::Code,
-            replay: ReplayStatus::Untried,
-            evidence_digest: "a".repeat(64),
-        };
-        let result = DelegationResult {
-            schema_version: SCHEMA_VERSION,
-            task_id: request.task_id.clone(),
-            mode: "audit".into(),
-            lifecycle: Lifecycle::Failed,
-            checking: CheckingOutcome::Failed,
-            reason: "unit failed".into(),
-            provider: "fixture".into(),
-            model: "model".into(),
-            thinking: None,
-            worktree_path: None,
-            base_commit: None,
-            candidate_commit: None,
-            checked_commit: None,
-            request_digest: request.digest(),
-            checks: vec![CheckResult {
-                id: "unit".into(),
-                outcome: CheckingOutcome::Failed,
-                reason: "failed".into(),
-                unavailable: false,
-                executed: 1,
-                failed: 1,
-                skipped: 0,
-                case_ids: vec!["lib::fails".into()],
-                version: Some("cargo 1.0.0".into()),
-                evidence: vec![],
-                scope: Some(ClaimScope::Code),
-                assumptions: vec![],
-                bounds: vec![],
-                counterexamples: vec![ce.clone()],
-            }],
-            evidence: vec![],
-            summary: "CANARY_PROSE_MUST_NOT_LEAK".into(),
-            elapsed_ms: 5,
-            tool_calls: 1,
-            claim_limits: vec![],
-            cleaned_up: false,
-            failure_kind: Some(FailureKind::CheckerFailed),
-            phase: None,
-        };
-
-        publish_terminal_receipt(&root, &plan, &request, &result, None).unwrap();
-
-        let store = VerificationStore::open_for_repo(&root).unwrap();
-        let dto = resolve_consumer_receipt(&store, "slot-proj-task", 0)
-            .unwrap()
-            .expect("slot 0 receipt");
-        assert_eq!(dto.ref_slot, Some(0));
-        assert_eq!(dto.lifecycle, Lifecycle::Failed);
-        assert!(!dto.to_json().contains("CANARY_PROSE_MUST_NOT_LEAK"));
-
-        let diag = resolve_repair_diagnostic(&store, "slot-proj-task", 1)
-            .unwrap()
-            .expect("slot 1 diagnostic");
-        assert_eq!(diag, ce);
-        assert!(resolve_repair_diagnostic(&store, "slot-proj-task", 99)
-            .unwrap()
-            .is_none());
-
-        let _ = fs::remove_dir_all(&root);
-    }
 }

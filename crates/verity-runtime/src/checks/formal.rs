@@ -1,7 +1,7 @@
 use super::{
     capture_evidence_digest, checker_program, classify_infrastructure_code, command, compact_line,
     evidence_files, external_native_path, failure, files_evidence_digest, finalize_check_outcome,
-    inside, run, tracked, version, CheckContext,
+    infra_blocked, inside, proof_obligation, run, tracked, version, CheckContext,
 };
 use crate::process::{Capture, Deadline};
 use std::collections::{BTreeMap, BTreeSet};
@@ -418,22 +418,8 @@ pub(crate) fn run_formal_with_phase(
                                 replay: ReplayStatus::Untried,
                                 evidence_digest,
                             },
-                            VerdictStatus::Inconclusive => CounterexampleV1::InfrastructureBlocked {
-                                check_id: check.id.clone(),
-                                tool: "kani".into(),
-                                code: "kani_inconclusive".into(),
-                                scope: check.scope,
-                                replay: ReplayStatus::Unavailable,
-                                evidence_digest,
-                            },
-                            VerdictStatus::InvalidReport => CounterexampleV1::InfrastructureBlocked {
-                                check_id: check.id.clone(),
-                                tool: "kani".into(),
-                                code: "kani_invalid_report".into(),
-                                scope: check.scope,
-                                replay: ReplayStatus::Unavailable,
-                                evidence_digest,
-                            },
+                            VerdictStatus::Inconclusive => infra_blocked(&check.id, "kani", "kani_inconclusive", check.scope, evidence_digest),
+                            VerdictStatus::InvalidReport => infra_blocked(&check.id, "kani", "kani_invalid_report", check.scope, evidence_digest),
                             VerdictStatus::Pass => unreachable!(),
                         };
                         result.counterexamples.push(counterexample);
@@ -521,14 +507,7 @@ pub(crate) fn run_formal_with_phase(
                         &format!("{stem}-trusted"),
                     )?;
                     if !compiled.status.success() {
-                        result.counterexamples.push(CounterexampleV1::InfrastructureBlocked {
-                            check_id: check.id.clone(),
-                            tool: "lean".into(),
-                            code: "trusted_checker_compile_failed".into(),
-                            scope: check.scope,
-                            replay: ReplayStatus::Unavailable,
-                            evidence_digest: capture_evidence_digest(&compiled),
-                        });
+                        result.counterexamples.push(infra_blocked(&check.id, "lean", "trusted_checker_compile_failed", check.scope, capture_evidence_digest(&compiled)));
                         return Err(format!(
                             "Lean trusted checker did not compile ({}; see evidence logs for {stem}-trusted)",
                             compiled.status
@@ -562,14 +541,7 @@ pub(crate) fn run_formal_with_phase(
                 )?;
                 if !parsed.status.success() {
                     let combined = format!("{}{}", parsed.stdout, parsed.stderr);
-                    result.counterexamples.push(CounterexampleV1::InfrastructureBlocked {
-                        check_id: check.id.clone(),
-                        tool: "lean".into(),
-                        code: "preflight_rejected".into(),
-                        scope: check.scope,
-                        replay: ReplayStatus::Unavailable,
-                        evidence_digest: capture_evidence_digest(&parsed),
-                    });
+                    result.counterexamples.push(infra_blocked(&check.id, "lean", "preflight_rejected", check.scope, capture_evidence_digest(&parsed)));
                     return Err(format_lean_preflight_error(
                         &combined,
                         &checkout_root,
@@ -613,18 +585,16 @@ pub(crate) fn run_formal_with_phase(
                     )?;
                     if !compiled.status.success() {
                         let first = check.obligations.first();
-                        result.counterexamples.push(CounterexampleV1::ProofObligation {
-                            check_id: check.id.clone(),
-                            obligation: first
+                        result.counterexamples.push(proof_obligation(
+                            check,
+                            first
                                 .map(|o| o.name.clone())
                                 .unwrap_or_else(|| module.clone()),
-                            goal: first
+                            first
                                 .map(|o| compact_line(&o.statement, 200))
                                 .unwrap_or_else(|| format!("compile Lean module {module}")),
-                            scope: check.scope,
-                            replay: ReplayStatus::Untried,
-                            evidence_digest: capture_evidence_digest(&compiled),
-                        });
+                            capture_evidence_digest(&compiled),
+                        ));
                         return Err(format!(
                             "Lean candidate module {module} did not compile ({}; see evidence logs for {stem}-{number}-module)",
                             compiled.status
@@ -663,14 +633,7 @@ pub(crate) fn run_formal_with_phase(
                     result.failed = check.obligations.len().max(1);
                     let evidence_digest = capture_evidence_digest(&output);
                     for obligation in &check.obligations {
-                        result.counterexamples.push(CounterexampleV1::ProofObligation {
-                            check_id: check.id.clone(),
-                            obligation: obligation.name.clone(),
-                            goal: compact_line(&obligation.statement, 200),
-                            scope: check.scope,
-                            replay: ReplayStatus::Untried,
-                            evidence_digest: evidence_digest.clone(),
-                        });
+                        result.counterexamples.push(proof_obligation(check, &obligation.name, compact_line(&obligation.statement, 200), evidence_digest.clone()));
                     }
                     return Err(format!(
                         "Lean statement check failed ({}; see evidence logs for {stem}-check)",
@@ -683,14 +646,7 @@ pub(crate) fn run_formal_with_phase(
                     result.failed = check.obligations.len().max(1);
                     let evidence_digest = capture_evidence_digest(&output);
                     for obligation in &check.obligations {
-                        result.counterexamples.push(CounterexampleV1::ProofObligation {
-                            check_id: check.id.clone(),
-                            obligation: obligation.name.clone(),
-                            goal: compact_line(&err, 200),
-                            scope: check.scope,
-                            replay: ReplayStatus::Untried,
-                            evidence_digest: evidence_digest.clone(),
-                        });
+                        result.counterexamples.push(proof_obligation(check, &obligation.name, compact_line(&err, 200), evidence_digest.clone()));
                     }
                     return Err(err);
                 }
@@ -725,34 +681,9 @@ pub(crate) fn run_formal_with_phase(
                                 result.failed += 1;
                                 let evidence_digest = capture_evidence_digest(&output);
                                 let ce = match err {
-                                    VerusValidationError::MissingSummary => {
-                                        CounterexampleV1::InfrastructureBlocked {
-                                            check_id: check.id.clone(),
-                                            tool: "verus".into(),
-                                            code: "missing_summary".into(),
-                                            scope: check.scope,
-                                            replay: ReplayStatus::Unavailable,
-                                            evidence_digest,
-                                        }
-                                    }
-                                    VerusValidationError::MalformedSummary => {
-                                        CounterexampleV1::InfrastructureBlocked {
-                                            check_id: check.id.clone(),
-                                            tool: "verus".into(),
-                                            code: "malformed_summary".into(),
-                                            scope: check.scope,
-                                            replay: ReplayStatus::Unavailable,
-                                            evidence_digest,
-                                        }
-                                    }
-                                    _ => CounterexampleV1::ProofObligation {
-                                        check_id: check.id.clone(),
-                                        obligation: obligation.name.clone(),
-                                        goal: compact_line(&obligation.statement, 200),
-                                        scope: check.scope,
-                                        replay: ReplayStatus::Untried,
-                                        evidence_digest,
-                                    },
+                                    VerusValidationError::MissingSummary => infra_blocked(&check.id, "verus", "missing_summary", check.scope, evidence_digest),
+                                    VerusValidationError::MalformedSummary => infra_blocked(&check.id, "verus", "malformed_summary", check.scope, evidence_digest),
+                                    _ => proof_obligation(check, &obligation.name, compact_line(&obligation.statement, 200), evidence_digest),
                                 };
                                 result.counterexamples.push(ce);
                                 return Err(format!(
@@ -763,14 +694,7 @@ pub(crate) fn run_formal_with_phase(
                         };
                     if verified != 1 {
                         result.failed += 1;
-                        result.counterexamples.push(CounterexampleV1::ProofObligation {
-                            check_id: check.id.clone(),
-                            obligation: obligation.name.clone(),
-                            goal: compact_line(&obligation.statement, 200),
-                            scope: check.scope,
-                            replay: ReplayStatus::Untried,
-                            evidence_digest: capture_evidence_digest(&output),
-                        });
+                        result.counterexamples.push(proof_obligation(check, &obligation.name, compact_line(&obligation.statement, 200), capture_evidence_digest(&output)));
                         return Err(format!(
                             "Verus did not uniquely verify obligation {} (see evidence logs for {stem}-{number})",
                             obligation.name
@@ -879,16 +803,7 @@ pub(crate) fn run_formal_with_phase(
         Err(reason) => {
             result.unavailable = reason.starts_with("unavailable:");
             if result.counterexamples.is_empty() {
-                result
-                    .counterexamples
-                    .push(CounterexampleV1::InfrastructureBlocked {
-                        check_id: check.id.clone(),
-                        tool: formal_adapter_name(check.adapter).into(),
-                        code: classify_infrastructure_code(&reason).into(),
-                        scope: check.scope,
-                        replay: ReplayStatus::Unavailable,
-                        evidence_digest: files_evidence_digest(&result.evidence, &reason),
-                    });
+                result.counterexamples.push(infra_blocked(&check.id, formal_adapter_name(check.adapter), classify_infrastructure_code(&reason), check.scope, files_evidence_digest(&result.evidence, &reason)));
             }
             result.reason = reason;
         }
