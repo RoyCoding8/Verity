@@ -142,18 +142,11 @@ export function buildModels(rawModels: unknown, rawOverrides: unknown) {
     ) {
       throw new Error(`Invalid model overrides for ${id}`);
     }
-    if (Object.hasOwn(overrides, "reasoning") && typeof overrides.reasoning !== "boolean") {
+    const reasoning = Object.hasOwn(overrides, "reasoning") ? overrides.reasoning : true;
+    const imageInput = Object.hasOwn(overrides, "image_input") ? overrides.image_input : true;
+    if (typeof reasoning !== "boolean" || typeof imageInput !== "boolean") {
       throw new Error(`Invalid model overrides for ${id}`);
     }
-    if (Object.hasOwn(overrides, "image_input") && typeof overrides.image_input !== "boolean") {
-      throw new Error(`Invalid model overrides for ${id}`);
-    }
-    const reasoning = Object.hasOwn(overrides, "reasoning")
-      ? (overrides.reasoning as boolean)
-      : true;
-    const imageInput = Object.hasOwn(overrides, "image_input")
-      ? (overrides.image_input as boolean)
-      : true;
     models.push({
       id,
       name: id,
@@ -274,86 +267,63 @@ function registerConfiguredProviders(pi: ExtensionAPI): void {
   }
 }
 
+function copyFields(
+  src: Record<string, unknown>,
+  dst: Record<string, unknown>,
+  spec: { str?: string[]; nonEmpty?: Array<string | [string, string]>; num?: string[]; bool?: string[]; strArr?: string[] },
+): void {
+  for (const k of spec.str ?? []) if (typeof src[k] === "string") dst[k] = src[k];
+  for (const entry of spec.nonEmpty ?? []) {
+    const [k, alt] = Array.isArray(entry) ? entry : [entry, undefined];
+    const v = readNonEmptyString(src[k]) ?? (alt ? readNonEmptyString(src[alt]) : undefined);
+    if (v) dst[k] = v;
+  }
+  for (const k of spec.num ?? []) if (typeof src[k] === "number") dst[k] = src[k];
+  for (const k of spec.bool ?? []) if (typeof src[k] === "boolean") dst[k] = src[k];
+  for (const k of spec.strArr ?? []) {
+    if (Array.isArray(src[k])) dst[k] = src[k].filter((item): item is string => typeof item === "string");
+  }
+}
+
+const CHECK_FIELDS = {
+  str: ["id", "outcome", "version", "scope"],
+  bool: ["unavailable"],
+  num: ["executed", "failed", "skipped"],
+  strArr: ["case_ids", "assumptions", "bounds"],
+};
+const RECEIPT_FIELDS = {
+  num: ["schema_version", "elapsed_ms", "tool_calls", "ref_slot"],
+  nonEmpty: [
+    "task_id", "mode", ["lifecycle", "status"], "checking", ["failure_kind", "failureKind"],
+    "phase", "base_commit", "candidate_commit", "checked_commit", ["plan_digest", "request_digest"],
+  ] as Array<string | [string, string]>,
+  strArr: ["claim_limits"],
+  bool: ["cleaned_up", "cleaned"],
+};
+
 function projectSubagentCheck(entry: unknown): Record<string, unknown> | undefined {
   if (!isRecord(entry)) return undefined;
   const projected: Record<string, unknown> = {};
-  if (typeof entry.id === "string") projected.id = entry.id;
-  if (typeof entry.outcome === "string") projected.outcome = entry.outcome;
-  if (typeof entry.unavailable === "boolean") projected.unavailable = entry.unavailable;
-  if (typeof entry.executed === "number") projected.executed = entry.executed;
-  if (typeof entry.failed === "number") projected.failed = entry.failed;
-  if (typeof entry.skipped === "number") projected.skipped = entry.skipped;
-  if (Array.isArray(entry.case_ids)) {
-    projected.case_ids = entry.case_ids.filter((item): item is string => typeof item === "string");
-  }
-  if (typeof entry.version === "string") projected.version = entry.version;
-  if (typeof entry.scope === "string") projected.scope = entry.scope;
-  if (Array.isArray(entry.assumptions)) {
-    projected.assumptions = entry.assumptions.filter((item): item is string => typeof item === "string");
-  }
-  if (Array.isArray(entry.bounds)) {
-    projected.bounds = entry.bounds.filter((item): item is string => typeof item === "string");
-  }
+  copyFields(entry, projected, CHECK_FIELDS);
   return Object.keys(projected).length > 0 ? projected : undefined;
 }
 
-function projectSubagentReceipt(
-  parsed: Record<string, unknown>,
-  code?: number | null,
-): Record<string, unknown> {
+function projectSubagentReceipt(parsed: Record<string, unknown>, code?: number | null): Record<string, unknown> {
   const projected: Record<string, unknown> = {};
-  if (typeof parsed.schema_version === "number") projected.schema_version = parsed.schema_version;
-  const taskId = readNonEmptyString(parsed.task_id);
-  if (taskId) projected.task_id = taskId;
-  const mode = readNonEmptyString(parsed.mode);
-  if (mode) projected.mode = mode;
-  const lifecycle = readNonEmptyString(parsed.lifecycle) ?? readNonEmptyString(parsed.status);
-  if (lifecycle) projected.lifecycle = lifecycle;
-  const checking = readNonEmptyString(parsed.checking);
-  if (checking) projected.checking = checking;
-  const failureKind =
-    readNonEmptyString(parsed.failure_kind) ?? readNonEmptyString(parsed.failureKind);
-  if (failureKind) projected.failure_kind = failureKind;
-  const phase = readNonEmptyString(parsed.phase);
-  if (phase) projected.phase = phase;
-  const baseCommit = readNonEmptyString(parsed.base_commit);
-  if (baseCommit) projected.base_commit = baseCommit;
-  const candidateCommit = readNonEmptyString(parsed.candidate_commit);
-  if (candidateCommit) projected.candidate_commit = candidateCommit;
-  const checkedCommit = readNonEmptyString(parsed.checked_commit);
-  if (checkedCommit) projected.checked_commit = checkedCommit;
-  const planDigest =
-    readNonEmptyString(parsed.plan_digest) ?? readNonEmptyString(parsed.request_digest);
-  if (planDigest) projected.plan_digest = planDigest;
-  if (typeof parsed.elapsed_ms === "number") projected.elapsed_ms = parsed.elapsed_ms;
-  if (typeof parsed.tool_calls === "number") projected.tool_calls = parsed.tool_calls;
-  if (Array.isArray(parsed.claim_limits)) {
-    projected.claim_limits = parsed.claim_limits.filter((item): item is string => typeof item === "string");
-  }
-  if (typeof parsed.cleaned_up === "boolean") projected.cleaned_up = parsed.cleaned_up;
-  if (typeof parsed.cleaned === "boolean") projected.cleaned = parsed.cleaned;
-  if (typeof parsed.ref_slot === "number") projected.ref_slot = parsed.ref_slot;
+  copyFields(parsed, projected, RECEIPT_FIELDS);
   const counterexamples: unknown[] = [];
   if (Array.isArray(parsed.checks)) {
     const projectedChecks: Record<string, unknown>[] = [];
     for (const check of parsed.checks) {
-      if (isRecord(check) && Array.isArray(check.counterexamples)) {
-        counterexamples.push(...check.counterexamples);
-      }
+      if (isRecord(check) && Array.isArray(check.counterexamples)) counterexamples.push(...check.counterexamples);
       const projectedCheck = projectSubagentCheck(check);
       if (projectedCheck !== undefined) projectedChecks.push(projectedCheck);
     }
     projected.checks = projectedChecks;
   }
-  if (Array.isArray(parsed.counterexamples)) {
-    counterexamples.push(...parsed.counterexamples);
-  }
-  if (counterexamples.length > 0 || Array.isArray(parsed.counterexamples)) {
-    projected.counterexamples = counterexamples;
-  }
-  if (code !== 0 && code !== null && code !== undefined) {
-    projected.exit_code = code;
-  }
+  if (Array.isArray(parsed.counterexamples)) counterexamples.push(...parsed.counterexamples);
+  if (counterexamples.length > 0 || Array.isArray(parsed.counterexamples)) projected.counterexamples = counterexamples;
+  if (code !== 0 && code !== null && code !== undefined) projected.exit_code = code;
   return projected;
 }
 
@@ -634,7 +604,6 @@ export interface CompletedWake {
   failureKind?: string;
   evidencePath?: string;
   phase?: string;
-  summary?: string;
   isError: boolean;
 }
 
@@ -916,12 +885,23 @@ ${response.stderr}`.includes("task is not active")) {
           notified: false,
         };
         backgroundJobs.set(params.task_id, job);
+        const elapsed = () => Math.round(((Date.now() - startedAt) / 1000) * 1000) / 1000;
+        const finishBg = () => {
+          settled = true;
+          clearTimeout(deadline);
+          void Promise.resolve(cancellation).finally(() => cleanupTempFiles(true));
+        };
+        const enqueueFailure = (error: unknown, elapsedSecs: number) => {
+          const concise = error instanceof Error ? error.message.split(/\r?\n/, 1)[0] : "execution_error";
+          enqueueCompletion(job, {
+            taskId: params.task_id, mode: params.mode.kind, elapsedSecs,
+            status: "failed", reason: concise, isError: true,
+          });
+        };
         void running.then(
           (bgResult) => {
-            settled = true;
-            clearTimeout(deadline);
-            void Promise.resolve(cancellation).finally(() => cleanupTempFiles(true));
-            const elapsedSecs = Math.round(((Date.now() - startedAt) / 1000) * 1000) / 1000;
+            finishBg();
+            const elapsedSecs = elapsed();
             if (ownedByThisCall && !wroteParentLink && parentSessionId && !isDuplicateTaskRejection(bgResult)) {
               void recordParentSessionLink(repo, params.task_id, parentSessionId);
             }
@@ -933,61 +913,20 @@ ${response.stderr}`.includes("task is not active")) {
               const status = typeof delegated?.lifecycle === "string"
                 ? delegated.lifecycle
                 : (finalized.isError ? "failed" : "completed");
-              enqueueCompletion(
-                job,
-                {
-                  taskId: params.task_id,
-                  mode: params.mode.kind,
-                  elapsedSecs,
-                  status,
-                  checking: typeof delegated?.checking === "string" ? delegated.checking : undefined,
-                  reason: delegated
-                    ? (failureKind ?? status)
-                    : readNonEmptyString(finalized.content[0]?.text),
-                  failureKind,
-                  evidencePath: extractEvidencePath(delegated),
-                  phase: readNonEmptyString(delegated?.phase),
-                  summary: "",
-                  isError: Boolean(finalized.isError),
-                },
-              );
+              enqueueCompletion(job, {
+                taskId: params.task_id, mode: params.mode.kind, elapsedSecs, status,
+                checking: typeof delegated?.checking === "string" ? delegated.checking : undefined,
+                reason: delegated ? (failureKind ?? status) : readNonEmptyString(finalized.content[0]?.text),
+                failureKind, evidencePath: extractEvidencePath(delegated),
+                phase: readNonEmptyString(delegated?.phase), isError: Boolean(finalized.isError),
+              });
             } catch (error) {
-              const concise = error instanceof Error ? error.message.split(/\r?\n/, 1)[0] : "execution_error";
-              enqueueCompletion(
-                job,
-                {
-                  taskId: params.task_id,
-                  mode: params.mode.kind,
-                  elapsedSecs,
-                  status: "failed",
-                  reason: concise,
-                  summary: "",
-                  isError: true,
-                },
-              );
+              enqueueFailure(error, elapsedSecs);
             }
           },
-          (error) => {
-            settled = true;
-            clearTimeout(deadline);
-            void Promise.resolve(cancellation).finally(() => cleanupTempFiles(true));
-            const elapsedSecs = Math.round(((Date.now() - startedAt) / 1000) * 1000) / 1000;
-            const concise = error instanceof Error ? error.message.split(/\r?\n/, 1)[0] : "execution_error";
-            enqueueCompletion(
-              job,
-              {
-                taskId: params.task_id,
-                mode: params.mode.kind,
-                elapsedSecs,
-                status: "failed",
-                reason: concise,
-                summary: "",
-                isError: true,
-              },
-            );
-          },
+          (error) => { finishBg(); enqueueFailure(error, elapsed()); },
         );
-        const elapsedSecs = Math.round(((Date.now() - startedAt) / 1000) * 1000) / 1000;
+        const elapsedSecs = elapsed();
         const receipt = {
           task_id: params.task_id,
           status: "backgrounded" as const,
@@ -1069,10 +1008,7 @@ ${response.stderr}`.includes("task is not active")) {
         await recordParentSessionLink(repo, params.task_id, parentSessionId);
       }
       if (isRecord(finalized.details?.result)) {
-        const projectedText =
-          finalized.content[0]?.text ??
-          JSON.stringify(projectSubagentReceipt(finalized.details.result, result.code));
-        onUpdate?.({ content: [{ type: "text", text: projectedText }], details: { result: finalized.details.result } });
+        onUpdate?.({ content: [{ type: "text", text: finalized.content[0].text }], details: { result: finalized.details.result } });
       }
       return finalized;
     },

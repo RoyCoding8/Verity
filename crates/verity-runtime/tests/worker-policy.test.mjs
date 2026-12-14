@@ -193,16 +193,6 @@ test("only selected provider is registered with desktop-compatible models/API an
   assert.equal(provider.config.apiKey, "verity-no-key");
   assert.deepEqual(provider.config.models, [{ id: "fixture", name: "fixture", reasoning: true,
     input: ["text", "image"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 128000, maxTokens: 16384 }]);
-  for (const [overrides, contextWindow, maxTokens, reasoning, input] of [
-    [{ context_window: 1000000, max_tokens: 65536, reasoning: false, image_input: false }, 1000000, 65536, false, ["text"]],
-    [{ context_window: 8192 }, 8192, 8192, true, ["text", "image"]],
-  ]) {
-    const configured = selectedProvider({ VERITY_DESKTOP_PROVIDERS: JSON.stringify([
-      { ...providerEntry, model_overrides: { fixture: overrides } },
-    ]) }).config.models[0];
-    assert.deepEqual({ contextWindow: configured.contextWindow, maxTokens: configured.maxTokens,
-      reasoning: configured.reasoning, input: configured.input }, { contextWindow, maxTokens, reasoning, input });
-  }
   const remote = { ...providerEntry, base_url: "https://example.invalid/v1", api_key_env: "VERITY_DESKTOP_KEY_SELECTED" };
   const selected = selectedProvider({ VERITY_DESKTOP_PROVIDERS: JSON.stringify([remote]), VERITY_DESKTOP_KEY_SELECTED: "fixture-only" });
   assert.equal(selected.config.apiKey, "$VERITY_DESKTOP_KEY_SELECTED");
@@ -217,11 +207,6 @@ test("malformed/multiple providers and absent or unrelated credentials fail clos
     JSON.stringify([{ ...providerEntry, base_url: "https://example.invalid" }]),
     JSON.stringify([{ ...providerEntry, api_key_env: "VERITY_DESKTOP_KEY_SELECTED" }]),
     JSON.stringify([{ ...providerEntry, api_key_env: "OTHER_KEY" }])];
-  for (const settings of [{ context_window: 0 }, { max_tokens: 0 }, { context_window: -1 },
-    { max_tokens: 1.5 }, { context_window: 4294967296 }, { context_window: 8192, max_tokens: 8193 },
-    { reasoning: "yes" }, { image_input: 1 }]) {
-    bad.push(JSON.stringify([{ ...providerEntry, model_overrides: { fixture: settings } }]));
-  }
   for (const raw of bad) assert.throws(() => selectedProvider({ VERITY_DESKTOP_PROVIDERS: raw, OTHER_KEY: "fixture-only" }));
 });
 

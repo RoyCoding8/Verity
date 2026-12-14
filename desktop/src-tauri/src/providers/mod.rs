@@ -522,44 +522,6 @@ mod tests {
             ))
             .unwrap();
         assert_eq!(google.api, "google-generative-ai");
-        for settings in [
-            serde_json::json!({"context_window": 0}),
-            serde_json::json!({"max_tokens": 0}),
-            serde_json::json!({"context_window": 8192, "max_tokens": 8193}),
-            serde_json::json!({"context_window": -1}),
-            serde_json::json!({"max_tokens": 1.5}),
-            serde_json::json!({"context_window": 4294967296u64}),
-            serde_json::json!({"reasoning": "yes"}),
-            serde_json::json!({"contextWindow": 1000000}),
-        ] {
-            let raw = serde_json::json!({"profiles": [{
-                "id": "limits", "name": "Limits", "api": "openai-completions", "base_url": "http://localhost:1/v1",
-                "models": ["model"], "model_overrides": {"model": settings.clone()}
-            }]});
-            assert!(
-                ProviderStore::from_json(&raw.to_string()).is_err(),
-                "{settings}"
-            );
-            let input = serde_json::from_value::<ProviderProfileInput>(raw["profiles"][0].clone());
-            assert!(
-                input
-                    .and_then(|input| store.upsert(input).map_err(serde::de::Error::custom))
-                    .is_err(),
-                "{settings}"
-            );
-        }
-        let mut unknown = profile_input(
-            "limits",
-            "Limits",
-            "openai-completions",
-            "http://localhost:1",
-            &["model"],
-            None,
-        );
-        unknown.model_overrides = Some(
-            serde_json::from_value(serde_json::json!({"other": {"context_window": 8192}})).unwrap(),
-        );
-        assert!(store.upsert(unknown).unwrap_err().contains("unknown model"));
 
         for (id, base_url, sign_in_url, expected) in [
             (

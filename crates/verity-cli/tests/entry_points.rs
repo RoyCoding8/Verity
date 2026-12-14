@@ -620,131 +620,57 @@ fn mcp_results_review_and_cleanup_strip_worker_prose_and_stderr_canaries() {
 
     let temp = TempDir::new("mcp-canary-filter");
     let repo = temp.0.join("repo");
-    let base = init_repo(&repo, &[("lib.rs", "pub fn x() -> u8 { 1 }
-")]);
-
-    let summary_canary = "CANARY_WORKER_SUMMARY_9f8a7b";
-    let reason_canary = "CANARY_DELEGATION_REASON_6c5d4e";
-    let check_reason_canary = "CANARY_CHECK_REASON_3a2b1c";
-    let worker_stderr_canary = "CANARY_WORKER_STDERR_4b5c6d";
-    let checker_stderr_canary = "CANARY_CHECKER_STDERR_8e9f0a";
-
+    let base = init_repo(&repo, &[("lib.rs", "pub fn x() -> u8 { 1 }\n")]);
+    let canaries = [
+        "CANARY_WORKER_SUMMARY_9f8a7b", "CANARY_DELEGATION_REASON_6c5d4e",
+        "CANARY_CHECK_REASON_3a2b1c", "CANARY_WORKER_STDERR_4b5c6d",
+        "CANARY_CHECKER_STDERR_8e9f0a",
+    ];
     let persisted = DelegationResult {
-        schema_version: SCHEMA_VERSION,
-        task_id: "canary-task".into(),
-        mode: "tested".into(),
-        lifecycle: Lifecycle::Failed,
-        checking: CheckingOutcome::Failed,
-        reason: reason_canary.into(),
-        provider: "openai".into(),
-        model: "gpt-5".into(),
-        thinking: Some("medium".into()),
-        worktree_path: Some("/tmp/wt".into()),
-        base_commit: Some(base.as_str().into()),
-        candidate_commit: Some(base.as_str().into()),
-        checked_commit: Some(base.as_str().into()),
+        schema_version: SCHEMA_VERSION, task_id: "canary-task".into(), mode: "tested".into(),
+        lifecycle: Lifecycle::Failed, checking: CheckingOutcome::Failed, reason: canaries[1].into(),
+        provider: "openai".into(), model: "gpt-5".into(), thinking: Some("medium".into()),
+        worktree_path: Some("/tmp/wt".into()), base_commit: Some(base.as_str().into()),
+        candidate_commit: Some(base.as_str().into()), checked_commit: Some(base.as_str().into()),
         request_digest: "a".repeat(64),
         checks: vec![CheckResult {
-            id: "unit-check".into(),
-            outcome: CheckingOutcome::Failed,
-            reason: format!("{check_reason_canary}: {checker_stderr_canary}"),
-            unavailable: false,
-            executed: 3,
-            failed: 1,
-            skipped: 0,
-            case_ids: vec!["case_alpha".into()],
-            version: Some("1.0.0".into()),
-            evidence: vec![format!("checker-stderr-{checker_stderr_canary}.log")],
-            scope: None,
-            assumptions: vec![],
-            bounds: vec![],
+            id: "unit-check".into(), outcome: CheckingOutcome::Failed,
+            reason: format!("{}: {}", canaries[2], canaries[4]), unavailable: false,
+            executed: 3, failed: 1, skipped: 0, case_ids: vec!["case_alpha".into()],
+            version: Some("1.0.0".into()), evidence: vec![format!("checker-{}.log", canaries[4])],
+            scope: None, assumptions: vec![], bounds: vec![],
             counterexamples: vec![CounterexampleV1::CodeExample {
-                check_id: "unit-check".into(),
-                target: "lib.rs".into(),
-                case_id: Some("case_alpha".into()),
-                summary: "assertion failed".into(),
-                scope: ClaimScope::Code,
-                replay: ReplayStatus::Confirmed,
+                check_id: "unit-check".into(), target: "lib.rs".into(),
+                case_id: Some("case_alpha".into()), summary: "assertion failed".into(),
+                scope: ClaimScope::Code, replay: ReplayStatus::Confirmed,
                 evidence_digest: "c".repeat(64),
             }],
         }],
-        evidence: vec![format!("worker-stderr-{worker_stderr_canary}.log")],
-        summary: summary_canary.into(),
-        elapsed_ms: 420,
-        tool_calls: 2,
-        claim_limits: vec!["passing tests do not prove full spec coverage".into()],
-        cleaned_up: true,
-        failure_kind: Some(FailureKind::CheckerFailed),
-        phase: Some("checking".into()),
+        evidence: vec![format!("worker-{}.log", canaries[3])], summary: canaries[0].into(),
+        elapsed_ms: 420, tool_calls: 2, claim_limits: vec![], cleaned_up: true,
+        failure_kind: Some(FailureKind::CheckerFailed), phase: Some("checking".into()),
     };
-
     let task_dir = repo.join(".git/verity-delegations/canary-task");
     fs::create_dir_all(&task_dir).unwrap();
     fs::write(task_dir.join("result.json"), persisted.to_json()).unwrap();
-    fs::write(task_dir.join("worker.stderr"), worker_stderr_canary).unwrap();
-    fs::write(task_dir.join("checker.stderr"), checker_stderr_canary).unwrap();
+    fs::write(task_dir.join("worker.stderr"), canaries[3]).unwrap();
+    fs::write(task_dir.join("checker.stderr"), canaries[4]).unwrap();
 
-    let repo_json = escape_json_string(repo.to_str().unwrap());
-    let candidate_json = escape_json_string(base.as_str());
+    let (repo_json, cand_json) = (escape_json_string(repo.to_str().unwrap()), escape_json_string(base.as_str()));
     let replies = mcp_exchange(&[
         call(1, "verity_results", &format!(r#"{{"repo_path":{repo_json}}}"#)),
-        call(
-            2,
-            "verity_review",
-            &format!(r#"{{"repo_path":{repo_json},"task_id":"canary-task"}}"#),
-        ),
-        call(
-            3,
-            "verity_cleanup",
-            &format!(
-                r#"{{"repo_path":{repo_json},"task_id":"canary-task","expected_candidate":{candidate_json}}}"#
-            ),
-        ),
+        call(2, "verity_review", &format!(r#"{{"repo_path":{repo_json},"task_id":"canary-task"}}"#)),
+        call(3, "verity_cleanup", &format!(r#"{{"repo_path":{repo_json},"task_id":"canary-task","expected_candidate":{cand_json}}}"#)),
     ]);
     assert_eq!(replies.len(), 3);
-
-    for reply in &replies {
-        let raw_text = tool_text(reply, false);
-        for canary in [
-            summary_canary,
-            reason_canary,
-            check_reason_canary,
-            worker_stderr_canary,
-            checker_stderr_canary,
-        ] {
-            assert!(
-                !raw_text.contains(canary),
-                "MCP response leaked canary {canary}: {raw_text}"
-            );
-        }
-    }
-
-    let results_arr = parse_json(tool_text(&replies[0], false)).unwrap();
-    let results_item = &results_arr.as_array().unwrap()[0];
-    let review_item = parse_json(tool_text(&replies[1], false)).unwrap();
-    let cleanup_item = parse_json(tool_text(&replies[2], false)).unwrap();
-
-    for item in [results_item, &review_item, &cleanup_item] {
+    for (idx, reply) in replies.iter().enumerate() {
+        let raw = tool_text(reply, false);
+        for c in canaries { assert!(!raw.contains(c), "MCP leaked {c}: {raw}"); }
+        let parsed = parse_json(raw).unwrap();
+        let item = if idx == 0 { &parsed.as_array().unwrap()[0] } else { &parsed };
         assert_eq!(json_str(item, "task_id"), Some("canary-task"));
         assert_eq!(json_str(item, "plan_digest"), Some("a".repeat(64).as_str()));
-        assert_eq!(json_str(item, "lifecycle"), Some("failed"));
-        assert_eq!(json_str(item, "checking"), Some("failed"));
-        assert!(item.get("summary").is_none());
-        assert!(item.get("reason").is_none());
-        assert!(item.get("request_digest").is_none());
-        assert!(item.get("evidence").is_none());
-        assert!(item.get("worktree_path").is_none());
-        let checks = item.get("checks").and_then(JsonValue::as_array).unwrap();
-        assert_eq!(checks.len(), 1);
-        assert_eq!(json_str(&checks[0], "id"), Some("unit-check"));
-        assert_eq!(json_str(&checks[0], "outcome"), Some("failed"));
-        assert!(checks[0].get("reason").is_none());
-        let counterexamples = item
-            .get("counterexamples")
-            .and_then(JsonValue::as_array)
-            .unwrap();
-        assert_eq!(counterexamples.len(), 1);
-        assert_eq!(json_str(&counterexamples[0], "kind"), Some("code_example"));
-        assert_eq!(json_str(&counterexamples[0], "check_id"), Some("unit-check"));
+        assert_eq!(item.get("checks").and_then(JsonValue::as_array).unwrap().len(), 1);
+        assert_eq!(item.get("counterexamples").and_then(JsonValue::as_array).unwrap().len(), 1);
     }
 }

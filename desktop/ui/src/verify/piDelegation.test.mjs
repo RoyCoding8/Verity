@@ -27,7 +27,6 @@ function loadExtension(files = fsPromises) {
     if (name === "node:fs/promises") return files;
     if (name === "node:os") return os;
     if (name === "typebox") return { Type };
-    if (name === "@earendil-works/pi-coding-agent") return { truncateTail: content => ({ content }) };
     throw new Error(`Unexpected extension dependency ${name}`);
   }, (callback, delay) => {
     if (delay >= 120_000) requestDeadline = callback;
@@ -306,6 +305,127 @@ test("unavailable cancellation is reported with the eventual retained result", a
     assert.deepEqual(returned.details.result, result);
     assert.ok(returned.content.some(item => /Cancellation failed/.test(item.text)));
     assert.ok(updates.some(update => /Waiting for the controller/.test(update.content[0].text)));
+  } finally {
+    for (const key of Object.keys(process.env)) if (!(key in saved)) delete process.env[key];
+    Object.assign(process.env, saved);
+  }
+});
+
+test("verity-extension buildModels matches shared model-overrides parity fixture", () => {
+  const { cases } = JSON.parse(readFileSync(
+    new URL("../../../../crates/verity-core/tests/fixtures/model-overrides-parity.json", import.meta.url), "utf8",
+  ));
+  assert.ok(cases.length > 0);
+  for (const c of cases) {
+    const rawOverrides = Object.hasOwn(c, "model_overrides") ? c.model_overrides : undefined;
+    if (c.valid) {
+      const models = exports.buildModels(c.models, rawOverrides).map(m => ({
+        id: m.id, context_window: m.contextWindow, max_tokens: m.maxTokens,
+        reasoning: m.reasoning, image_input: m.input.includes("image"),
+      }));
+      assert.deepEqual(models, c.expected, c.name);
+    } else {
+      assert.throws(() => exports.buildModels(c.models, rawOverrides), c.name);
+    }
+  }
+});
+
+test("formatWakeBatch, formatSubagentOutput, and tool handlers never leak worker prose or raw stderr canaries", async () => {
+  const saved = { ...process.env };
+  const summaryCanary = "CANARY_PI_WORKER_SUMMARY_8a7b6c";
+  const reasonCanary = "CANARY_PI_REASON_5d4e3f";
+  const checkReasonCanary = "CANARY_PI_CHECK_REASON_2a1b0c";
+  const stderrCanary = "CANARY_PI_RAW_STDERR_9e8d7c";
+  const evidenceCanary = "CANARY_PI_EVIDENCE_1f2e3d";
+  const worktreeCanary = "/tmp/CANARY_PI_WORKTREE_4c5b6a";
+  try {
+    const wakeText = exports.formatWakeBatch([{
+      taskId: "canary-bg-1", mode: "tested", elapsedSecs: 4.2, status: "failed",
+      checking: "failed", failureKind: "checker_failed", phase: "checking",
+      reason: "checker_failed", summary: summaryCanary, isError: true,
+    }]);
+    assert.match(wakeText, /canary-bg-1.*status=failed.*checking=failed.*failureKind=checker_failed.*phase=checking/);
+    assert.equal(wakeText.includes(summaryCanary), false);
+    assert.equal(wakeText.includes("Worker summary:"), false);
+
+    const rawDelegationResult = {
+      schema_version: 1, task_id: "canary-sub-1", mode: "tested", lifecycle: "failed",
+      checking: "failed", failure_kind: "checker_failed", phase: "checking",
+      candidate_commit: "a".repeat(40), request_digest: "b".repeat(64),
+      worktree_path: worktreeCanary, evidence: [evidenceCanary], reason: reasonCanary, summary: summaryCanary,
+      checks: [{
+        id: "unit-check", outcome: "failed", reason: checkReasonCanary, unavailable: false,
+        executed: 2, failed: 1, skipped: 0, case_ids: ["case_one"], evidence: [evidenceCanary],
+        counterexamples: [{
+          kind: "code_example", check_id: "unit-check", target: "test.mjs", case_id: "case_one",
+          summary: "assertion failed", scope: "code", replay: "confirmed", evidence_digest: "c".repeat(64),
+        }],
+      }],
+    };
+    const receiptStdout = JSON.stringify(rawDelegationResult);
+    const receiptText = exports.formatSubagentOutput(receiptStdout, `line 1\n${stderrCanary}\nline 3`, 1);
+    const errorText = exports.formatSubagentOutput("", `fatal: ${stderrCanary}\nstack trace line 2`, 1);
+
+    process.env.VERITY_DISABLE_SUBAGENT_TOOLS = "0";
+    process.env.VERITY_MCP_BIN = "/mock/verity";
+    const tools = new Map();
+    exports.default({
+      on() {}, registerProvider() {}, registerTool(tool) { tools.set(tool.name, tool); }, getThinkingLevel: () => "off",
+      async exec(_bin, args) {
+        if (args[0] === "delegate") return { code: 1, killed: false, stdout: receiptStdout, stderr: stderrCanary };
+        if (args[0] === "results") return { code: 0, killed: false, stdout: JSON.stringify([rawDelegationResult]), stderr: stderrCanary };
+        if (args[0] === "cleanup") return { code: 0, killed: false, stdout: JSON.stringify({ ...rawDelegationResult, cleaned_up: true }), stderr: stderrCanary };
+        return { code: 1, killed: false, stdout: "", stderr: stderrCanary };
+      },
+    });
+    const ctx = { cwd: path.resolve("repo"), model: { provider: "p", id: "m" }, thinkingLevel: "off" };
+    const delegateUpdates = [];
+    const delegateRes = await tools.get("verity_delegate").execute("t1", {
+      task_id: "canary-sub-1", goal: "canary check", timeout_secs: 60, max_tool_calls: 2,
+      mode: {
+        kind: "tested", base_ref: "HEAD", write_scope: ["src"], forbidden: [], acceptance: "passes",
+        checks: [{ id: "unit-check", language: "javascript", adapter: "node", project_dir: ".", targets: ["test.mjs"] }],
+      },
+    }, undefined, u => delegateUpdates.push(u), ctx);
+    const listRes = await tools.get("verity_list_results").execute("t2", {}, undefined, undefined, ctx);
+    const cleanupRes = await tools.get("verity_cleanup").execute("t3", { task_id: "canary-sub-1", expected_candidate: "a".repeat(40) }, undefined, undefined, ctx);
+
+    const allCanaries = [summaryCanary, reasonCanary, checkReasonCanary, stderrCanary, evidenceCanary, worktreeCanary];
+    const outputs = [
+      ["receiptText", receiptText], ["delegateText", delegateRes.content[0].text],
+      ["delegateUpdateText", delegateUpdates.at(-1)?.content[0]?.text ?? ""],
+      ["listText", listRes.content[0].text], ["cleanupText", cleanupRes.content[0].text],
+    ];
+    for (const [label, text] of outputs) {
+      for (const canary of allCanaries) assert.equal(text.includes(canary), false, `${label} leaked ${canary}`);
+    }
+    const verifyProjected = (projected, label) => {
+      assert.equal(projected.task_id, "canary-sub-1", label);
+      assert.equal(projected.lifecycle, "failed", label);
+      assert.equal(projected.checking, "failed", label);
+      assert.equal(projected.failure_kind, "checker_failed", label);
+      assert.equal(projected.phase, "checking", label);
+      assert.equal(projected.candidate_commit, "a".repeat(40), label);
+      assert.equal(projected.checks.length, 1, label);
+      assert.equal(projected.checks[0].id, "unit-check", label);
+      assert.equal(projected.checks[0].reason, undefined, label);
+      assert.equal(projected.counterexamples.length, 1, label);
+      assert.equal(projected.counterexamples[0].check_id, "unit-check", label);
+      for (const forbidden of ["summary", "reason", "worktree_path", "evidence"]) assert.equal(projected[forbidden], undefined, label);
+    };
+    verifyProjected(JSON.parse(receiptText), "formatSubagentOutput");
+    verifyProjected(JSON.parse(delegateRes.content[0].text), "verity_delegate");
+    verifyProjected(JSON.parse(delegateUpdates.at(-1).content[0].text), "verity_delegate onUpdate");
+    const listed = JSON.parse(listRes.content[0].text);
+    assert.equal(listed.length, 1);
+    verifyProjected(listed[0], "verity_list_results");
+    const cleaned = JSON.parse(cleanupRes.content[0].text);
+    verifyProjected(cleaned, "verity_cleanup");
+    assert.equal(cleaned.cleaned_up, true);
+
+    assert.match(errorText, /error_class=cli_error, exit_code=1/);
+    assert.equal(errorText.includes(stderrCanary), false);
+    assert.equal(errorText.includes("stack trace"), false);
   } finally {
     for (const key of Object.keys(process.env)) if (!(key in saved)) delete process.env[key];
     Object.assign(process.env, saved);
