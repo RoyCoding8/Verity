@@ -1,24 +1,50 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use verity_core::delegation::{DelegationMode, FormalAdapter, TestAdapter};
 use verity_core::{sha256_bytes, SpecDigest};
 
-const LOGICAL_TOOLS: &[(&str, &[&str], Option<&str>)] = &[
-    ("cargo", &["cargo"], None),
-    ("rustc", &["rustc"], None),
-    ("python", &["python", "python3"], None),
-    ("node", &["node"], None),
-    ("java", &["java"], None),
-    ("lean", &["lean"], Some("VERITY_LEAN")),
-    ("lake", &["lake"], Some("VERITY_LAKE")),
-    ("verus", &["verus"], Some("VERITY_VERUS")),
+const LOGICAL_TOOLS: &[(&str, &str, Option<&str>)] = &[
+    ("cargo", "cargo", None),
+    ("rustc", "rustc", None),
+    ("rustdoc", "rustdoc", None),
+    ("python", PYTHON, Some("VERITY_PYTHON")),
+    ("node", "node", None),
+    ("npm", NPM, None),
+    ("java", "java", None),
+    ("lean", "lean", None),
+    ("lake", "lake", None),
+    ("verus", "verus", Some("VERITY_VERUS")),
 ];
 
-const PYTHON_SITE_PACKAGES_PROBE: &str =
-    "import site; dirs = list(getattr(site, 'getsitepackages', lambda: [])()); \
-     u = getattr(site, 'getusersitepackages', lambda: '')(); \
-     u and dirs.append(u); print('\\n'.join(dirs))";
+pub(super) const PYTHON: &str = if cfg!(windows) { "python" } else { "python3" };
+pub(super) const NPM: &str = if cfg!(windows) { "npm.cmd" } else { "npm" };
+
+const PYTHON_LOAD_SET_PROBE: &str = r#"
+import os, site, sys, sysconfig
+sites = [*getattr(site, "getsitepackages", lambda: [])(), site.getusersitepackages()]
+for kind, path in [("tree", sysconfig.get_path("stdlib")), ("tree", sysconfig.get_path("platstdlib")),
+                   ("files", os.path.join(sys.base_prefix, "DLLs")),
+                   ("files", os.path.dirname(os.path.realpath(sys.executable)))]:
+    print(kind, path, sep="\t")
+for path in sites:
+    print("hooks", path, sep="\t")
+try:
+    import pytest
+except ImportError:
+    pytest = None
+roots = [os.path.realpath(path) for path in sites]
+for module in list(sys.modules.values()) if pytest else []:
+    origin = getattr(module, "__file__", None)
+    if not origin:
+        continue
+    origin = os.path.realpath(origin)
+    for root in roots:
+        if os.path.normcase(origin).startswith(os.path.normcase(root + os.sep)):
+            top = os.path.join(root, os.path.relpath(origin, root).split(os.sep)[0])
+            print("tree" if os.path.isdir(top) else "file", top, sep="\t")
+"#;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedTool {
@@ -26,59 +52,70 @@ pub struct ResolvedTool {
     pub digest: SpecDigest,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WatchKind {
-    /// Top-level `.pth`, `sitecustomize.py`, and `usercustomize.py` files.
-    PythonSitePackages,
-    /// Executable entries in a toolchain bin directory.
-    BinDir,
-    /// Both Python site-packages hooks and executable entries (caller-supplied extra dirs).
-    ExtraDir,
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Watch {
+    File(PathBuf),
+    Files(PathBuf),
+    Libs(PathBuf),
+    Tree(PathBuf),
+    Hooks(PathBuf),
 }
 
+/// Logical checker programs the checks of `mode` spawn.
+pub fn checker_tools(mode: &DelegationMode) -> BTreeSet<&'static str> {
+    let tests = match mode {
+        DelegationMode::Tested { checks, .. } => checks.iter().map(|c| c.adapter).collect(),
+        _ => Vec::new(),
+    };
+    let formal = match mode {
+        DelegationMode::Formal { contract, .. } => contract.checks.iter().map(|c| c.adapter).collect(),
+        _ => Vec::new(),
+    };
+    let tests = tests.into_iter().flat_map(|adapter| match adapter {
+        TestAdapter::Node => &["node"][..],
+        TestAdapter::Vitest => &["node", "npm"],
+        TestAdapter::Pytest | TestAdapter::Unittest => &["python"],
+        TestAdapter::Cargo => &["cargo", "rustc", "rustdoc"],
+    });
+    let formal = formal.into_iter().flat_map(|adapter| match adapter {
+        FormalAdapter::Kani => &["cargo", "rustc"][..],
+        FormalAdapter::Lean => &["lean", "lake"],
+        FormalAdapter::Verus => &["verus", "rustc"],
+        FormalAdapter::Tlc => &["java"],
+        FormalAdapter::Tlaps => &[],
+    });
+    tests.chain(formal).copied().collect()
+}
+
+/// Digests of the checker programs a delegation resolves and the files those programs load:
+/// the active Rust sysroot, the Python standard library and pytest's packages, the Lean
+/// prefix, the Java home, and the Verus distribution. Library trees outside that load set,
+/// such as Rust rlibs, Lean `.olean` files, and other site-packages, are not covered.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolchainSnapshot {
+    selected: BTreeSet<&'static str>,
     pub tools: BTreeMap<String, ResolvedTool>,
     pub watched_files: BTreeMap<PathBuf, SpecDigest>,
-    watched_dirs: BTreeMap<PathBuf, WatchKind>,
+    watches: BTreeSet<Watch>,
 }
 
 impl ToolchainSnapshot {
-    /// Captures absolute paths and SHA-256 digests of known checker binaries,
-    /// Python `site-packages` hook files (`.pth`, `sitecustomize.py`, `usercustomize.py`),
-    /// user-writable toolchain `bin` directories, and any `extra_watched_dirs`.
-    pub fn capture(extra_watched_dirs: &[PathBuf]) -> Result<Self, String> {
+    pub fn capture(
+        cwd: &Path,
+        selected: BTreeSet<&'static str>,
+        extra_watched_dirs: &[PathBuf],
+    ) -> Result<Self, String> {
         let mut tools = BTreeMap::new();
-        let mut watched_dirs = BTreeMap::new();
-
-        for &(logical, candidates, env_var) in LOGICAL_TOOLS {
-            if let Some(raw_path) = resolve_tool(candidates, env_var) {
-                let path = canonicalize_file(&raw_path)?;
-                let digest = hash_file(&path)?;
-                tools.insert(logical.to_string(), ResolvedTool { path, digest });
-            }
+        let mut watches = BTreeSet::new();
+        for (logical, program, env_var) in selected_tools(&selected) {
+            let Some(path) = resolve_logical(program, env_var) else {
+                continue;
+            };
+            let path = canonicalize_file(&path)?;
+            watches.extend(runtime_watches(logical, &path, cwd));
+            let digest = hash_file(&path)?;
+            tools.insert(logical.to_string(), ResolvedTool { path, digest });
         }
-
-        if let Some(python) = tools.get("python") {
-            for dir in discover_python_site_packages(&python.path) {
-                if let Ok(canon) = dir.canonicalize() {
-                    if canon.is_dir() {
-                        watched_dirs
-                            .entry(canon)
-                            .or_insert(WatchKind::PythonSitePackages);
-                    }
-                }
-            }
-        }
-
-        for dir in discover_toolchain_bin_dirs(&tools) {
-            if let Ok(canon) = dir.canonicalize() {
-                if canon.is_dir() && !is_broad_system_bin_dir(&canon) {
-                    watched_dirs.entry(canon).or_insert(WatchKind::BinDir);
-                }
-            }
-        }
-
         for dir in extra_watched_dirs {
             let canon = dir
                 .canonicalize()
@@ -86,104 +123,253 @@ impl ToolchainSnapshot {
             if !canon.is_dir() {
                 return Err(format!("watched path is not a directory: {}", dir.display()));
             }
-            watched_dirs.insert(canon, WatchKind::ExtraDir);
+            watches.insert(Watch::Files(canon));
         }
-
-        let watched_files = scan_watched_dirs(&watched_dirs)?;
-
+        let watched_files = scan(&watches)?;
         Ok(Self {
+            selected,
             tools,
             watched_files,
-            watched_dirs,
+            watches,
         })
     }
 
-    /// Re-hashes every resolved tool binary and re-scans every watched directory,
-    /// failing closed with a diagnostic listing any added, removed, or modified file.
+    /// Fails closed when a checker program resolves to a different file, appears, disappears,
+    /// or changes, or when any file in the captured load set is added, removed, or modified.
     pub fn verify_unchanged(&self) -> Result<(), String> {
         let mut deltas = Vec::new();
-
-        for (name, expected) in &self.tools {
-            match canonicalize_file(&expected.path).and_then(|p| hash_file(&p)) {
-                Ok(actual_digest) => {
-                    if actual_digest != expected.digest {
-                        deltas.push(format!(
-                            "modified tool {name} ({}): was {}, now {}",
-                            expected.path.display(),
-                            expected.digest.to_hex(),
-                            actual_digest.to_hex()
-                        ));
-                    }
+        for (logical, program, env_var) in selected_tools(&self.selected) {
+            let current = resolve_logical(program, env_var).map(|p| canonicalize_file(&p));
+            match (self.tools.get(logical), current) {
+                (None, None) => {}
+                (None, Some(path)) => deltas.push(format!(
+                    "tool {logical} appeared: {}",
+                    path.map_or_else(|e| e, |p| p.display().to_string())
+                )),
+                (Some(expected), None) => deltas.push(format!(
+                    "tool {logical} no longer resolves: {}",
+                    expected.path.display()
+                )),
+                (Some(_), Some(Err(err))) => {
+                    deltas.push(format!("tool {logical} is unreadable: {err}"))
                 }
-                Err(err) => {
-                    deltas.push(format!(
-                        "missing or unreadable tool {name} ({}): {err}",
-                        expected.path.display()
-                    ));
-                }
+                (Some(expected), Some(Ok(path))) if path != expected.path => deltas.push(format!(
+                    "tool {logical} now resolves to {} instead of {}",
+                    path.display(),
+                    expected.path.display()
+                )),
+                (Some(expected), Some(Ok(path))) => match hash_file(&path) {
+                    Ok(digest) if digest == expected.digest => {}
+                    Ok(digest) => deltas.push(format!(
+                        "modified tool {logical} ({}): was {}, now {}",
+                        path.display(),
+                        expected.digest.to_hex(),
+                        digest.to_hex()
+                    )),
+                    Err(err) => deltas.push(format!("tool {logical} is unreadable: {err}")),
+                },
             }
         }
-
-        let current_files = scan_watched_dirs(&self.watched_dirs)?;
-
-        for (path, expected_digest) in &self.watched_files {
-            match current_files.get(path) {
+        let current = scan(&self.watches)?;
+        for (path, expected) in &self.watched_files {
+            match current.get(path) {
                 None => deltas.push(format!("removed: {}", path.display())),
-                Some(actual_digest) if actual_digest != expected_digest => deltas.push(format!(
+                Some(actual) if actual != expected => deltas.push(format!(
                     "modified: {} (was {}, now {})",
                     path.display(),
-                    expected_digest.to_hex(),
-                    actual_digest.to_hex()
+                    expected.to_hex(),
+                    actual.to_hex()
                 )),
                 Some(_) => {}
             }
         }
-
-        for path in current_files.keys() {
-            if !self.watched_files.contains_key(path) {
-                deltas.push(format!("added: {}", path.display()));
-            }
-        }
-
+        deltas.extend(
+            current
+                .keys()
+                .filter(|path| !self.watched_files.contains_key(*path))
+                .map(|path| format!("added: {}", path.display())),
+        );
         if deltas.is_empty() {
             Ok(())
         } else {
             Err(format!("toolchain tripwire triggered:\n{}", deltas.join("\n")))
         }
     }
+}
 
-    pub fn resolved_path(&self, logical_name: &str) -> Option<&Path> {
-        self.tools.get(logical_name).map(|tool| tool.path.as_path())
+/// Resolves a bare program name the way the checks spawn it, so a checker always runs the
+/// file the tripwire hashed.
+pub(super) fn resolve_program(program: &str) -> Option<PathBuf> {
+    let candidate = Path::new(program);
+    if candidate.components().count() > 1 || candidate.is_absolute() {
+        return candidate.is_file().then(|| candidate.to_path_buf());
     }
+    let name = if cfg!(windows) && candidate.extension().is_none() {
+        format!("{program}.exe")
+    } else {
+        program.to_string()
+    };
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .map(|dir| dir.join(&name))
+        .find(|path| is_executable(path))
+}
 
-    /// Deterministic SHA-256 digest over sorted `(logical_name, digest)` and
-    /// `(watched_file, digest)` entries.
-    pub fn env_digest(&self) -> SpecDigest {
-        let mut buf = Vec::new();
-        buf.extend_from_slice(b"verity.toolchain_snapshot.v1\0");
-        buf.extend_from_slice(&(self.tools.len() as u64).to_be_bytes());
-        for (name, tool) in &self.tools {
-            buf.extend_from_slice(&(name.len() as u64).to_be_bytes());
-            buf.extend_from_slice(name.as_bytes());
-            buf.extend_from_slice(tool.digest.as_bytes());
+fn selected_tools<'a>(
+    selected: &'a BTreeSet<&'static str>,
+) -> impl Iterator<Item = (&'static str, &'static str, Option<&'static str>)> + 'a {
+    LOGICAL_TOOLS.iter().copied().filter(|(logical, ..)| selected.contains(logical))
+}
+
+fn resolve_logical(program: &str, env_var: Option<&str>) -> Option<PathBuf> {
+    env_var
+        .and_then(std::env::var_os)
+        .map(PathBuf::from)
+        .filter(|path| path.is_file())
+        .or_else(|| resolve_program(program))
+}
+
+fn runtime_watches(logical: &str, program: &Path, cwd: &Path) -> Vec<Watch> {
+    match logical {
+        "rustc" => probe(program, cwd, &["--print", "sysroot"])
+            .map(|sysroot| {
+                let sysroot = PathBuf::from(sysroot.trim());
+                let mut watches = vec![Watch::Files(sysroot.join("bin")), Watch::Libs(sysroot.join("lib"))];
+                if let Some(home) = rustup_home() {
+                    watches.push(Watch::File(home.join("settings.toml")));
+                }
+                watches
+            })
+            .unwrap_or_default(),
+        "lean" => probe(program, cwd, &["--print-prefix"])
+            .map(|prefix| {
+                let prefix = PathBuf::from(prefix.trim());
+                vec![Watch::Files(prefix.join("bin")), Watch::Libs(prefix.join("lib").join("lean"))]
+            })
+            .unwrap_or_default(),
+        "java" => probe(program, cwd, &["-XshowSettings:properties", "-version"])
+            .and_then(|text| {
+                text.lines()
+                    .find_map(|line| line.trim().strip_prefix("java.home = ").map(PathBuf::from))
+            })
+            .map(|home| vec![Watch::Files(home.join("bin")), Watch::Files(home.join("lib"))])
+            .unwrap_or_default(),
+        "verus" => program.parent().map(|dir| vec![Watch::Files(dir.into())]).unwrap_or_default(),
+        "python" => probe(program, cwd, &["-I", "-B", "-c", PYTHON_LOAD_SET_PROBE])
+            .map(|text| {
+                text.lines()
+                    .filter_map(|line| {
+                        let (kind, path) = line.split_once('\t')?;
+                        let path = PathBuf::from(path);
+                        Some(match kind {
+                            "tree" => Watch::Tree(path),
+                            "files" => Watch::Files(path),
+                            "hooks" => Watch::Hooks(path),
+                            "file" => Watch::File(path),
+                            _ => return None,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
+    .into_iter()
+    .filter_map(|watch| watch.canonical())
+    .collect()
+}
+
+fn probe(program: &Path, cwd: &Path, args: &[&str]) -> Option<String> {
+    let mut command = Command::new(program);
+    crate::process::clean_environment(&mut command);
+    let output = command.current_dir(cwd).args(args).output().ok()?;
+    output.status.success().then(|| {
+        String::from_utf8_lossy(&output.stdout).into_owned() + &String::from_utf8_lossy(&output.stderr)
+    })
+}
+
+fn rustup_home() -> Option<PathBuf> {
+    std::env::var_os("RUSTUP_HOME").map(PathBuf::from).or_else(|| {
+        std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+            .map(|home| PathBuf::from(home).join(".rustup"))
+    })
+}
+
+impl Watch {
+    fn canonical(self) -> Option<Self> {
+        let canon = |path: &Path, dir: bool| {
+            path.canonicalize()
+                .ok()
+                .filter(|canon| canon.is_dir() == dir && !is_broad_system_dir(canon))
+        };
+        Some(match self {
+            Self::File(path) => Self::File(canon(&path, false)?),
+            Self::Files(path) => Self::Files(canon(&path, true)?),
+            Self::Libs(path) => Self::Libs(canon(&path, true)?),
+            Self::Tree(path) => Self::Tree(canon(&path, true)?),
+            Self::Hooks(path) => Self::Hooks(canon(&path, true)?),
+        })
+    }
+}
+
+fn is_broad_system_dir(dir: &Path) -> bool {
+    ["/bin", "/sbin", "/usr/bin", "/usr/sbin", "/usr/local/bin", "/usr/local/sbin"]
+        .iter()
+        .any(|sys| dir == Path::new(sys))
+}
+
+fn scan(watches: &BTreeSet<Watch>) -> Result<BTreeMap<PathBuf, SpecDigest>, String> {
+    let mut paths = BTreeSet::new();
+    for watch in watches {
+        match watch {
+            Watch::File(path) => {
+                paths.insert(path.clone());
+            }
+            Watch::Files(dir) => collect(dir, false, &|_| true, &mut paths)?,
+            Watch::Libs(dir) => collect(dir, false, &is_shared_library, &mut paths)?,
+            Watch::Tree(dir) => collect(dir, true, &|_| true, &mut paths)?,
+            Watch::Hooks(dir) => collect(dir, false, &is_python_hook, &mut paths)?,
         }
-        buf.extend_from_slice(&(self.watched_files.len() as u64).to_be_bytes());
-        for (path, digest) in &self.watched_files {
-            let raw = path.to_string_lossy();
-            buf.extend_from_slice(&(raw.len() as u64).to_be_bytes());
-            buf.extend_from_slice(raw.as_bytes());
-            buf.extend_from_slice(digest.as_bytes());
-        }
-        SpecDigest::from_bytes(sha256_bytes(&buf))
     }
+    paths
+        .into_iter()
+        .filter(|path| path.exists())
+        .map(|path| Ok((path.clone(), hash_file(&path)?)))
+        .collect()
+}
 
-    /// Returns logical tool name -> binary digest, matching `ObligationCone.tools`.
-    pub fn tool_digests(&self) -> BTreeMap<String, SpecDigest> {
-        self.tools
-            .iter()
-            .map(|(name, tool)| (name.clone(), tool.digest))
-            .collect()
+fn collect(
+    dir: &Path,
+    recursive: bool,
+    keep: &dyn Fn(&str) -> bool,
+    out: &mut BTreeSet<PathBuf>,
+) -> Result<(), String> {
+    let read_error = |e: std::io::Error| format!("failed to read watched dir {}: {e}", dir.display());
+    for entry in fs::read_dir(dir).map_err(read_error)? {
+        let entry = entry.map_err(read_error)?;
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let kind = entry.file_type().map_err(read_error)?;
+        if kind.is_dir() {
+            if recursive && name != "site-packages" && name != "dist-packages" {
+                collect(&path, true, keep, out)?;
+            }
+        } else if keep(&name) {
+            if let Ok(canon) = path.canonicalize() {
+                if canon.is_file() {
+                    out.insert(canon);
+                }
+            }
+        }
     }
+    Ok(())
+}
+
+fn is_shared_library(name: &str) -> bool {
+    [".so", ".dylib", ".dll"].iter().any(|ext| name.ends_with(ext)) || name.contains(".so.")
+}
+
+fn is_python_hook(name: &str) -> bool {
+    name.ends_with(".pth") || name == "sitecustomize.py" || name == "usercustomize.py"
 }
 
 fn canonicalize_file(path: &Path) -> Result<PathBuf, String> {
@@ -197,152 +383,8 @@ fn canonicalize_file(path: &Path) -> Result<PathBuf, String> {
 }
 
 fn hash_file(path: &Path) -> Result<SpecDigest, String> {
-    let bytes =
-        fs::read(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    let bytes = fs::read(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
     Ok(SpecDigest::from_bytes(sha256_bytes(&bytes)))
-}
-
-fn resolve_tool(candidates: &[&str], env_var: Option<&str>) -> Option<PathBuf> {
-    if let Some(var) = env_var {
-        if let Some(val) = std::env::var_os(var) {
-            let p = PathBuf::from(val);
-            if p.is_file() {
-                return Some(p);
-            }
-        }
-    }
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        for &candidate in candidates {
-            let direct = dir.join(candidate);
-            if is_executable(&direct) {
-                return Some(direct);
-            }
-            #[cfg(windows)]
-            for ext in ["exe", "cmd", "bat"] {
-                let with_ext = dir.join(format!("{candidate}.{ext}"));
-                if with_ext.is_file() {
-                    return Some(with_ext);
-                }
-            }
-        }
-    }
-    None
-}
-
-fn discover_python_site_packages(python_path: &Path) -> Vec<PathBuf> {
-    let output = Command::new(python_path)
-        .args(["-I", "-c", PYTHON_SITE_PACKAGES_PROBE])
-        .output();
-    let Ok(output) = output else {
-        return Vec::new();
-    };
-    if !output.status.success() {
-        return Vec::new();
-    }
-    String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(PathBuf::from)
-        .collect()
-}
-
-fn discover_toolchain_bin_dirs(tools: &BTreeMap<String, ResolvedTool>) -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-
-    for name in ["cargo", "rustc", "lean", "lake", "verus"] {
-        if let Some(tool) = tools.get(name) {
-            if let Some(parent) = tool.path.parent() {
-                dirs.push(parent.to_path_buf());
-            }
-        }
-    }
-
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from);
-    if let Some(home) = home {
-        dirs.push(home.join(".cargo").join("bin"));
-        dirs.push(home.join(".elan").join("bin"));
-        let toolchains = home.join(".rustup").join("toolchains");
-        if let Ok(entries) = fs::read_dir(toolchains) {
-            for entry in entries.flatten() {
-                let bin = entry.path().join("bin");
-                if bin.is_dir() {
-                    dirs.push(bin);
-                }
-            }
-        }
-    }
-
-    if let Some(appdata) = std::env::var_os("APPDATA") {
-        dirs.push(PathBuf::from(appdata).join("npm"));
-    }
-
-    dirs
-}
-
-fn is_broad_system_bin_dir(dir: &Path) -> bool {
-    const SYSTEM_DIRS: &[&str] = &[
-        "/bin",
-        "/sbin",
-        "/usr/bin",
-        "/usr/sbin",
-        "/usr/local/bin",
-        "/usr/local/sbin",
-    ];
-    let text = dir.to_string_lossy();
-    SYSTEM_DIRS.iter().any(|&sys| text == sys)
-}
-
-fn scan_watched_dirs(
-    watched_dirs: &BTreeMap<PathBuf, WatchKind>,
-) -> Result<BTreeMap<PathBuf, SpecDigest>, String> {
-    let mut files = BTreeMap::new();
-    for (dir, &kind) in watched_dirs {
-        let entries = fs::read_dir(dir)
-            .map_err(|e| format!("failed to read watched dir {}: {e}", dir.display()))?;
-        for entry in entries {
-            let entry = entry
-                .map_err(|e| format!("failed to read entry in {}: {e}", dir.display()))?;
-            let path = entry.path();
-            if !matches_watch_kind(&path, kind) {
-                continue;
-            }
-            let canon = match path.canonicalize() {
-                Ok(p) if p.is_file() => p,
-                Ok(_) => continue,
-                Err(e) => {
-                    return Err(format!(
-                        "failed to canonicalize watched file {}: {e}",
-                        path.display()
-                    ));
-                }
-            };
-            let digest = hash_file(&canon)?;
-            files.insert(canon, digest);
-        }
-    }
-    Ok(files)
-}
-
-fn matches_watch_kind(path: &Path, kind: WatchKind) -> bool {
-    match kind {
-        WatchKind::PythonSitePackages => is_python_hook(path),
-        WatchKind::BinDir => is_executable(path),
-        WatchKind::ExtraDir => is_python_hook(path) || is_executable(path),
-    }
-}
-
-fn is_python_hook(path: &Path) -> bool {
-    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-        return false;
-    };
-    path.is_file()
-        && (name.ends_with(".pth")
-            || name == "sitecustomize.py"
-            || name == "usercustomize.py")
 }
 
 #[cfg(unix)]
@@ -388,64 +430,51 @@ mod tests {
         }
     }
 
-    fn write_exec(path: &Path, bytes: &[u8]) {
-        fs::write(path, bytes).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = fs::metadata(path).unwrap().permissions();
-            perms.set_mode(0o755);
-            fs::set_permissions(path, perms).unwrap();
-        }
+    fn cheap_tools() -> BTreeSet<&'static str> {
+        BTreeSet::from(["cargo", "node", "npm"])
     }
 
     #[test]
-    fn unchanged_snapshot_verifies_and_has_stable_env_digest() {
+    fn unchanged_snapshot_verifies_and_resolves_spawned_programs() {
         let dir = TempDir::new("stable");
         let bin = dir.path().join("fake-checker");
-        write_exec(&bin, b"#!/bin/sh\necho ok\n");
+        fs::write(&bin, b"ok").unwrap();
 
-        let snap = ToolchainSnapshot::capture(&[dir.path().to_path_buf()]).unwrap();
+        let snap = ToolchainSnapshot::capture(dir.path(), cheap_tools(), &[dir.path().to_path_buf()]).unwrap();
         assert!(snap.watched_files.contains_key(&bin.canonicalize().unwrap()));
-        assert_eq!(snap.tool_digests().len(), snap.tools.len());
-        for (name, tool) in &snap.tools {
-            assert_eq!(snap.resolved_path(name), Some(tool.path.as_path()));
-        }
-
-        snap.verify_unchanged().unwrap();
-        let snap2 = ToolchainSnapshot::capture(&[dir.path().to_path_buf()]).unwrap();
-        assert_eq!(snap.env_digest(), snap2.env_digest());
-    }
-
-    #[test]
-    fn modified_watched_binary_fails_closed() {
-        let dir = TempDir::new("mod-bin");
-        let bin = dir.path().join("fake-checker");
-        write_exec(&bin, b"v1-binary");
-
-        let snap = ToolchainSnapshot::capture(&[dir.path().to_path_buf()]).unwrap();
-        write_exec(&bin, b"v2-tampered");
-
-        let err = snap.verify_unchanged().unwrap_err();
-        assert!(
-            err.contains("modified:") && err.contains("fake-checker"),
-            "unexpected diagnostic: {err}"
-        );
-    }
-
-    #[test]
-    fn dropped_python_hooks_fail_closed() {
-        for filename in ["evil.pth", "sitecustomize.py", "usercustomize.py"] {
-            let dir = TempDir::new("py-hook");
-            let snap = ToolchainSnapshot::capture(&[dir.path().to_path_buf()]).unwrap();
-            let hook = dir.path().join(filename);
-            fs::write(&hook, b"import os\n").unwrap();
-
-            let err = snap.verify_unchanged().unwrap_err();
-            assert!(
-                err.contains("added:") && err.contains(filename),
-                "expected added {filename} diagnostic, got: {err}"
+        for (logical, program, _) in selected_tools(&cheap_tools()) {
+            assert_eq!(
+                snap.tools.get(logical).map(|tool| tool.path.clone()),
+                resolve_program(program).map(|path| path.canonicalize().unwrap()),
+                "{logical}"
             );
         }
+        snap.verify_unchanged().unwrap();
+    }
+
+    #[test]
+    fn changed_watched_files_fail_closed() {
+        for (filename, edit) in [("fake-checker", "modified:"), ("evil.pth", "added:")] {
+            let dir = TempDir::new("changed");
+            fs::write(dir.path().join("fake-checker"), b"v1").unwrap();
+            let snap = ToolchainSnapshot::capture(dir.path(), cheap_tools(), &[dir.path().to_path_buf()]).unwrap();
+            fs::write(dir.path().join(filename), b"v2").unwrap();
+
+            let err = snap.verify_unchanged().unwrap_err();
+            assert!(err.contains(edit) && err.contains(filename), "{err}");
+        }
+    }
+
+    #[test]
+    fn python_load_set_covers_stdlib_and_hooks() {
+        let Some(python) = resolve_program(PYTHON) else {
+            return;
+        };
+        let watches = runtime_watches("python", &python.canonicalize().unwrap(), Path::new("."));
+        let tree = watches.iter().any(|w| matches!(w, Watch::Tree(p) if p.join("os.py").is_file()));
+        let hooks = watches.iter().any(|w| matches!(w, Watch::Hooks(_)));
+        assert!(tree && hooks, "{watches:?}");
+        let files = scan(&watches.into_iter().collect()).unwrap();
+        assert!(files.keys().any(|p| p.ends_with(Path::new("unittest").join("case.py"))));
     }
 }

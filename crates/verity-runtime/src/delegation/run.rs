@@ -811,7 +811,7 @@ fn execute(
     let mut confirmed_witnesses: BTreeSet<String> = BTreeSet::new();
     let mut repair_feedback: Option<serde_json::Value> = None;
     let toolchain_tripwire = if matches!(request.mode, DelegationMode::Tested { .. } | DelegationMode::Formal { .. }) {
-        Some(checks::ToolchainSnapshot::capture(&[])?)
+        Some(checks::ToolchainSnapshot::capture(repo, checks::tripwire::checker_tools(&request.mode), &[])?)
     } else {
         None
     };
@@ -1020,7 +1020,7 @@ fn execute(
         }
 
         if let Some(ref snapshot) = toolchain_tripwire {
-            snapshot.verify_unchanged().map_err(|e| format!("toolchain tripwire triggered: {e}"))?;
+            snapshot.verify_unchanged()?;
         }
         result.phase = Some("checking".into());
         let _ = write_result(directory, result);

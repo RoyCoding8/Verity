@@ -244,7 +244,7 @@ pub fn run_test(context: &CheckContext<'_>, check: &TestCheck, index: usize) -> 
                 let python = checker_program(
                     "VERITY_PYTHON",
                     &checkout_root,
-                    Some(if cfg!(windows) { "python" } else { "python3" }),
+                    Some(super::tripwire::PYTHON),
                 )?;
                 result.version = Some(version(
                     context,
@@ -260,7 +260,7 @@ pub fn run_test(context: &CheckContext<'_>, check: &TestCheck, index: usize) -> 
                         &deadline,
                         &project,
                         &python,
-                        &["-I", "-m", "pytest", "--version"],
+                        &["-I", "-B", "-m", "pytest", "--version"],
                         &format!("{stem}-pytest-version"),
                     )?;
                     result.version = Some(format!(
@@ -272,7 +272,7 @@ pub fn run_test(context: &CheckContext<'_>, check: &TestCheck, index: usize) -> 
                 fs::write(&script, include_str!("../../resources/test-python.py"))
                     .map_err(|e| e.to_string())?;
                 let mut cmd = command(&python, &external_native_path(&project));
-                cmd.arg("-I")
+                cmd.args(["-I", "-B"])
                     .arg(external_native_path(&script))
                     .arg(if check.adapter == TestAdapter::Pytest {
                         "pytest"
@@ -296,7 +296,7 @@ pub fn run_test(context: &CheckContext<'_>, check: &TestCheck, index: usize) -> 
                 {
                     return Err("unavailable: Vitest requires frozen package.json and package-lock.json for npm ci --ignore-scripts".into());
                 }
-                let npm = if cfg!(windows) { "npm.cmd" } else { "npm" };
+                let npm = super::tripwire::NPM;
                 let empty_npmrc = context.evidence.join(format!("{stem}-empty.npmrc"));
                 fs::write(&empty_npmrc, "").map_err(|e| e.to_string())?;
                 let empty_npmrc = external_native_path(&empty_npmrc);

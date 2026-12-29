@@ -344,7 +344,7 @@ pub(super) fn reject_ancestor_cargo_config(checkout: &Path) -> Result<(), String
 }
 
 pub(super) fn command(program: &str, cwd: &Path) -> Command {
-    let mut command = Command::new(program);
+    let mut command = Command::new(tripwire::resolve_program(program).unwrap_or_else(|| program.into()));
     clean_environment(&mut command);
     command.current_dir(cwd);
     command
@@ -352,6 +352,11 @@ pub(super) fn command(program: &str, cwd: &Path) -> Command {
 
 pub(super) fn cargo_command(cwd: &Path, target_dir: &Path, cargo_home: &Path) -> Command {
     let mut cmd = command("cargo", cwd);
+    for (variable, tool) in [("RUSTC", "rustc"), ("RUSTDOC", "rustdoc")] {
+        if let Some(path) = tripwire::resolve_program(tool) {
+            cmd.env(variable, path);
+        }
+    }
     cmd.env("CARGO_TARGET_DIR", target_dir)
         .env("CARGO_HOME", cargo_home)
         .env("CARGO_INCREMENTAL", "0");
@@ -936,7 +941,10 @@ mod tests {
         let model = inside(&project, "nested models/Counter.tla", false).unwrap();
         let jar = inside(&project, "tla tools.jar", false).unwrap();
         let command = tlc_model_command(&project, &jar, &config, &model);
-        assert_eq!(command.get_program(), "java");
+        assert_eq!(
+            Path::new(command.get_program()).file_stem().unwrap(),
+            "java"
+        );
         let args: Vec<_> = command.get_args().collect();
         assert_eq!(args.len(), 8);
         for (index, expected) in [
