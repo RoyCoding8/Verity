@@ -1268,16 +1268,30 @@ fn cancellation_removes_the_live_checker_worktree() {
         "block the candidate checker",
     );
     let task = "cancel-checker";
-    let checker = repo.path().join(".verity/checker-worktrees").join(task);
+    let checker_root = std::env::temp_dir().join("verity-checker-checkouts");
+    let live_dirs = || -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(&checker_root)
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with(&format!("{task}-candidate-")))
+            })
+            .collect()
+    };
     let result = run_until_ready_then_cancel(
         repo.request(task, "tested"),
         &ready,
         "checker-ready",
         "checker cleanup hung",
-        || assert!(checker.is_dir()),
+        || assert!(!live_dirs().is_empty(), "expected live scratch checker checkout"),
     );
     assert_eq!(result.lifecycle, Lifecycle::Cancelled);
-    assert!(!checker.exists(), "cancelled checker worktree was retained");
+    assert!(live_dirs().is_empty(), "cancelled checker checkout was retained");
     let listed = run_git(repo.path(), &["worktree", "list", "--porcelain"]).unwrap();
     assert!(listed.status.success());
     assert!(!String::from_utf8_lossy(&listed.stdout)

@@ -254,6 +254,93 @@ impl Drop for IsolatedCargoTarget {
     }
 }
 
+pub(super) struct IsolatedCargoHome {
+    path: PathBuf,
+}
+
+impl IsolatedCargoHome {
+    pub(super) fn new(checkout: &Path, stem: &str) -> Result<Self, String> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+        let checkout_digest =
+            verity_core::SpecDigest::of_spec(&checkout.to_string_lossy()).to_hex();
+        let safe_stem: String = stem
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' })
+            .collect();
+        let dir = std::env::temp_dir().join(format!(
+            "verity-cargo-home-{}-{safe_stem}-{}-{seq}",
+            std::process::id(),
+            &checkout_digest[..12],
+        ));
+        fs::create_dir_all(&dir)
+            .map_err(|e| format!("failed to create isolated cargo home dir: {e}"))?;
+        let canonical = external_native_path(&dir.canonicalize().unwrap_or(dir));
+        let host_cargo_home = std::env::var_os("CARGO_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cargo")))
+            .or_else(|| std::env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join(".cargo")));
+        if let Some(host_home) = host_cargo_home {
+            for cache_dir in ["registry", "git"] {
+                let src = host_home.join(cache_dir);
+                if src.is_dir() {
+                    let dst = canonical.join(cache_dir);
+                    #[cfg(unix)]
+                    let _ = std::os::unix::fs::symlink(&src, &dst);
+                    #[cfg(not(unix))]
+                    {
+                        fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+                            fs::create_dir_all(dst)?;
+                            for entry in fs::read_dir(src)? {
+                                let entry = entry?;
+                                let target = dst.join(entry.file_name());
+                                if entry.file_type()?.is_dir() {
+                                    copy_dir_recursive(&entry.path(), &target)?;
+                                } else {
+                                    fs::copy(entry.path(), target)?;
+                                }
+                            }
+                            Ok(())
+                        }
+                        let _ = copy_dir_recursive(&src, &dst);
+                    }
+                }
+            }
+        }
+        Ok(Self { path: canonical })
+    }
+
+    pub(super) fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for IsolatedCargoHome {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+pub(super) fn reject_ancestor_cargo_config(checkout: &Path) -> Result<(), String> {
+    let canonical = checkout
+        .canonicalize()
+        .map_err(|e| format!("failed to canonicalize checkout for Cargo config check: {e}"))?;
+    for ancestor in canonical.ancestors().skip(1) {
+        let cargo_dir = ancestor.join(".cargo");
+        for name in ["config", "config.toml"] {
+            let candidate = cargo_dir.join(name);
+            if candidate.symlink_metadata().is_ok() {
+                return Err(format!(
+                    "rejected ancestor Cargo config outside checkout: {}",
+                    candidate.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn command(program: &str, cwd: &Path) -> Command {
     let mut command = Command::new(program);
     clean_environment(&mut command);
@@ -261,9 +348,10 @@ pub(super) fn command(program: &str, cwd: &Path) -> Command {
     command
 }
 
-pub(super) fn cargo_command(cwd: &Path, target_dir: &Path) -> Command {
+pub(super) fn cargo_command(cwd: &Path, target_dir: &Path, cargo_home: &Path) -> Command {
     let mut cmd = command("cargo", cwd);
     cmd.env("CARGO_TARGET_DIR", target_dir)
+        .env("CARGO_HOME", cargo_home)
         .env("CARGO_INCREMENTAL", "0");
     cmd
 }
@@ -1438,7 +1526,10 @@ exit 1\n",
                 assert_ne!(path_a, Path::new(&host_target));
                 assert_ne!(path_b, Path::new(&host_target));
             }
-            let cmd = cargo_command(&checkout_a, target_a.path());
+            let home_a = IsolatedCargoHome::new(&checkout_a, "test-0").unwrap();
+            let cmd = cargo_command(&checkout_a, target_a.path(), home_a.path());
+            assert!(!home_a.path().join("config").exists());
+            assert!(!home_a.path().join("config.toml").exists());
             let envs: std::collections::BTreeMap<_, _> = cmd
                 .get_envs()
                 .filter_map(|(k, v)| Some((k.to_str()?.to_string(), v?.to_str()?.to_string())))
@@ -1447,9 +1538,33 @@ exit 1\n",
                 envs.get("CARGO_TARGET_DIR").map(String::as_str),
                 Some(path_a.to_str().unwrap())
             );
+            assert_eq!(
+                envs.get("CARGO_HOME").map(String::as_str),
+                Some(home_a.path().to_str().unwrap())
+            );
             assert_eq!(envs.get("CARGO_INCREMENTAL").map(String::as_str), Some("0"));
         }
         assert!(!path_a.exists());
         assert!(!path_b.exists());
+    }
+
+    #[test]
+    fn reject_ancestor_cargo_config_blocks_parent_config_toml_only() {
+        let sb = CheckSandbox::new();
+        let checkout = sb.root.join("parent/checkout");
+        fs::create_dir_all(&checkout).unwrap();
+        assert!(reject_ancestor_cargo_config(&checkout).is_ok());
+
+        // Inside the checkout itself is allowed (outside-checkout check only).
+        fs::create_dir_all(checkout.join(".cargo")).unwrap();
+        fs::write(checkout.join(".cargo/config.toml"), "[build]\n").unwrap();
+        assert!(reject_ancestor_cargo_config(&checkout).is_ok());
+
+        // Ancestor directory .cargo/config.toml must fail closed.
+        let parent_cargo = sb.root.join("parent/.cargo");
+        fs::create_dir_all(&parent_cargo).unwrap();
+        fs::write(parent_cargo.join("config.toml"), "[build]\n").unwrap();
+        let err = reject_ancestor_cargo_config(&checkout).unwrap_err();
+        assert!(err.contains("ancestor Cargo config"), "{err}");
     }
 }

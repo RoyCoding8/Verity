@@ -84,6 +84,8 @@ fn git_command(repo_dir: &Path, args: &[&str]) -> Command {
         .env("GIT_OPTIONAL_LOCKS", "0")
         .arg("-c")
         .arg("core.hooksPath=/dev/null")
+        .arg("-c")
+        .arg("core.fsmonitor=false")
         .args(args);
     cmd
 }
@@ -297,6 +299,172 @@ pub fn remove_worktree(repo_dir: &Path, worktree_path: &Path) -> Result<(), GitE
         repo_dir,
         &["worktree", "remove", "--force", "--force", "--", wt_str],
     )?;
+    Ok(())
+}
+
+pub fn create_scratch_checkout(
+    repo_dir: &Path,
+    dest: &Path,
+    commit: &CommitOid,
+) -> Result<PathBuf, GitError> {
+    if dest.exists() {
+        std::fs::remove_dir_all(dest).map_err(|e| GitError::Io(e.to_string()))?;
+    }
+    std::fs::create_dir_all(dest).map_err(|e| GitError::Io(e.to_string()))?;
+    let repo_str = repo_dir
+        .to_str()
+        .ok_or_else(|| GitError::InvalidOutput("non-utf8 repo path".to_string()))?;
+    let init_res = (|| -> Result<(), GitError> {
+        require_git_ok(dest, &["init"])?;
+        require_git_ok(dest, &["fetch", "--no-tags", "--", repo_str, commit.as_str()])?;
+        require_git_ok(
+            dest,
+            &[
+                "-c",
+                "filter.*.smudge=",
+                "-c",
+                "filter.*.process=",
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "checkout",
+                "--detach",
+                "FETCH_HEAD",
+            ],
+        )?;
+        Ok(())
+    })();
+    if let Err(err) = init_res {
+        let _ = std::fs::remove_dir_all(dest);
+        return Err(err);
+    }
+    Ok(dest.to_path_buf())
+}
+
+pub fn verify_checkout_integrity(checkout: &Path, expected: &CommitOid) -> Result<(), GitError> {
+    if read_ref(checkout, "HEAD")?.as_ref() != Some(expected) {
+        return Err(GitError::InvalidOutput(
+            "checker HEAD changed from the pinned commit; verdict rejected".into(),
+        ));
+    }
+    let status = require_git_ok(
+        checkout,
+        &["status", "--porcelain=v1", "--untracked-files=all"],
+    )?;
+    if !status.is_empty() {
+        return Err(GitError::InvalidOutput(
+            "checker checkout contains modified or untracked files; verdict rejected".into(),
+        ));
+    }
+    let tree = require_git_ok(checkout, &["ls-tree", "-r", "-z", expected.as_str()])?;
+    let mut regular_files: Vec<(String, String)> = Vec::new();
+    for entry in tree.split(|&b| b == 0).filter(|e| !e.is_empty()) {
+        let Some(tab_pos) = entry.iter().position(|&b| b == b'\t') else {
+            return Err(GitError::InvalidOutput("malformed ls-tree entry".into()));
+        };
+        let header = std::str::from_utf8(&entry[..tab_pos])
+            .map_err(|_| GitError::InvalidOutput("non-UTF-8 ls-tree header".into()))?;
+        let rel = std::str::from_utf8(&entry[tab_pos + 1..])
+            .map_err(|_| GitError::InvalidOutput("non-UTF-8 ls-tree path".into()))?;
+        let mut parts = header.split(' ');
+        let Some(mode) = parts.next() else {
+            return Err(GitError::InvalidOutput("missing ls-tree mode".into()));
+        };
+        let Some(kind) = parts.next() else {
+            return Err(GitError::InvalidOutput("missing ls-tree type".into()));
+        };
+        let Some(oid) = parts.next() else {
+            return Err(GitError::InvalidOutput("missing ls-tree oid".into()));
+        };
+        if kind != "blob" {
+            continue;
+        }
+        let disk_path = checkout.join(rel);
+        let meta = std::fs::symlink_metadata(&disk_path).map_err(|e| {
+            GitError::InvalidOutput(format!("missing checkout entry '{rel}': {e}"))
+        })?;
+        if mode == "120000" {
+            if !meta.file_type().is_symlink() {
+                return Err(GitError::InvalidOutput(format!(
+                    "checker entry '{rel}' is no longer a symlink; verdict rejected"
+                )));
+            }
+            let target = std::fs::read_link(&disk_path)
+                .map_err(|e| GitError::Io(format!("read_link failed for '{rel}': {e}")))?;
+            #[cfg(unix)]
+            let target_bytes = {
+                use std::os::unix::ffi::OsStrExt;
+                target.as_os_str().as_bytes().to_vec()
+            };
+            #[cfg(not(unix))]
+            let target_bytes = target
+                .to_str()
+                .ok_or_else(|| GitError::InvalidOutput("non-UTF-8 symlink target".into()))?
+                .as_bytes()
+                .to_vec();
+            let out = run_git_with_stdin(checkout, &["hash-object", "--stdin"], target_bytes)?;
+            if !out.status.success() {
+                return Err(GitError::CommandFailed {
+                    args: vec!["hash-object".into(), "--stdin".into()],
+                    code: out.status.code(),
+                    stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+                });
+            }
+            let actual = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if actual != oid {
+                return Err(GitError::InvalidOutput(format!(
+                    "checker symlink '{rel}' OID mismatch (expected {oid}, got {actual}); verdict rejected"
+                )));
+            }
+        } else {
+            if !meta.file_type().is_file() {
+                return Err(GitError::InvalidOutput(format!(
+                    "checker entry '{rel}' is not a regular file; verdict rejected"
+                )));
+            }
+            regular_files.push((rel.to_string(), oid.to_string()));
+        }
+    }
+    if !regular_files.is_empty() {
+        let mut stdin_paths = Vec::new();
+        for (rel, _) in &regular_files {
+            stdin_paths.extend_from_slice(rel.as_bytes());
+            stdin_paths.push(b'\n');
+        }
+        let out = run_git_with_stdin(
+            checkout,
+            &["hash-object", "--no-filters", "--stdin-paths"],
+            stdin_paths,
+        )?;
+        if !out.status.success() {
+            return Err(GitError::CommandFailed {
+                args: vec![
+                    "hash-object".into(),
+                    "--no-filters".into(),
+                    "--stdin-paths".into(),
+                ],
+                code: out.status.code(),
+                stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            });
+        }
+        let actual_stdout = String::from_utf8_lossy(&out.stdout);
+        let actual_oids: Vec<&str> = actual_stdout.lines().collect();
+        if actual_oids.len() != regular_files.len() {
+            return Err(GitError::InvalidOutput(format!(
+                "hash-object returned {} OIDs for {} files",
+                actual_oids.len(),
+                regular_files.len()
+            )));
+        }
+        for ((rel, expected_oid), actual_oid) in regular_files.iter().zip(actual_oids.iter()) {
+            if actual_oid != expected_oid {
+                return Err(GitError::InvalidOutput(format!(
+                    "checker file '{rel}' OID mismatch (expected {expected_oid}, got {actual_oid}); verdict rejected"
+                )));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -664,5 +832,60 @@ ignored_dir/
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scratch_checkout_ignores_smudge_filter_and_detects_tampering() {
+        let root = std::env::temp_dir().join(format!(
+            "verity-git-scratch-integrity-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let repo = root.join("repo");
+        let scratch = root.join("scratch");
+        std::fs::create_dir_all(&repo).unwrap();
+        assert!(run_git(&repo, &["init", "-b", "main"])
+            .unwrap()
+            .status
+            .success());
+        assert!(run_git(
+            &repo,
+            &["config", "filter.evil.smudge", "echo POISONED; cat"]
+        )
+        .unwrap()
+        .status
+        .success());
+        std::fs::write(repo.join(".gitattributes"), "*.txt filter=evil\n").unwrap();
+        std::fs::write(repo.join("clean.txt"), "hello\n").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("clean.txt", repo.join("link.txt")).unwrap();
+        let commit = commit_worktree_changes(&repo, "base").unwrap();
+
+        create_scratch_checkout(&repo, &scratch, &commit).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(scratch.join("clean.txt")).unwrap(),
+            "hello\n"
+        );
+        verify_checkout_integrity(&scratch, &commit).unwrap();
+
+        // Untracked file must be rejected.
+        std::fs::write(scratch.join("extra.tmp"), "untracked\n").unwrap();
+        assert!(verify_checkout_integrity(&scratch, &commit).is_err());
+        std::fs::remove_file(scratch.join("extra.tmp")).unwrap();
+
+        // Tampered regular file must be rejected.
+        std::fs::write(scratch.join("clean.txt"), "tampered\n").unwrap();
+        assert!(verify_checkout_integrity(&scratch, &commit).is_err());
+        std::fs::write(scratch.join("clean.txt"), "hello\n").unwrap();
+
+        // Tampered symlink target must be rejected without dereferencing.
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(scratch.join("link.txt")).unwrap();
+            std::os::unix::fs::symlink("/nonexistent/target", scratch.join("link.txt")).unwrap();
+            assert!(verify_checkout_integrity(&scratch, &commit).is_err());
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

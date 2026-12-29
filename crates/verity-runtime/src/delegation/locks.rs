@@ -132,16 +132,6 @@ fn legacy_controller_alive(pid: u32) -> Result<bool, String> {
     Ok(status != WAIT_OBJECT_0)
 }
 
-pub(super) struct CheckerTree {
-    pub(super) repo: PathBuf,
-    pub(super) path: PathBuf,
-}
-
-impl Drop for CheckerTree {
-    fn drop(&mut self) {
-        let _ = with_cleanup_git(|| git::remove_worktree(&self.repo, &self.path));
-    }
-}
 
 pub(super) struct CancellationMonitor {
     finished: Arc<AtomicBool>,

@@ -2,8 +2,8 @@ use super::baseline::resolve_cargo_targets;
 use super::{
     capture_evidence_digest, cargo_command, checker_program, classify_infrastructure_code, command,
     compact_line, evidence_files, external_native_path, failure, files_evidence_digest,
-    finalize_check_outcome, infra_blocked, inside, push_code_examples, run, version, CheckContext,
-    IsolatedCargoTarget,
+    finalize_check_outcome, infra_blocked, inside, push_code_examples, reject_ancestor_cargo_config,
+    run, version, CheckContext, IsolatedCargoHome, IsolatedCargoTarget,
 };
 use crate::process::{Capture, Deadline};
 use serde_json::Value;
@@ -99,6 +99,7 @@ pub fn run_test(context: &CheckContext<'_>, check: &TestCheck, index: usize) -> 
             if targets.paths.iter().any(Option::is_none) {
                 return Err("Cargo test target source is missing".into());
             }
+            reject_ancestor_cargo_config(context.checkout)?;
             result.version = Some(version(
                 context,
                 &deadline,
@@ -108,6 +109,7 @@ pub fn run_test(context: &CheckContext<'_>, check: &TestCheck, index: usize) -> 
                 &format!("{stem}-version"),
             )?);
             let isolated_target = IsolatedCargoTarget::new(context.checkout, &stem)?;
+            let isolated_home = IsolatedCargoHome::new(context.checkout, &stem)?;
             for (target_index, target) in check.targets.iter().enumerate() {
                 let mut args = vec![
                     "test".to_string(),
@@ -130,7 +132,7 @@ pub fn run_test(context: &CheckContext<'_>, check: &TestCheck, index: usize) -> 
                 let list = run(
                     context,
                     &deadline,
-                    cargo_command(&project, isolated_target.path())
+                    cargo_command(&project, isolated_target.path(), isolated_home.path())
                         .args(&args)
                         .args(["--", "--list", "--format=terse"]),
                     &format!("{stem}-{target_index}-list"),
@@ -157,7 +159,7 @@ pub fn run_test(context: &CheckContext<'_>, check: &TestCheck, index: usize) -> 
                 let output = run(
                     context,
                     &deadline,
-                    cargo_command(&project, isolated_target.path())
+                    cargo_command(&project, isolated_target.path(), isolated_home.path())
                         .args(&args)
                         .args(["--", "--format=pretty", "--test-threads=1"]),
                     &format!("{stem}-{target_index}-run"),
@@ -258,7 +260,7 @@ pub fn run_test(context: &CheckContext<'_>, check: &TestCheck, index: usize) -> 
                         &deadline,
                         &project,
                         &python,
-                        &["-m", "pytest", "--version"],
+                        &["-I", "-m", "pytest", "--version"],
                         &format!("{stem}-pytest-version"),
                     )?;
                     result.version = Some(format!(
@@ -270,7 +272,8 @@ pub fn run_test(context: &CheckContext<'_>, check: &TestCheck, index: usize) -> 
                 fs::write(&script, include_str!("../../resources/test-python.py"))
                     .map_err(|e| e.to_string())?;
                 let mut cmd = command(&python, &external_native_path(&project));
-                cmd.arg(external_native_path(&script))
+                cmd.arg("-I")
+                    .arg(external_native_path(&script))
                     .arg(if check.adapter == TestAdapter::Pytest {
                         "pytest"
                     } else {
@@ -294,15 +297,26 @@ pub fn run_test(context: &CheckContext<'_>, check: &TestCheck, index: usize) -> 
                     return Err("unavailable: Vitest requires frozen package.json and package-lock.json for npm ci --ignore-scripts".into());
                 }
                 let npm = if cfg!(windows) { "npm.cmd" } else { "npm" };
+                let empty_npmrc = context.evidence.join(format!("{stem}-empty.npmrc"));
+                fs::write(&empty_npmrc, "").map_err(|e| e.to_string())?;
+                let empty_npmrc = external_native_path(&empty_npmrc);
+                let empty_home = context.evidence.join(format!("{stem}-npm-home"));
+                fs::create_dir_all(&empty_home).map_err(|e| e.to_string())?;
+                let empty_home = external_native_path(&empty_home);
                 let setup = run(
                     context,
                     &deadline,
-                    command(npm, &project).args([
-                        "ci",
-                        "--ignore-scripts",
-                        "--no-audit",
-                        "--no-fund",
-                    ]),
+                    command(npm, &project)
+                        .env("NPM_CONFIG_USERCONFIG", &empty_npmrc)
+                        .env("NPM_CONFIG_GLOBALCONFIG", &empty_npmrc)
+                        .env("HOME", &empty_home)
+                        .env("USERPROFILE", &empty_home)
+                        .args([
+                            "ci",
+                            "--ignore-scripts",
+                            "--no-audit",
+                            "--no-fund",
+                        ]),
                     &format!("{stem}-setup"),
                 )?;
                 if !setup.status.success() {
@@ -608,6 +622,20 @@ mod tests {
                 ),
                 "{id}: {res:?}"
             );
+            if adapter == TestAdapter::Unittest {
+                let phase_log = res
+                    .evidence
+                    .iter()
+                    .find(|p| p.ends_with(&format!("test-{idx}.phase.jsonl")))
+                    .expect("python phase log");
+                let log_text = std::fs::read_to_string(phase_log).unwrap();
+                let start_line: serde_json::Value = log_text
+                    .lines()
+                    .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                    .find(|v| v["event"] == "phase_start" && v["stem"] == format!("test-{idx}"))
+                    .expect("python phase_start");
+                assert_eq!(start_line["args"][0], "-I", "{start_line}");
+            }
         }
     }
 }

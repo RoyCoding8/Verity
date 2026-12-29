@@ -1,4 +1,4 @@
-use super::locks::{with_cleanup_git, CancellationMonitor, CheckerTree};
+use super::locks::{with_cleanup_git, CancellationMonitor};
 use super::storage::{
     atomic_write, private_directory, repository, reserve_task_directory, task_dir,
     TranscriptBuilder,
@@ -17,7 +17,7 @@ use crate::pi_rpc::{
 use crate::process::Deadline;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use verity_core::delegation::*;
@@ -25,6 +25,24 @@ use verity_core::sha256::canonical_object_digest;
 use verity_core::{
     check_scope, resolve_delegation_outcome, AbortSignal, CommitOid, RelPath, SpecDigest, TaskId,
 };
+
+fn scratch_checker_path(task: &str, suffix: &str) -> PathBuf {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    std::env::temp_dir()
+        .join("verity-checker-checkouts")
+        .join(format!("{task}-{suffix}-{}-{seq}", std::process::id()))
+}
+
+struct ScratchCheckerDir {
+    path: PathBuf,
+}
+
+impl Drop for ScratchCheckerDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
 
 fn create_delegation_worktree(
     repo: &Path,
@@ -370,15 +388,7 @@ fn clean_candidate(worktree: &Path) -> Result<(), String> {
 }
 
 fn verify_checker_checkout(worktree: &Path, expected: &CommitOid) -> Result<(), String> {
-    if git::read_ref(worktree, "HEAD").map_err(ge)?.as_ref() != Some(expected) {
-        return Err("checker HEAD changed from the pinned commit; verdict rejected".into());
-    }
-    let diff =
-        git::run_git(worktree, &["diff", "--exit-code", expected.as_str(), "--"]).map_err(ge)?;
-    if !diff.status.success() {
-        return Err("checker changed tracked candidate inputs; verdict rejected".into());
-    }
-    Ok(())
+    git::verify_checkout_integrity(worktree, expected).map_err(ge)
 }
 
 fn read_tree_oid(repo: &Path, commit: &CommitOid) -> Result<String, String> {
@@ -636,14 +646,10 @@ fn execute(
     } = &request.mode
     {
         let base = base_commit.as_ref().ok_or("missing base identity")?;
-        let path = repo
-            .join(".verity/checker-worktrees")
-            .join(format!("{}-baseline", task.as_str()));
-        create_delegation_worktree(repo, &path, task, base)?;
-        let baseline = CheckerTree {
-            repo: repo.to_path_buf(),
-            path,
-        };
+        let path = scratch_checker_path(task.as_str(), "baseline");
+        git::create_scratch_checkout(repo, &path, base).map_err(ge)?;
+        let baseline = ScratchCheckerDir { path };
+        verify_checker_checkout(&baseline.path, base)?;
         let evidence = directory.join("baseline-checks");
         private_directory(&evidence)?;
         let baseline_ctx = || {
@@ -959,7 +965,15 @@ fn execute(
                 .map(|p| RelPath::parse(p).map_err(|e| e.to_string()))
                 .collect::<Result<Vec<_>, _>>()
         };
-        check_scope(&changed, &paths(scope)?, &paths(forbidden)?).map_err(|e| e.to_string())?;
+        let mut forbidden_paths = paths(forbidden)?;
+        for artifact in &authoritative {
+            let rel = RelPath::parse(artifact).map_err(|e| e.to_string())?;
+            if changed.iter().any(|c| c == &rel) {
+                return Err(format!("main-owned formal artifact changed: {artifact}"));
+            }
+            forbidden_paths.push(rel);
+        }
+        check_scope(&changed, &paths(scope)?, &forbidden_paths).map_err(|e| e.to_string())?;
         checks::validate_baseline(repo, &head, &frozen)?;
         if let DelegationMode::Tested { checks, .. } = &request.mode {
             checks::validate_added_runner_configs(repo, base, &head, checks)?;
@@ -1003,12 +1017,9 @@ fn execute(
             private_directory(&attempt_dir)?;
             attempt_dir
         };
-        let checker_path = repo.join(".verity/checker-worktrees").join(task.as_str());
-        create_delegation_worktree(repo, &checker_path, task, &head)?;
-        let checker = CheckerTree {
-            repo: repo.to_path_buf(),
-            path: checker_path,
-        };
+        let checker_path = scratch_checker_path(task.as_str(), "candidate");
+        git::create_scratch_checkout(repo, &checker_path, &head).map_err(ge)?;
+        let checker = ScratchCheckerDir { path: checker_path };
         verify_checker_checkout(&checker.path, &head)?;
         if let DelegationMode::Formal { contract, .. } = &request.mode {
             checks::validate_formal_artifacts(&checker.path, &contract.checks)?;
