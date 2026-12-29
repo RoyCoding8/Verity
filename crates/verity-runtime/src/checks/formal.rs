@@ -1,7 +1,7 @@
 use super::{
     capture_evidence_digest, checker_program, classify_infrastructure_code, command, compact_line,
     evidence_files, external_native_path, failure, files_evidence_digest, finalize_check_outcome,
-    infra_blocked, inside, proof_obligation, run, tracked, version, CheckContext,
+    infra_blocked, inside, proof_obligation, run, run_with_stdout, tracked, version, CheckContext,
 };
 use crate::process::{Capture, Deadline};
 use std::collections::{BTreeMap, BTreeSet};
@@ -29,9 +29,7 @@ const LEAN_ALLOW_UNSANDBOXED_ENV: &str = "VERITY_LEAN_ALLOW_UNSANDBOXED_EXPORT";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum LeanReplayBackend {
-    ComparatorParanoid,
     LakeCheckParanoid,
-    LeanCheckerFresh,
     DegradedExportNoSandbox,
 }
 
@@ -52,63 +50,33 @@ pub(super) fn classify_lean_replay_exit(code: Option<i32>) -> LeanExitClass {
 
 pub(super) fn select_lean_replay_backend(
     is_linux: bool,
-    has_comparator: bool,
     has_lake_check: bool,
-    has_leanchecker: bool,
     allow_unsandboxed_export: bool,
 ) -> Result<LeanReplayBackend, String> {
-    if is_linux {
-        if has_comparator {
-            Ok(LeanReplayBackend::ComparatorParanoid)
-        } else if has_lake_check {
-            Ok(LeanReplayBackend::LakeCheckParanoid)
-        } else if has_leanchecker {
-            Ok(LeanReplayBackend::LeanCheckerFresh)
-        } else {
-            Err("unavailable: no external Lean replay checker (lake comparator, lake check, or leanchecker) available".into())
-        }
-    } else if allow_unsandboxed_export {
-        Ok(LeanReplayBackend::DegradedExportNoSandbox)
-    } else {
-        Err(format!(
+    match (is_linux, has_lake_check, allow_unsandboxed_export) {
+        (true, true, _) => Ok(LeanReplayBackend::LakeCheckParanoid),
+        (true, false, _) => Err("unavailable: Lean replay requires `lake check`, which runs the project in a bwrap sandbox".into()),
+        (false, _, true) => Ok(LeanReplayBackend::DegradedExportNoSandbox),
+        (false, _, false) => Err(format!(
             "unavailable: Lean replay requires Linux sandboxing (bwrap); set {LEAN_ALLOW_UNSANDBOXED_ENV}=1 to opt into degraded export replay"
-        ))
+        )),
     }
 }
 
 pub(super) fn lean_replay_command(
     backend: LeanReplayBackend,
     project: &Path,
-    challenge_config: &Path,
     export_path: &Path,
-    modules: &[String],
 ) -> Command {
+    let mut cmd = command("lake", project);
     match backend {
-        LeanReplayBackend::ComparatorParanoid => {
-            let mut cmd = command("lake", project);
-            cmd.args(["comparator", "--config"])
-                .arg(challenge_config)
-                .arg("--paranoid");
-            cmd
-        }
-        LeanReplayBackend::LakeCheckParanoid => {
-            let mut cmd = command("lake", project);
-            cmd.args(["check", "--paranoid"]);
-            cmd
-        }
-        LeanReplayBackend::LeanCheckerFresh => {
-            let mut cmd = command("leanchecker", project);
-            cmd.arg("--fresh").args(modules);
-            cmd
-        }
-        LeanReplayBackend::DegradedExportNoSandbox => {
-            let mut cmd = command("lake", project);
-            cmd.args(["check", "--from-export"])
-                .arg(export_path)
-                .arg("--inadvisably-no-sandbox");
-            cmd
-        }
-    }
+        LeanReplayBackend::LakeCheckParanoid => cmd.args(["check", "--paranoid"]),
+        LeanReplayBackend::DegradedExportNoSandbox => cmd
+            .args(["check", "--from-export"])
+            .arg(export_path)
+            .arg("--inadvisably-no-sandbox"),
+    };
+    cmd
 }
 
 fn lake_subcommand_available(
@@ -125,24 +93,6 @@ fn lake_subcommand_available(
         command("lake", project_native)
             .envs(env)
             .args([subcommand, "--help"]),
-        log_stem,
-    )
-    .is_ok_and(|out| out.status.success())
-}
-
-fn leanchecker_available(
-    context: &CheckContext<'_>,
-    deadline: &Deadline,
-    project_native: &Path,
-    env: &BTreeMap<String, String>,
-    log_stem: &str,
-) -> bool {
-    run(
-        context,
-        deadline,
-        command("leanchecker", project_native)
-            .envs(env)
-            .arg("--help"),
         log_stem,
     )
     .is_ok_and(|out| out.status.success())
@@ -171,9 +121,7 @@ pub(super) fn verus_command(
     dep_info_path: &Path,
 ) -> Command {
     let mut cmd = command(program, project);
-    cmd.arg(target_path)
-        .arg("--verify-root")
-        .arg(format!("--emit=dep-info={}", dep_info_path.display()));
+    cmd.arg(target_path).arg(format!("--emit=dep-info={}", dep_info_path.display()));
     cmd
 }
 
@@ -217,7 +165,7 @@ pub(super) fn parse_dep_info_paths(content: &str) -> Vec<String> {
         let mut sep = None;
         let mut i = 0;
         while i < bytes.len() {
-            if bytes[i] == b'\\' {
+            if bytes[i] == b'\\' && bytes.get(i + 1) == Some(&b' ') {
                 i += 2;
                 continue;
             }
@@ -238,10 +186,9 @@ pub(super) fn parse_dep_info_paths(content: &str) -> Vec<String> {
         let mut chars = rhs.chars().peekable();
         while let Some(ch) = chars.next() {
             match ch {
-                '\\' => {
-                    if let Some(escaped) = chars.next() {
-                        token.push(escaped);
-                    }
+                '\\' if chars.peek() == Some(&' ') => {
+                    token.push(' ');
+                    chars.next();
                 }
                 c if c.is_ascii_whitespace() => {
                     if !token.is_empty() {
@@ -957,17 +904,7 @@ pub(crate) fn run_formal_with_phase(
                     Ok("1") | Ok("true")
                 );
                 let is_linux = cfg!(target_os = "linux");
-                let has_comparator = is_linux
-                    && lake_subcommand_available(
-                        context,
-                        &deadline,
-                        &project_native,
-                        &environment,
-                        "comparator",
-                        &format!("{stem}-probe-comparator"),
-                    );
                 let has_lake_check = is_linux
-                    && !has_comparator
                     && lake_subcommand_available(
                         context,
                         &deadline,
@@ -976,45 +913,22 @@ pub(crate) fn run_formal_with_phase(
                         "check",
                         &format!("{stem}-probe-lake-check"),
                     );
-                let has_leanchecker = is_linux
-                    && !has_comparator
-                    && !has_lake_check
-                    && leanchecker_available(
-                        context,
-                        &deadline,
-                        &project_native,
-                        &environment,
-                        &format!("{stem}-probe-leanchecker"),
-                    );
-                let backend = select_lean_replay_backend(
-                    is_linux,
-                    has_comparator,
-                    has_lake_check,
-                    has_leanchecker,
-                    allow_unsandboxed_export,
-                )?;
-                let challenge_config = checker_dir.join(format!("{stem}-challenge.json"));
-                let export_path = checker_dir.join(format!("{stem}-export.out"));
-                let challenge_payload = serde_json::json!({
-                    "modules": imported_modules,
-                    "obligations": check.obligations.iter().map(|o| &o.name).collect::<Vec<_>>(),
-                    "allowed_axioms": check.allowed_axioms,
-                });
-                fs::write(
-                    &challenge_config,
-                    serde_json::to_vec_pretty(&challenge_payload).map_err(|e| e.to_string())?,
-                )
-                .map_err(|e| e.to_string())?;
+                let backend =
+                    select_lean_replay_backend(is_linux, has_lake_check, allow_unsandboxed_export)?;
+                let export_path = checker_dir.join(format!("{stem}-export.ndjson"));
                 if backend == LeanReplayBackend::DegradedExportNoSandbox {
-                    let exported = run(
+                    if super::tripwire::resolve_program("env").is_none() {
+                        return Err("unavailable: degraded Lean replay needs an `env` program on PATH for `lake check` (Git for Windows ships one in usr\\bin)".into());
+                    }
+                    let exported = run_with_stdout(
                         context,
                         &deadline,
                         command("lake", &project_native)
                             .envs(&environment)
-                            .args(["env", "leanexport", "--out"])
-                            .arg(&export_path)
+                            .args(["env", "leanexport"])
                             .args(&imported_modules),
                         &format!("{stem}-leanexport"),
+                        Some(&export_path),
                     )?;
                     if !exported.status.success() {
                         result.counterexamples.push(infra_blocked(
@@ -1034,13 +948,7 @@ pub(crate) fn run_formal_with_phase(
                             .into(),
                     );
                 }
-                let mut replay_cmd = lean_replay_command(
-                    backend,
-                    &project_native,
-                    &challenge_config,
-                    &export_path,
-                    &imported_modules,
-                );
+                let mut replay_cmd = lean_replay_command(backend, &project_native, &export_path);
                 replay_cmd.envs(&environment);
                 let replayed = run(context, &deadline, &mut replay_cmd, &format!("{stem}-replay"))?;
                 match classify_lean_replay_exit(replayed.status.code()) {
@@ -1142,29 +1050,28 @@ pub(crate) fn run_formal_with_phase(
                             "Verus rejected obligations in {target}: {err} (see evidence logs for {stem}-{number})"
                         ));
                     }
-                    if dep_info_path.is_file() {
-                        let dep_info =
-                            fs::read_to_string(&dep_info_path).map_err(|e| e.to_string())?;
-                        let inside_deps = classify_and_verify_dep_info(
-                            &dep_info,
-                            &project,
-                            &checkout_root,
-                            &exempt_roots,
-                        )?;
-                        for (rel_path, canonical) in inside_deps {
-                            if canonical.extension().and_then(|v| v.to_str()) != Some("rs") {
-                                continue;
-                            }
-                            if !scanned_rust.insert(canonical.clone()) {
-                                continue;
-                            }
-                            let source =
-                                fs::read_to_string(&canonical).map_err(|e| e.to_string())?;
-                            if !hygiene_lint_verus(&rel_path, &source).is_clean() {
-                                return Err(format!(
-                                    "Verus admission/assumption hygiene rejected dep-info file {rel_path}"
-                                ));
-                            }
+                    let dep_info = fs::read_to_string(&dep_info_path).map_err(|e| {
+                        format!("Verus did not emit dep-info for {target}: {e} (see evidence logs for {stem}-{number})")
+                    })?;
+                    let inside_deps = classify_and_verify_dep_info(
+                        &dep_info,
+                        &project,
+                        &checkout_root,
+                        &exempt_roots,
+                    )?;
+                    for (rel_path, canonical) in inside_deps {
+                        if canonical.extension().and_then(|v| v.to_str()) != Some("rs") {
+                            continue;
+                        }
+                        if !scanned_rust.insert(canonical.clone()) {
+                            continue;
+                        }
+                        let source =
+                            fs::read_to_string(&canonical).map_err(|e| e.to_string())?;
+                        if !hygiene_lint_verus(&rel_path, &source).is_clean() {
+                            return Err(format!(
+                                "Verus admission/assumption hygiene rejected dep-info file {rel_path}"
+                            ));
                         }
                     }
                 }
@@ -1239,7 +1146,7 @@ pub(crate) fn run_formal_with_phase(
                 let tlc_combined_output = format!("{}\n{}", output.stdout, output.stderr);
                 if let Err(err) = validate_tlc_module_cone(
                     &tlc_combined_output,
-                    &checkout_root.to_string_lossy(),
+                    &external_native_path(&checkout_root).to_string_lossy(),
                     &pinned_artifacts,
                     expected_states.is_some(),
                 ) {
@@ -1479,15 +1386,13 @@ mod tests {
 
     #[test]
     fn lean_replay_backend_selection_and_exit_classification() {
-        for (is_linux, comp, check, checker, allow_unsandboxed, expected) in [
-            (true, true, true, true, false, Ok(LeanReplayBackend::ComparatorParanoid)),
-            (true, false, true, true, false, Ok(LeanReplayBackend::LakeCheckParanoid)),
-            (true, false, false, true, false, Ok(LeanReplayBackend::LeanCheckerFresh)),
-            (true, false, false, false, false, Err("unavailable:")),
-            (false, true, true, true, false, Err("unavailable:")),
-            (false, false, false, false, true, Ok(LeanReplayBackend::DegradedExportNoSandbox)),
+        for (is_linux, check, allow_unsandboxed, expected) in [
+            (true, true, false, Ok(LeanReplayBackend::LakeCheckParanoid)),
+            (true, false, true, Err("unavailable:")),
+            (false, true, false, Err("unavailable:")),
+            (false, false, true, Ok(LeanReplayBackend::DegradedExportNoSandbox)),
         ] {
-            let actual = select_lean_replay_backend(is_linux, comp, check, checker, allow_unsandboxed);
+            let actual = select_lean_replay_backend(is_linux, check, allow_unsandboxed);
             match expected {
                 Ok(backend) => assert_eq!(actual, Ok(backend)),
                 Err(prefix) => assert!(
@@ -1506,35 +1411,21 @@ mod tests {
             assert_eq!(classify_lean_replay_exit(code), expected, "code={code:?}");
         }
 
-        let modules = vec!["Spec".to_string()];
-        let challenge = Path::new("challenge.json");
-        let export = Path::new("export.out");
-        let cmd_comp = lean_replay_command(
-            LeanReplayBackend::ComparatorParanoid,
-            Path::new("."),
-            challenge,
-            export,
-            &modules,
-        );
-        let args_comp: Vec<_> = cmd_comp.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
-        assert_eq!(args_comp, vec!["comparator", "--config", "challenge.json", "--paranoid"]);
-
-        let cmd_degraded = lean_replay_command(
-            LeanReplayBackend::DegradedExportNoSandbox,
-            Path::new("."),
-            challenge,
-            export,
-            &modules,
-        );
-        let args_degraded: Vec<_> = cmd_degraded.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        let args = |backend| {
+            lean_replay_command(backend, Path::new("."), Path::new("export.ndjson"))
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(args(LeanReplayBackend::LakeCheckParanoid), vec!["check", "--paranoid"]);
         assert_eq!(
-            args_degraded,
-            vec!["check", "--from-export", "export.out", "--inadvisably-no-sandbox"]
+            args(LeanReplayBackend::DegradedExportNoSandbox),
+            vec!["check", "--from-export", "export.ndjson", "--inadvisably-no-sandbox"]
         );
     }
 
     #[test]
-    fn verus_command_omits_verify_function_and_emits_dep_info() {
+    fn verus_command_verifies_whole_crate_and_emits_dep_info() {
         let cmd = verus_command(
             "/usr/local/bin/verus",
             Path::new("/repo"),
@@ -1546,7 +1437,7 @@ mod tests {
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
         assert!(!args.iter().any(|a| a == "--verify-function"));
-        assert!(args.iter().any(|a| a == "--verify-root"));
+        assert!(!args.iter().any(|a| a == "--verify-root"));
         assert!(args.iter().any(|a| a == "--emit=dep-info=/tmp/formal-0.d"));
     }
 
@@ -1556,6 +1447,10 @@ mod tests {
         assert_eq!(
             parse_dep_info_paths(raw),
             vec!["src/my file.rs", "src/helper.rs"]
+        );
+        assert_eq!(
+            parse_dep_info_paths(r"\\?\D:\w\out.d: \\?\D:\w\src\main.rs C:\Users\a\my\ file.rs"),
+            vec![r"\\?\D:\w\src\main.rs", r"C:\Users\a\my file.rs"]
         );
 
         let base = std::env::temp_dir().join(format!("verity-depinfo-test-{}", std::process::id()));

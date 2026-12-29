@@ -3,7 +3,7 @@ mod formal;
 mod test_runners;
 pub mod tripwire;
 
-use crate::process::{capture, clean_environment, Capture, Deadline};
+use crate::process::{clean_environment, Capture, Deadline};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -399,6 +399,16 @@ pub(super) fn run(
     command: &mut Command,
     stem: &str,
 ) -> Result<Capture, String> {
+    run_with_stdout(context, deadline, command, stem, None)
+}
+
+pub(super) fn run_with_stdout(
+    context: &CheckContext<'_>,
+    deadline: &Deadline,
+    command: &mut Command,
+    stem: &str,
+    stdout_file: Option<&Path>,
+) -> Result<Capture, String> {
     let remaining = deadline.remaining(context.cancelled).map_err(|err| {
         if err.contains("wall-clock timeout") {
             format!("{err} (phase: {stem})")
@@ -406,9 +416,10 @@ pub(super) fn run(
             err
         }
     })?;
-    capture(
+    crate::process::capture_with_stdout(
         command,
         &context.evidence.join(stem),
+        stdout_file,
         remaining,
         context.cancelled,
     )

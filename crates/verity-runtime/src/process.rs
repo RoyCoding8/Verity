@@ -521,6 +521,17 @@ pub fn capture(
     timeout: Duration,
     cancelled: &AtomicBool,
 ) -> Result<Capture, String> {
+    capture_with_stdout(command, evidence, None, timeout, cancelled)
+}
+
+/// Like `capture`, but writes stdout to `stdout_file` without the capture size limit.
+pub fn capture_with_stdout(
+    command: &mut Command,
+    evidence: &Path,
+    stdout_file: Option<&Path>,
+    timeout: Duration,
+    cancelled: &AtomicBool,
+) -> Result<Capture, String> {
     let started = Instant::now();
     let deadline = Deadline::new(started, timeout);
     deadline.remaining(cancelled)?;
@@ -547,11 +558,16 @@ pub fn capture(
             "cwd": cwd,
         }),
     );
-    let stdout_path = evidence.with_extension("stdout");
+    let stdout_path = stdout_file.map_or_else(|| evidence.with_extension("stdout"), Path::to_path_buf);
     let stderr_path = evidence.with_extension("stderr");
     let stdout = File::create(&stdout_path).map_err(|e| e.to_string())?;
     let stderr = File::create(&stderr_path).map_err(|e| e.to_string())?;
-    let outcome = run(command, &deadline, cancelled, stdout, stderr);
+    let stdout_limit = if stdout_file.is_some() {
+        u64::MAX
+    } else {
+        MAX_CAPTURE_BYTES
+    };
+    let outcome = run(command, &deadline, cancelled, stdout, stderr, stdout_limit);
     let elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
     let (status, _, _) = match outcome {
         Ok(res) => {
@@ -596,14 +612,18 @@ pub fn capture(
             return Err(formatted);
         }
     };
-    for path in [&stdout_path, &stderr_path] {
+    let limited = if stdout_file.is_some() { vec![&stderr_path] } else { vec![&stdout_path, &stderr_path] };
+    for path in limited {
         if fs::metadata(path).map_err(|e| e.to_string())?.len() > MAX_CAPTURE_BYTES {
             return Err(CAPTURE_LIMIT_ERROR.into());
         }
     }
     Ok(Capture {
         status,
-        stdout: fs::read_to_string(stdout_path).map_err(|e| e.to_string())?,
+        stdout: match stdout_file {
+            Some(_) => String::new(),
+            None => fs::read_to_string(stdout_path).map_err(|e| e.to_string())?,
+        },
         stderr: fs::read_to_string(stderr_path).map_err(|e| e.to_string())?,
     })
 }
@@ -613,7 +633,14 @@ pub(crate) fn output(
     deadline: &Deadline,
     cancelled: &AtomicBool,
 ) -> Result<Output, String> {
-    let (status, stdout, stderr) = run(command, deadline, cancelled, Vec::new(), Vec::new())?;
+    let (status, stdout, stderr) = run(
+        command,
+        deadline,
+        cancelled,
+        Vec::new(),
+        Vec::new(),
+        MAX_CAPTURE_BYTES,
+    )?;
     Ok(Output {
         status,
         stdout,
@@ -634,6 +661,7 @@ pub(crate) fn output_with_stdin(
         cancelled,
         Vec::new(),
         Vec::new(),
+        MAX_CAPTURE_BYTES,
     )?;
     Ok(Output {
         status,
@@ -673,8 +701,17 @@ fn run<W: Write + Send + 'static>(
     cancelled: &AtomicBool,
     stdout: W,
     stderr: W,
+    stdout_limit: u64,
 ) -> Result<(ExitStatus, W, W), String> {
-    run_with_stdin(command, None, deadline, cancelled, stdout, stderr)
+    run_with_stdin(
+        command,
+        None,
+        deadline,
+        cancelled,
+        stdout,
+        stderr,
+        stdout_limit,
+    )
 }
 
 fn run_with_stdin<W: Write + Send + 'static>(
@@ -684,6 +721,7 @@ fn run_with_stdin<W: Write + Send + 'static>(
     cancelled: &AtomicBool,
     stdout: W,
     stderr: W,
+    stdout_limit: u64,
 ) -> Result<(ExitStatus, W, W), String> {
     deadline.remaining(cancelled)?;
     command
@@ -705,7 +743,7 @@ fn run_with_stdin<W: Write + Send + 'static>(
     let stdout = drain(
         tree.child().stdout.take().expect("piped stdout"),
         stdout,
-        MAX_CAPTURE_BYTES,
+        stdout_limit,
         limit_exceeded.clone(),
     );
     let stderr = drain(
