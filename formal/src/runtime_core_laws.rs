@@ -350,8 +350,25 @@ pub fn prove_watchdog_monotonicity_and_hard_cap_laws() {
     );
 }
 
+fn repair_state_invariant(state: &RepairState, plan: &RepairPlan) -> bool {
+    let effective_reserve = plan.effective_reserve();
+    let budget_ok = state.spent <= plan.initial_budget
+        && state.reserved == effective_reserve.min(plan.initial_budget - state.spent)
+        && state
+            .spent
+            .checked_add(state.reserved)
+            .is_some_and(|total| total <= plan.initial_budget);
+    let attempts_bound = state.attempts_used <= plan.max_attempts
+        && (state.terminated
+            || state.attempts_used < plan.max_attempts
+            || (plan.max_attempts == 0 && state.attempts_used == 0));
+    let reserve_if_active = state.terminated || state.reserved == effective_reserve;
+    let published_implies_terminated = !state.published || state.terminated;
+
+    budget_ok && attempts_bound && reserve_if_active && published_implies_terminated
+}
+
 #[kani::proof]
-#[kani::unwind(5)]
 pub fn prove_repair_decision_budget_and_single_publication_laws() {
     let plan = RepairPlan {
         initial_budget: kani::any(),
@@ -361,134 +378,175 @@ pub fn prove_repair_decision_budget_and_single_publication_laws() {
     };
     let effective_reserve = plan.effective_reserve();
 
-    let mut state = RepairState::new(plan);
-    assert!(state.spent.checked_add(state.reserved).unwrap() <= plan.initial_budget);
-    assert_eq!(state.spent, 0);
-    assert_eq!(state.reserved, effective_reserve);
+    // Base case: RepairState::new(plan) satisfies the full inductive invariant for any plan.
+    let initial = RepairState::new(plan);
+    assert_eq!(initial.spent, 0);
+    assert_eq!(initial.reserved, effective_reserve);
+    assert_eq!(initial.attempts_used, 0);
+    assert_eq!(initial.witness_count, 0);
+    assert!(!initial.published);
+    assert!(!initial.terminated);
+    assert!(repair_state_invariant(&initial, &plan));
 
-    let mut publish_count = 0u8;
-    let mut saw_retry_check_failure = false;
-    let mut saw_retry_witness_regression = false;
-    let mut saw_duplicate_stop = false;
-    let mut saw_budget_stop = false;
+    // Inductive step: assume an arbitrary state satisfying the invariant.
+    let state = RepairState {
+        spent: kani::any(),
+        reserved: kani::any(),
+        attempts_used: kani::any(),
+        witness_count: kani::any(),
+        published: kani::any(),
+        terminated: kani::any(),
+    };
+    kani::assume(repair_state_invariant(&state, &plan));
 
-    let mut step = 0;
-    while step < 3 {
-        let outcome_tag: u8 = crate::pick(&[0, 1, 2, 3, 4]);
-        let new_witnesses: u32 = kani::any();
-        let regressed_witnesses: u32 = kani::any();
-        let outcome = match outcome_tag {
-            0 => AttemptOutcome::Passed,
-            1 => AttemptOutcome::FailedChecks {
-                new_witnesses,
-                regressed_witnesses,
-            },
-            2 => AttemptOutcome::InfrastructureBlocked,
-            3 => AttemptOutcome::Cancelled,
-            _ => AttemptOutcome::TimedOut,
-        };
-        let input = RepairStepInput {
-            outcome,
-            attempt_cost: kani::any(),
-            duplicate_candidate: kani::any(),
-        };
+    let outcome_tag: u8 = crate::pick(&[0, 1, 2, 3, 4]);
+    let new_witnesses: u32 = kani::any();
+    let regressed_witnesses: u32 = kani::any();
+    let outcome = match outcome_tag {
+        0 => AttemptOutcome::Passed,
+        1 => AttemptOutcome::FailedChecks {
+            new_witnesses,
+            regressed_witnesses,
+        },
+        2 => AttemptOutcome::InfrastructureBlocked,
+        3 => AttemptOutcome::Cancelled,
+        _ => AttemptOutcome::TimedOut,
+    };
+    let input = RepairStepInput {
+        outcome,
+        attempt_cost: kani::any(),
+        duplicate_candidate: kani::any(),
+    };
 
-        let (next, decision) = reduce_repair_step(plan, state, input);
+    let (next, decision) = reduce_repair_step(plan, state, input);
 
-        assert!(next.spent.checked_add(next.reserved).unwrap() <= plan.initial_budget);
-        assert!(next.spent >= state.spent.min(plan.initial_budget));
-        assert!(next.witness_count >= state.witness_count);
+    // (a) Full inductive invariant is preserved for any number of steps N >= 0.
+    assert!(repair_state_invariant(&next, &plan));
+    assert!(next.spent.checked_add(next.reserved).unwrap() <= plan.initial_budget);
+    assert!(next.spent >= state.spent);
+    assert!(next.attempts_used >= state.attempts_used);
+    assert!(next.witness_count >= state.witness_count);
 
-        if state.published {
-            assert_eq!(
-                decision,
-                RepairDecision::Terminate {
-                    reason: RepairStopReason::AlreadyPublished,
-                }
-            );
-            assert!(next.published && next.terminated);
-        } else if state.terminated {
-            assert_eq!(
-                decision,
-                RepairDecision::Terminate {
-                    reason: RepairStopReason::AlreadyTerminated,
-                }
-            );
-            assert!(!next.published && next.terminated);
-        } else {
-            match decision {
-                RepairDecision::Publish => {
-                    assert_eq!(outcome, AttemptOutcome::Passed);
-                    assert!(plan.max_attempts > 0);
-                    assert!(next.published && next.terminated);
-                    publish_count += 1;
-                }
-                RepairDecision::RetryPrivate {
-                    remaining_spendable,
-                    reason,
-                } => {
-                    assert!(!next.published && !next.terminated);
-                    assert!(!input.duplicate_candidate);
-                    assert_eq!(next.reserved, effective_reserve);
-                    assert!(remaining_spendable > 0);
-                    assert!(remaining_spendable >= plan.min_retry_budget);
-                    assert_eq!(
-                        next.spent + next.reserved + remaining_spendable,
-                        plan.initial_budget
-                    );
-                    assert!(next.attempts_used < plan.max_attempts);
-                    match reason {
-                        RepairRetryReason::CheckFailure => saw_retry_check_failure = true,
-                        RepairRetryReason::WitnessRegression => {
-                            saw_retry_witness_regression = true;
-                        }
-                    }
-                }
-                RepairDecision::Terminate { reason } => {
-                    assert!(!next.published && next.terminated);
-                    if reason == RepairStopReason::DuplicateCandidate {
-                        saw_duplicate_stop = true;
-                    }
-                    if reason == RepairStopReason::BudgetExhausted {
-                        saw_budget_stop = true;
-                    }
-                }
+    if state.published {
+        assert_eq!(
+            decision,
+            RepairDecision::Terminate {
+                reason: RepairStopReason::AlreadyPublished,
             }
-
-            if input.duplicate_candidate
-                && plan.max_attempts > 0
-                && matches!(outcome, AttemptOutcome::FailedChecks { .. })
-            {
+        );
+        assert_eq!(next, state);
+        assert!(next.published && next.terminated);
+    } else if state.terminated {
+        assert_eq!(
+            decision,
+            RepairDecision::Terminate {
+                reason: RepairStopReason::AlreadyTerminated,
+            }
+        );
+        assert_eq!(next, state);
+        assert!(!next.published && next.terminated);
+    } else {
+        match decision {
+            // (c) Publish occurs at most once and transitions to published/terminal state.
+            RepairDecision::Publish => {
+                assert_eq!(outcome, AttemptOutcome::Passed);
+                assert!(plan.max_attempts > 0);
+                assert_eq!(next.attempts_used, state.attempts_used + 1);
+                assert!(next.published && next.terminated);
+            }
+            // (b) Retry strictly increases attempts and never publishes.
+            RepairDecision::RetryPrivate {
+                remaining_spendable,
+                reason: _,
+            } => {
+                assert!(plan.max_attempts > 0);
+                assert_eq!(next.attempts_used, state.attempts_used + 1);
+                assert!(next.attempts_used > state.attempts_used);
+                assert!(!next.published && !next.terminated);
+                assert!(!input.duplicate_candidate);
+                assert_eq!(next.reserved, effective_reserve);
+                assert!(remaining_spendable > 0);
+                assert!(remaining_spendable >= plan.min_retry_budget);
                 assert_eq!(
-                    decision,
-                    RepairDecision::Terminate {
-                        reason: RepairStopReason::DuplicateCandidate,
-                    }
+                    next.spent + next.reserved + remaining_spendable,
+                    plan.initial_budget
                 );
+                assert!(next.attempts_used < plan.max_attempts);
+            }
+            // (d) Terminate never publishes.
+            RepairDecision::Terminate { .. } => {
+                assert!(!next.published && next.terminated);
             }
         }
 
-        state = next;
-        step += 1;
+        if input.duplicate_candidate
+            && plan.max_attempts > 0
+            && matches!(outcome, AttemptOutcome::FailedChecks { .. })
+        {
+            assert_eq!(
+                decision,
+                RepairDecision::Terminate {
+                    reason: RepairStopReason::DuplicateCandidate,
+                }
+            );
+        }
     }
 
-    assert!(publish_count <= 1);
-    assert_eq!(publish_count == 1, state.published);
-
-    kani::cover!(publish_count == 1, "repair_publish_once_reachable");
+    // Non-vacuity witnesses for assumed state space and key transitions.
     kani::cover!(
-        saw_retry_check_failure,
+        !state.published && !state.terminated && state.attempts_used > 0,
+        "repair_inductive_active_midrun_reachable"
+    );
+    kani::cover!(
+        state.published,
+        "repair_inductive_already_published_reachable"
+    );
+    kani::cover!(
+        !state.published && state.terminated,
+        "repair_inductive_already_terminated_reachable"
+    );
+    kani::cover!(
+        matches!(decision, RepairDecision::Publish),
+        "repair_publish_once_reachable"
+    );
+    kani::cover!(
+        matches!(
+            decision,
+            RepairDecision::RetryPrivate {
+                reason: RepairRetryReason::CheckFailure,
+                ..
+            }
+        ),
         "repair_retry_check_failure_reachable"
     );
     kani::cover!(
-        saw_retry_witness_regression,
+        matches!(
+            decision,
+            RepairDecision::RetryPrivate {
+                reason: RepairRetryReason::WitnessRegression,
+                ..
+            }
+        ),
         "repair_retry_witness_regression_reachable"
     );
     kani::cover!(
-        saw_duplicate_stop,
+        matches!(
+            decision,
+            RepairDecision::Terminate {
+                reason: RepairStopReason::DuplicateCandidate,
+            }
+        ),
         "repair_duplicate_candidate_stop_reachable"
     );
-    kani::cover!(saw_budget_stop, "repair_budget_exhausted_stop_reachable");
+    kani::cover!(
+        matches!(
+            decision,
+            RepairDecision::Terminate {
+                reason: RepairStopReason::BudgetExhausted,
+            }
+        ),
+        "repair_budget_exhausted_stop_reachable"
+    );
 }
 
 #[kani::proof]
