@@ -316,18 +316,23 @@ pub fn create_scratch_checkout(
         .ok_or_else(|| GitError::InvalidOutput("non-utf8 repo path".to_string()))?;
     let init_res = (|| -> Result<(), GitError> {
         require_git_ok(dest, &["init"])?;
+        std::fs::write(
+            dest.join(".git").join("info").join("attributes"),
+            "* -text -eol -ident -filter -diff -merge -working-tree-encoding\n",
+        )
+        .map_err(|e| GitError::Io(e.to_string()))?;
         require_git_ok(dest, &["fetch", "--no-tags", "--", repo_str, commit.as_str()])?;
         require_git_ok(
             dest,
             &[
                 "-c",
-                "filter.*.smudge=",
-                "-c",
-                "filter.*.process=",
-                "-c",
                 "core.fsmonitor=false",
                 "-c",
                 "core.hooksPath=/dev/null",
+                "-c",
+                "core.autocrlf=false",
+                "-c",
+                "core.eol=lf",
                 "checkout",
                 "--detach",
                 "FETCH_HEAD",
@@ -855,8 +860,13 @@ ignored_dir/
         .unwrap()
         .status
         .success());
-        std::fs::write(repo.join(".gitattributes"), "*.txt filter=evil\n").unwrap();
+        std::fs::write(
+            repo.join(".gitattributes"),
+            "*.txt filter=evil\n* text eol=crlf\n*.txt ident\n",
+        )
+        .unwrap();
         std::fs::write(repo.join("clean.txt"), "hello\n").unwrap();
+        std::fs::write(repo.join("crlf.txt"), "$Id$\nline\n").unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink("clean.txt", repo.join("link.txt")).unwrap();
         let commit = commit_worktree_changes(&repo, "base").unwrap();
@@ -865,6 +875,10 @@ ignored_dir/
         assert_eq!(
             std::fs::read_to_string(scratch.join("clean.txt")).unwrap(),
             "hello\n"
+        );
+        assert_eq!(
+            std::fs::read(scratch.join("crlf.txt")).unwrap(),
+            b"$Id$\nline\n"
         );
         verify_checkout_integrity(&scratch, &commit).unwrap();
 
