@@ -232,7 +232,13 @@ impl IsolatedCargoTarget {
             verity_core::SpecDigest::of_spec(&checkout.to_string_lossy()).to_hex();
         let safe_stem: String = stem
             .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' })
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
             .collect();
         let dir = std::env::temp_dir().join(format!(
             "verity-cargo-target-{}-{safe_stem}-{}-{seq}",
@@ -269,7 +275,13 @@ impl IsolatedCargoHome {
             verity_core::SpecDigest::of_spec(&checkout.to_string_lossy()).to_hex();
         let safe_stem: String = stem
             .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' })
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
             .collect();
         let dir = std::env::temp_dir().join(format!(
             "verity-cargo-home-{}-{safe_stem}-{}-{seq}",
@@ -340,7 +352,8 @@ pub(super) fn reject_ancestor_cargo_config(checkout: &Path) -> Result<(), String
 }
 
 pub(super) fn command(program: &str, cwd: &Path) -> Command {
-    let mut command = Command::new(tripwire::resolve_program(program).unwrap_or_else(|| program.into()));
+    let mut command =
+        Command::new(tripwire::resolve_program(program).unwrap_or_else(|| program.into()));
     clean_environment(&mut command);
     command.current_dir(cwd);
     command
@@ -586,7 +599,11 @@ mod tests {
             self.git_ok(&["commit", "-m", msg]);
         }
 
-        pub(super) fn context<'a>(&'a self, timeout: Duration, cancelled: &'a AtomicBool) -> CheckContext<'a> {
+        pub(super) fn context<'a>(
+            &'a self,
+            timeout: Duration,
+            cancelled: &'a AtomicBool,
+        ) -> CheckContext<'a> {
             CheckContext {
                 repo: &self.repo,
                 checkout: &self.repo,
@@ -1382,7 +1399,8 @@ mod tests {
         );
 
         // 2. Kani assertion counterexample -> BoundedAssertion without embedding 4 KiB stderr.
-        let kani_src = "\n\n\n\n\n\n\n\n\n#[kani::proof]\nfn verify_failure() {\n    assert!(false);\n}\n";
+        let kani_src =
+            "\n\n\n\n\n\n\n\n\n#[kani::proof]\nfn verify_failure() {\n    assert!(false);\n}\n";
         let kani_sb = CheckSandbox::git_repo(&[("proof.rs", kani_src)], true);
         let fixture_path = kani_sb.root.join("kani-failure-fixture.json");
         fs::write(

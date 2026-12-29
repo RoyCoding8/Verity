@@ -607,13 +607,34 @@ mod tests {
     #[test]
     fn kani_any_where_is_blocked_like_assume() {
         for (src, expected_rule) in [
-            ("fn h() { let _ = kani::any_where(|x: u8| x < 3); }", Some("unreviewed-kani-assume")),
-            ("fn h() { let _ = kani::\nany_where(|x: u8| x < 3); }", Some("unreviewed-kani-assume")),
-            ("use kani::any_where;\nfn h() { let _ = any_where(|x: u8| x < 3); }", Some("no-kani-assume-import")),
-            ("use kani::any_where as pick;\nfn h() { let _ = pick(|x: u8| x < 3); }", Some("unreviewed-kani-assume")),
-            ("use kani::*;\nfn h() { let _ = any_where(|x: u8| x < 3); }", Some("no-kani-assume-import")),
-            ("use kani as k;\nfn h() { let _ = k::any_where(|x: u8| x < 3); }", Some("unreviewed-kani-assume")),
-            ("use kani::assume;\nfn h() { let _ = local::any_where(1); }", None),
+            (
+                "fn h() { let _ = kani::any_where(|x: u8| x < 3); }",
+                Some("unreviewed-kani-assume"),
+            ),
+            (
+                "fn h() { let _ = kani::\nany_where(|x: u8| x < 3); }",
+                Some("unreviewed-kani-assume"),
+            ),
+            (
+                "use kani::any_where;\nfn h() { let _ = any_where(|x: u8| x < 3); }",
+                Some("no-kani-assume-import"),
+            ),
+            (
+                "use kani::any_where as pick;\nfn h() { let _ = pick(|x: u8| x < 3); }",
+                Some("unreviewed-kani-assume"),
+            ),
+            (
+                "use kani::*;\nfn h() { let _ = any_where(|x: u8| x < 3); }",
+                Some("no-kani-assume-import"),
+            ),
+            (
+                "use kani as k;\nfn h() { let _ = k::any_where(|x: u8| x < 3); }",
+                Some("unreviewed-kani-assume"),
+            ),
+            (
+                "use kani::assume;\nfn h() { let _ = local::any_where(1); }",
+                None,
+            ),
         ] {
             let report = hygiene_lint_rust("proof.rs", src);
             match expected_rule {
@@ -622,7 +643,10 @@ mod tests {
                     "expected {rule} for {src:?}, got {report:?}"
                 ),
                 None => assert!(
-                    report.violations.iter().all(|v| v.rule != "unreviewed-kani-assume"),
+                    report
+                        .violations
+                        .iter()
+                        .all(|v| v.rule != "unreviewed-kani-assume"),
                     "unexpected unreviewed-kani-assume for {src:?}, got {report:?}"
                 ),
             }
@@ -634,9 +658,15 @@ mod tests {
         for (src, should_reject) in [
             ("#[cfg(verus_only)] fn f() {}", true),
             ("#![cfg(verus_keep_ghost)]", true),
-            ("#[cfg(all(not(verus_keep_ghost_body), test))] fn f() {}", true),
+            (
+                "#[cfg(all(not(verus_keep_ghost_body), test))] fn f() {}",
+                true,
+            ),
             ("#[cfg_attr(kani, kani::proof)] fn f() {}", true),
-            ("fn f() -> u8 { if cfg!(verus_keep_ghost) { 1 } else { 2 } }", true),
+            (
+                "fn f() -> u8 { if cfg!(verus_keep_ghost) { 1 } else { 2 } }",
+                true,
+            ),
             ("fn f() -> bool { cfg!(all(test, not(kani))) }", true),
             ("fn f() -> bool { cfg ! ( verus_only ) }", true),
             ("#[cfg(feature = \"verus_only\")] fn f() {}", false),

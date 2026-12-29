@@ -132,7 +132,6 @@ fn legacy_controller_alive(pid: u32) -> Result<bool, String> {
     Ok(status != WAIT_OBJECT_0)
 }
 
-
 pub(super) const OUTCOME_CLAIM_FILE: &str = "outcome-claim";
 pub(super) const CANCEL_REQUESTED_FILE: &str = "cancel-requested";
 pub(super) const CANCEL_PENDING_FILE: &str = "cancel-pending";

@@ -68,7 +68,9 @@ pub fn checker_tools(mode: &DelegationMode) -> BTreeSet<&'static str> {
         _ => Vec::new(),
     };
     let formal = match mode {
-        DelegationMode::Formal { contract, .. } => contract.checks.iter().map(|c| c.adapter).collect(),
+        DelegationMode::Formal { contract, .. } => {
+            contract.checks.iter().map(|c| c.adapter).collect()
+        }
         _ => Vec::new(),
     };
     let tests = tests.into_iter().flat_map(|adapter| match adapter {
@@ -117,11 +119,14 @@ impl ToolchainSnapshot {
             tools.insert(logical.to_string(), ResolvedTool { path, digest });
         }
         for dir in extra_watched_dirs {
-            let canon = dir
-                .canonicalize()
-                .map_err(|e| format!("failed to canonicalize watched dir {}: {e}", dir.display()))?;
+            let canon = dir.canonicalize().map_err(|e| {
+                format!("failed to canonicalize watched dir {}: {e}", dir.display())
+            })?;
             if !canon.is_dir() {
-                return Err(format!("watched path is not a directory: {}", dir.display()));
+                return Err(format!(
+                    "watched path is not a directory: {}",
+                    dir.display()
+                ));
             }
             watches.insert(Watch::Files(canon));
         }
@@ -192,7 +197,10 @@ impl ToolchainSnapshot {
         if deltas.is_empty() {
             Ok(())
         } else {
-            Err(format!("toolchain tripwire triggered:\n{}", deltas.join("\n")))
+            Err(format!(
+                "toolchain tripwire triggered:\n{}",
+                deltas.join("\n")
+            ))
         }
     }
 }
@@ -217,7 +225,10 @@ pub(super) fn resolve_program(program: &str) -> Option<PathBuf> {
 fn selected_tools<'a>(
     selected: &'a BTreeSet<&'static str>,
 ) -> impl Iterator<Item = (&'static str, &'static str, Option<&'static str>)> + 'a {
-    LOGICAL_TOOLS.iter().copied().filter(|(logical, ..)| selected.contains(logical))
+    LOGICAL_TOOLS
+        .iter()
+        .copied()
+        .filter(|(logical, ..)| selected.contains(logical))
 }
 
 fn resolve_logical(program: &str, env_var: Option<&str>) -> Option<PathBuf> {
@@ -233,7 +244,10 @@ fn runtime_watches(logical: &str, program: &Path, cwd: &Path) -> Vec<Watch> {
         "rustc" => probe(program, cwd, &["--print", "sysroot"])
             .map(|sysroot| {
                 let sysroot = PathBuf::from(sysroot.trim());
-                let mut watches = vec![Watch::Files(sysroot.join("bin")), Watch::Libs(sysroot.join("lib"))];
+                let mut watches = vec![
+                    Watch::Files(sysroot.join("bin")),
+                    Watch::Libs(sysroot.join("lib")),
+                ];
                 if let Some(home) = rustup_home() {
                     watches.push(Watch::File(home.join("settings.toml")));
                 }
@@ -243,7 +257,10 @@ fn runtime_watches(logical: &str, program: &Path, cwd: &Path) -> Vec<Watch> {
         "lean" => probe(program, cwd, &["--print-prefix"])
             .map(|prefix| {
                 let prefix = PathBuf::from(prefix.trim());
-                vec![Watch::Files(prefix.join("bin")), Watch::Libs(prefix.join("lib").join("lean"))]
+                vec![
+                    Watch::Files(prefix.join("bin")),
+                    Watch::Libs(prefix.join("lib").join("lean")),
+                ]
             })
             .unwrap_or_default(),
         "java" => probe(program, cwd, &["-XshowSettings:properties", "-version"])
@@ -251,9 +268,17 @@ fn runtime_watches(logical: &str, program: &Path, cwd: &Path) -> Vec<Watch> {
                 text.lines()
                     .find_map(|line| line.trim().strip_prefix("java.home = ").map(PathBuf::from))
             })
-            .map(|home| vec![Watch::Files(home.join("bin")), Watch::Files(home.join("lib"))])
+            .map(|home| {
+                vec![
+                    Watch::Files(home.join("bin")),
+                    Watch::Files(home.join("lib")),
+                ]
+            })
             .unwrap_or_default(),
-        "verus" => program.parent().map(|dir| vec![Watch::Files(dir.into())]).unwrap_or_default(),
+        "verus" => program
+            .parent()
+            .map(|dir| vec![Watch::Files(dir.into())])
+            .unwrap_or_default(),
         "python" => probe(program, cwd, &["-I", "-B", "-c", PYTHON_LOAD_SET_PROBE])
             .map(|text| {
                 text.lines()
@@ -283,15 +308,18 @@ fn probe(program: &Path, cwd: &Path, args: &[&str]) -> Option<String> {
     crate::process::clean_environment(&mut command);
     let output = command.current_dir(cwd).args(args).output().ok()?;
     output.status.success().then(|| {
-        String::from_utf8_lossy(&output.stdout).into_owned() + &String::from_utf8_lossy(&output.stderr)
+        String::from_utf8_lossy(&output.stdout).into_owned()
+            + &String::from_utf8_lossy(&output.stderr)
     })
 }
 
 fn rustup_home() -> Option<PathBuf> {
-    std::env::var_os("RUSTUP_HOME").map(PathBuf::from).or_else(|| {
-        std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
-            .map(|home| PathBuf::from(home).join(".rustup"))
-    })
+    std::env::var_os("RUSTUP_HOME")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+                .map(|home| PathBuf::from(home).join(".rustup"))
+        })
 }
 
 impl Watch {
@@ -312,9 +340,16 @@ impl Watch {
 }
 
 fn is_broad_system_dir(dir: &Path) -> bool {
-    ["/bin", "/sbin", "/usr/bin", "/usr/sbin", "/usr/local/bin", "/usr/local/sbin"]
-        .iter()
-        .any(|sys| dir == Path::new(sys))
+    [
+        "/bin",
+        "/sbin",
+        "/usr/bin",
+        "/usr/sbin",
+        "/usr/local/bin",
+        "/usr/local/sbin",
+    ]
+    .iter()
+    .any(|sys| dir == Path::new(sys))
 }
 
 fn scan(watches: &BTreeSet<Watch>) -> Result<BTreeMap<PathBuf, SpecDigest>, String> {
@@ -343,7 +378,8 @@ fn collect(
     keep: &dyn Fn(&str) -> bool,
     out: &mut BTreeSet<PathBuf>,
 ) -> Result<(), String> {
-    let read_error = |e: std::io::Error| format!("failed to read watched dir {}: {e}", dir.display());
+    let read_error =
+        |e: std::io::Error| format!("failed to read watched dir {}: {e}", dir.display());
     for entry in fs::read_dir(dir).map_err(read_error)? {
         let entry = entry.map_err(read_error)?;
         let path = entry.path();
@@ -365,7 +401,10 @@ fn collect(
 }
 
 fn is_shared_library(name: &str) -> bool {
-    [".so", ".dylib", ".dll"].iter().any(|ext| name.ends_with(ext)) || name.contains(".so.")
+    [".so", ".dylib", ".dll"]
+        .iter()
+        .any(|ext| name.ends_with(ext))
+        || name.contains(".so.")
 }
 
 fn is_python_hook(name: &str) -> bool {
@@ -440,8 +479,12 @@ mod tests {
         let bin = dir.path().join("fake-checker");
         fs::write(&bin, b"ok").unwrap();
 
-        let snap = ToolchainSnapshot::capture(dir.path(), cheap_tools(), &[dir.path().to_path_buf()]).unwrap();
-        assert!(snap.watched_files.contains_key(&bin.canonicalize().unwrap()));
+        let snap =
+            ToolchainSnapshot::capture(dir.path(), cheap_tools(), &[dir.path().to_path_buf()])
+                .unwrap();
+        assert!(snap
+            .watched_files
+            .contains_key(&bin.canonicalize().unwrap()));
         for (logical, program, _) in selected_tools(&cheap_tools()) {
             assert_eq!(
                 snap.tools.get(logical).map(|tool| tool.path.clone()),
@@ -457,7 +500,9 @@ mod tests {
         for (filename, edit) in [("fake-checker", "modified:"), ("evil.pth", "added:")] {
             let dir = TempDir::new("changed");
             fs::write(dir.path().join("fake-checker"), b"v1").unwrap();
-            let snap = ToolchainSnapshot::capture(dir.path(), cheap_tools(), &[dir.path().to_path_buf()]).unwrap();
+            let snap =
+                ToolchainSnapshot::capture(dir.path(), cheap_tools(), &[dir.path().to_path_buf()])
+                    .unwrap();
             fs::write(dir.path().join(filename), b"v2").unwrap();
 
             let err = snap.verify_unchanged().unwrap_err();
@@ -471,10 +516,14 @@ mod tests {
             return;
         };
         let watches = runtime_watches("python", &python.canonicalize().unwrap(), Path::new("."));
-        let tree = watches.iter().any(|w| matches!(w, Watch::Tree(p) if p.join("os.py").is_file()));
+        let tree = watches
+            .iter()
+            .any(|w| matches!(w, Watch::Tree(p) if p.join("os.py").is_file()));
         let hooks = watches.iter().any(|w| matches!(w, Watch::Hooks(_)));
         assert!(tree && hooks, "{watches:?}");
         let files = scan(&watches.into_iter().collect()).unwrap();
-        assert!(files.keys().any(|p| p.ends_with(Path::new("unittest").join("case.py"))));
+        assert!(files
+            .keys()
+            .any(|p| p.ends_with(Path::new("unittest").join("case.py"))));
     }
 }

@@ -589,12 +589,24 @@ impl CounterexampleV1 {
     pub fn validate(&self) -> Result<(), String> {
         nonempty(self.check_id(), "check_id")?;
         let digest = match self {
-            Self::CodeExample { evidence_digest, .. }
-            | Self::DifferentialExample { evidence_digest, .. }
-            | Self::StateTrace { evidence_digest, .. }
-            | Self::ProofObligation { evidence_digest, .. }
-            | Self::BoundedAssertion { evidence_digest, .. }
-            | Self::InfrastructureBlocked { evidence_digest, .. } => evidence_digest,
+            Self::CodeExample {
+                evidence_digest, ..
+            }
+            | Self::DifferentialExample {
+                evidence_digest, ..
+            }
+            | Self::StateTrace {
+                evidence_digest, ..
+            }
+            | Self::ProofObligation {
+                evidence_digest, ..
+            }
+            | Self::BoundedAssertion {
+                evidence_digest, ..
+            }
+            | Self::InfrastructureBlocked {
+                evidence_digest, ..
+            } => evidence_digest,
         };
         SpecDigest::parse_hex(digest)
             .map(|_| ())
@@ -1125,7 +1137,9 @@ mod tests {
         }
     }
 
-    fn assert_rejects_unknown_field<T: serde::Serialize + serde::de::DeserializeOwned + std::fmt::Debug>(
+    fn assert_rejects_unknown_field<
+        T: serde::Serialize + serde::de::DeserializeOwned + std::fmt::Debug,
+    >(
         value: &T,
         field: &str,
     ) {
@@ -1227,13 +1241,11 @@ mod tests {
             "/var/tmp/CANARY_CHECK_EVIDENCE_PATH",
         ];
         let mut check = sample_check_result(canaries[2], canaries[4]);
-        assert!(
-            !serde_json::to_value(&check)
-                .unwrap()
-                .as_object()
-                .unwrap()
-                .contains_key("counterexamples")
-        );
+        assert!(!serde_json::to_value(&check)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .contains_key("counterexamples"));
         assert_rejects_unknown_field(&check, "unexpected");
 
         let check_ce = CounterexampleV1::CodeExample {

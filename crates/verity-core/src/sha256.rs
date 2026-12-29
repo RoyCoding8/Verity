@@ -138,8 +138,8 @@ fn write_canonical_json(
                 if f == 0.0 {
                     out.push(b'0');
                 } else {
-                    let encoded =
-                        serde_json::to_string(&f).map_err(|_| CanonicalJsonError::NonFiniteNumber)?;
+                    let encoded = serde_json::to_string(&f)
+                        .map_err(|_| CanonicalJsonError::NonFiniteNumber)?;
                     out.extend_from_slice(encoded.as_bytes());
                 }
             } else {
@@ -290,7 +290,10 @@ mod tests {
 
         let a = serde_json::json!({"items": [1, 2, 3]});
         let b = serde_json::json!({"items": [1, 3, 2]});
-        assert_ne!(canonical_json_bytes(&a).unwrap(), canonical_json_bytes(&b).unwrap());
+        assert_ne!(
+            canonical_json_bytes(&a).unwrap(),
+            canonical_json_bytes(&b).unwrap()
+        );
         assert_ne!(
             canonical_object_digest("value", &a).unwrap(),
             canonical_object_digest("value", &b).unwrap()

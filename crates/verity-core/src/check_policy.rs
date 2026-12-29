@@ -549,7 +549,7 @@ pub fn validate_kani_cover_vacuity(output: &str) -> Result<usize, String> {
                     match (sat, total) {
                         (Some(0), _) => {
                             return Err(
-                                "Kani harness is vacuous: 0 cover properties satisfied".into(),
+                                "Kani harness is vacuous: 0 cover properties satisfied".into()
                             );
                         }
                         (Some(s), Some(t)) if s < t => {

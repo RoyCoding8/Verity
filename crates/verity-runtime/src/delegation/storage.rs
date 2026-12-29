@@ -226,7 +226,6 @@ fn append_store_tombstone(
     Ok(())
 }
 
-
 pub fn try_load_result(repo: &Path, task_id: &str) -> Result<Option<DelegationResult>, String> {
     let repo = repository(repo)?;
     let directory = task_directory(&repo, task_id)?;

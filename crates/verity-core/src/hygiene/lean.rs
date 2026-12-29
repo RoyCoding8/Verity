@@ -183,8 +183,14 @@ mod tests {
     fn elaboration_boundary_rejects_escape_tokens_and_allows_plain_proof() {
         for (source, should_pass) in [
             ("theorem ok : True := by trivial\n", true),
-            ("theorem t : True := by_elab return .const ``True.intro []\n", false),
-            ("elab_rules : tactic | `(tactic| foo) => throwError \"x\"\n", false),
+            (
+                "theorem t : True := by_elab return .const ``True.intro []\n",
+                false,
+            ),
+            (
+                "elab_rules : tactic | `(tactic| foo) => throwError \"x\"\n",
+                false,
+            ),
             ("term_elab foo : Nat => return .lit (.natVal 0)\n", false),
             ("open Lean in set_option debug.skipKernelTC true\n", false),
         ] {

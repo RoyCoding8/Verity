@@ -2,8 +2,9 @@ use super::baseline::resolve_cargo_targets;
 use super::{
     capture_evidence_digest, cargo_command, checker_program, classify_infrastructure_code, command,
     compact_line, evidence_files, external_native_path, failure, files_evidence_digest,
-    finalize_check_outcome, infra_blocked, inside, push_code_examples, reject_ancestor_cargo_config,
-    run, version, CheckContext, IsolatedCargoHome, IsolatedCargoTarget,
+    finalize_check_outcome, infra_blocked, inside, push_code_examples,
+    reject_ancestor_cargo_config, run, version, CheckContext, IsolatedCargoHome,
+    IsolatedCargoTarget,
 };
 use crate::process::{Capture, Deadline};
 use serde_json::Value;
@@ -12,9 +13,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use verity_core::check_policy::{accept_counts, parse_libtest};
-use verity_core::delegation::{
-    CheckResult, CheckingOutcome, ClaimScope, TestAdapter, TestCheck,
-};
+use verity_core::delegation::{CheckResult, CheckingOutcome, ClaimScope, TestAdapter, TestCheck};
 
 fn test_adapter_name(adapter: TestAdapter) -> &'static str {
     match adapter {
@@ -32,7 +31,11 @@ fn libtest_failed_cases(stdout: &str) -> Vec<String> {
         .filter_map(|line| line.strip_prefix("test "))
         .filter_map(|rest| rest.rsplit_once(" ... "))
         .filter(|(_, status)| *status == "FAILED")
-        .map(|(name, _)| name.strip_suffix(" - should panic").unwrap_or(name).to_string())
+        .map(|(name, _)| {
+            name.strip_suffix(" - should panic")
+                .unwrap_or(name)
+                .to_string()
+        })
         .take(16)
         .collect()
 }
@@ -138,7 +141,13 @@ pub fn run_test(context: &CheckContext<'_>, check: &TestCheck, index: usize) -> 
                     &format!("{stem}-{target_index}-list"),
                 )?;
                 if !list.status.success() {
-                    result.counterexamples.push(infra_blocked(&check.id, "cargo", "discovery_failed", ClaimScope::Code, capture_evidence_digest(&list)));
+                    result.counterexamples.push(infra_blocked(
+                        &check.id,
+                        "cargo",
+                        "discovery_failed",
+                        ClaimScope::Code,
+                        capture_evidence_digest(&list),
+                    ));
                     return Err(format!(
                         "Cargo test discovery failed for {target} ({}; see evidence logs for {stem}-{target_index}-list)",
                         list.status
@@ -167,7 +176,13 @@ pub fn run_test(context: &CheckContext<'_>, check: &TestCheck, index: usize) -> 
                 let observed = match parse_libtest(&output.stdout, &required) {
                     Ok(observed) => observed,
                     Err(err) => {
-                        result.counterexamples.push(infra_blocked(&check.id, "cargo", "libtest_parse_failed", ClaimScope::Code, capture_evidence_digest(&output)));
+                        result.counterexamples.push(infra_blocked(
+                            &check.id,
+                            "cargo",
+                            "libtest_parse_failed",
+                            ClaimScope::Code,
+                            capture_evidence_digest(&output),
+                        ));
                         return Err(format!(
                             "{err} (see evidence logs for {stem}-{target_index}-run)"
                         ));
@@ -231,7 +246,13 @@ pub fn run_test(context: &CheckContext<'_>, check: &TestCheck, index: usize) -> 
                 let report: Value = match serde_json::from_str(output.stdout.trim()) {
                     Ok(report) => report,
                     Err(e) => {
-                        result.counterexamples.push(infra_blocked(&check.id, "node", "malformed_report", ClaimScope::Code, capture_evidence_digest(&output)));
+                        result.counterexamples.push(infra_blocked(
+                            &check.id,
+                            "node",
+                            "malformed_report",
+                            ClaimScope::Code,
+                            capture_evidence_digest(&output),
+                        ));
                         return Err(format!(
                             "malformed Node event report: {e} (see evidence logs for {stem})"
                         ));
@@ -284,7 +305,13 @@ pub fn run_test(context: &CheckContext<'_>, check: &TestCheck, index: usize) -> 
                 let report = match python_report(&output) {
                     Ok(report) => report,
                     Err(err) => {
-                        result.counterexamples.push(infra_blocked(&check.id, test_adapter_name(check.adapter), "runner_report_failed", ClaimScope::Code, capture_evidence_digest(&output)));
+                        result.counterexamples.push(infra_blocked(
+                            &check.id,
+                            test_adapter_name(check.adapter),
+                            "runner_report_failed",
+                            ClaimScope::Code,
+                            capture_evidence_digest(&output),
+                        ));
                         return Err(err);
                     }
                 };
@@ -311,16 +338,17 @@ pub fn run_test(context: &CheckContext<'_>, check: &TestCheck, index: usize) -> 
                         .env("NPM_CONFIG_GLOBALCONFIG", &empty_npmrc)
                         .env("HOME", &empty_home)
                         .env("USERPROFILE", &empty_home)
-                        .args([
-                            "ci",
-                            "--ignore-scripts",
-                            "--no-audit",
-                            "--no-fund",
-                        ]),
+                        .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"]),
                     &format!("{stem}-setup"),
                 )?;
                 if !setup.status.success() {
-                    result.counterexamples.push(infra_blocked(&check.id, "vitest", "dependency_setup_failed", ClaimScope::Code, capture_evidence_digest(&setup)));
+                    result.counterexamples.push(infra_blocked(
+                        &check.id,
+                        "vitest",
+                        "dependency_setup_failed",
+                        ClaimScope::Code,
+                        capture_evidence_digest(&setup),
+                    ));
                     return Err(format!(
                         "unavailable: pinned Vitest dependency setup failed ({}; see evidence logs for {stem}-setup)",
                         setup.status
@@ -349,7 +377,13 @@ pub fn run_test(context: &CheckContext<'_>, check: &TestCheck, index: usize) -> 
                 let value: Value = match serde_json::from_str(output.stdout.trim()) {
                     Ok(value) => value,
                     Err(e) => {
-                        result.counterexamples.push(infra_blocked(&check.id, "vitest", "malformed_report", ClaimScope::Code, capture_evidence_digest(&output)));
+                        result.counterexamples.push(infra_blocked(
+                            &check.id,
+                            "vitest",
+                            "malformed_report",
+                            ClaimScope::Code,
+                            capture_evidence_digest(&output),
+                        ));
                         return Err(format!(
                             "malformed Vitest JSON: {e} (see evidence logs for {stem})"
                         ));
@@ -390,7 +424,13 @@ pub fn run_test(context: &CheckContext<'_>, check: &TestCheck, index: usize) -> 
                         .filter(|s| !s.is_empty())
                         .unwrap_or("module load failed");
                     let concise = compact_line(detail, 240);
-                    result.counterexamples.push(infra_blocked(&check.id, "node", "module_load_failed", ClaimScope::Code, capture_evidence_digest(&output)));
+                    result.counterexamples.push(infra_blocked(
+                        &check.id,
+                        "node",
+                        "module_load_failed",
+                        ClaimScope::Code,
+                        capture_evidence_digest(&output),
+                    ));
                     return Err(format!(
                         "node:test failed to load {target_rel}: {concise} (see evidence logs for {stem})"
                     ));
@@ -405,15 +445,20 @@ pub fn run_test(context: &CheckContext<'_>, check: &TestCheck, index: usize) -> 
                     .filter_map(|path| Path::new(path).canonicalize().ok())
                     .any(|path| path == *target_canon)
                 {
-                    result.counterexamples.push(infra_blocked(&check.id, "node", "no_named_tests", ClaimScope::Code, capture_evidence_digest(&output)));
+                    result.counterexamples.push(infra_blocked(
+                        &check.id,
+                        "node",
+                        "no_named_tests",
+                        ClaimScope::Code,
+                        capture_evidence_digest(&output),
+                    ));
                     return Err(format!(
                         "no named node:test cases found in {target_rel}; wrap assertions in test('name', () => {{ ... }}) (see evidence logs for {stem})"
                     ));
                 }
             }
         }
-        if let Err(err) =
-            accept_counts(observed.0, observed.1, observed.2, output.status.success())
+        if let Err(err) = accept_counts(observed.0, observed.1, observed.2, output.status.success())
         {
             let adapter_name = test_adapter_name(check.adapter);
             let primary_target = check.targets.first().map(String::as_str).unwrap_or("");
@@ -428,8 +473,7 @@ pub fn run_test(context: &CheckContext<'_>, check: &TestCheck, index: usize) -> 
                         .collect()
                 })
                 .unwrap_or_default();
-            let fallback_case_id = (result.case_ids.len() == 1)
-                .then(|| result.case_ids[0].clone());
+            let fallback_case_id = (result.case_ids.len() == 1).then(|| result.case_ids[0].clone());
             push_code_examples(
                 &mut result.counterexamples,
                 &check.id,
@@ -465,7 +509,13 @@ pub fn run_test(context: &CheckContext<'_>, check: &TestCheck, index: usize) -> 
         Err(reason) => {
             result.unavailable = reason.starts_with("unavailable:");
             if result.counterexamples.is_empty() {
-                result.counterexamples.push(infra_blocked(&check.id, test_adapter_name(check.adapter), classify_infrastructure_code(&reason), ClaimScope::Code, files_evidence_digest(&result.evidence, &reason)));
+                result.counterexamples.push(infra_blocked(
+                    &check.id,
+                    test_adapter_name(check.adapter),
+                    classify_infrastructure_code(&reason),
+                    ClaimScope::Code,
+                    files_evidence_digest(&result.evidence, &reason),
+                ));
             }
             result.reason = reason;
         }
@@ -554,23 +604,56 @@ mod tests {
         let context = sb.context(Duration::from_secs(30), &cancelled);
 
         for (idx, (label, targets, expected_substr, forbid_empty_advice, expected_code)) in [
-            ("missing", &["tests/missing.test.mjs"][..], "ERR_MODULE_NOT_FOUND", true, "module_load_failed"),
-            ("syntax", &["tests/syntax.test.mjs"][..], "SyntaxError", true, "module_load_failed"),
-            ("empty", &["tests/empty.test.mjs"][..], "no named node:test cases found in tests/empty.test.mjs", false, "no_named_tests"),
-            ("combined", &["tests/empty.test.mjs", "tests/missing.test.mjs"][..], "ERR_MODULE_NOT_FOUND", true, "module_load_failed"),
+            (
+                "missing",
+                &["tests/missing.test.mjs"][..],
+                "ERR_MODULE_NOT_FOUND",
+                true,
+                "module_load_failed",
+            ),
+            (
+                "syntax",
+                &["tests/syntax.test.mjs"][..],
+                "SyntaxError",
+                true,
+                "module_load_failed",
+            ),
+            (
+                "empty",
+                &["tests/empty.test.mjs"][..],
+                "no named node:test cases found in tests/empty.test.mjs",
+                false,
+                "no_named_tests",
+            ),
+            (
+                "combined",
+                &["tests/empty.test.mjs", "tests/missing.test.mjs"][..],
+                "ERR_MODULE_NOT_FOUND",
+                true,
+                "module_load_failed",
+            ),
         ]
         .into_iter()
         .enumerate()
         {
             let res = run_test(
                 &context,
-                &test_check("node", Language::JavaScript, TestAdapter::Node, ".", targets),
+                &test_check(
+                    "node",
+                    Language::JavaScript,
+                    TestAdapter::Node,
+                    ".",
+                    targets,
+                ),
                 idx,
             );
             assert_eq!(res.outcome, CheckingOutcome::Failed, "{label}: {res:?}");
             assert!(res.reason.contains(expected_substr), "{label}: {res:?}");
             if forbid_empty_advice {
-                assert!(!res.reason.contains("no named node:test cases found"), "{label}: {res:?}");
+                assert!(
+                    !res.reason.contains("no named node:test cases found"),
+                    "{label}: {res:?}"
+                );
             }
             assert_eq!(res.counterexamples.len(), 1, "{label}: {res:?}");
             assert_eq!(res.counterexamples[0].validate(), Ok(()), "{label}");
@@ -602,13 +685,29 @@ mod tests {
         let context = sb.context(Duration::from_secs(30), &cancelled);
 
         for (idx, (id, lang, adapter, target, canary)) in [
-            ("node-fail", Language::JavaScript, TestAdapter::Node, "tests/fail.test.mjs", "X"),
-            ("py-fail", Language::Python, TestAdapter::Unittest, "test_fail.py", "Y"),
+            (
+                "node-fail",
+                Language::JavaScript,
+                TestAdapter::Node,
+                "tests/fail.test.mjs",
+                "X",
+            ),
+            (
+                "py-fail",
+                Language::Python,
+                TestAdapter::Unittest,
+                "test_fail.py",
+                "Y",
+            ),
         ]
         .into_iter()
         .enumerate()
         {
-            let res = run_test(&context, &test_check(id, lang, adapter, ".", &[target]), idx);
+            let res = run_test(
+                &context,
+                &test_check(id, lang, adapter, ".", &[target]),
+                idx,
+            );
             assert_eq!(res.outcome, CheckingOutcome::Failed, "{id}: {res:?}");
             assert!(!res.reason.contains(&canary.repeat(256)), "{id}: {res:?}");
             assert!(res.reason.len() < 512, "{id}: {res:?}");

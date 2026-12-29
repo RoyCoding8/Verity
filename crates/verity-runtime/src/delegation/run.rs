@@ -398,8 +398,11 @@ fn verify_checker_checkout(worktree: &Path, expected: &CommitOid) -> Result<(), 
 }
 
 fn read_tree_oid(repo: &Path, commit: &CommitOid) -> Result<String, String> {
-    let output = git::run_git(repo, &["rev-parse", &format!("{}^{{tree}}", commit.as_str())])
-        .map_err(ge)?;
+    let output = git::run_git(
+        repo,
+        &["rev-parse", &format!("{}^{{tree}}", commit.as_str())],
+    )
+    .map_err(ge)?;
     if !output.status.success() {
         return Err(format!(
             "failed to resolve candidate tree OID for {}: {}",
@@ -414,7 +417,11 @@ fn read_tree_oid(repo: &Path, commit: &CommitOid) -> Result<String, String> {
     Ok(tree)
 }
 
-fn sync_live_cancel(directory: &Path, deadline: &Deadline, cancelled: &AtomicBool) -> Result<(), String> {
+fn sync_live_cancel(
+    directory: &Path,
+    deadline: &Deadline,
+    cancelled: &AtomicBool,
+) -> Result<(), String> {
     if directory.join("cancel-requested").is_file() {
         cancelled.store(true, Ordering::Relaxed);
     }
@@ -594,7 +601,11 @@ fn execute(
     let mut frozen = BTreeMap::new();
     let (formal_projects, authoritative): (Vec<&str>, BTreeSet<String>) = match &request.mode {
         DelegationMode::Formal { contract, .. } => (
-            contract.checks.iter().map(|c| c.project_dir.as_str()).collect(),
+            contract
+                .checks
+                .iter()
+                .map(|c| c.project_dir.as_str())
+                .collect(),
             contract
                 .checks
                 .iter()
@@ -662,7 +673,13 @@ fn execute(
         let evidence = directory.join("baseline-checks");
         private_directory(&evidence)?;
         let baseline_ctx = || {
-            check_context(repo, &baseline.path, &evidence, deadline, &options.cancelled)
+            check_context(
+                repo,
+                &baseline.path,
+                &evidence,
+                deadline,
+                &options.cancelled,
+            )
         };
         let mut number = 0;
         for check in required {
@@ -796,25 +813,33 @@ fn execute(
         }
     };
     let mut repair_state = RepairState::new(repair_plan);
-    let mut step_repair = |outcome: AttemptOutcome, attempt_cost: u64, duplicate_candidate: bool| {
-        let (next_state, decision) = reduce_repair_step(
-            repair_plan,
-            repair_state,
-            RepairStepInput {
-                outcome,
-                attempt_cost,
-                duplicate_candidate,
-            },
-        );
-        repair_state = next_state;
-        *repair_state_out = Some(repair_state);
-        decision
-    };
+    let mut step_repair =
+        |outcome: AttemptOutcome, attempt_cost: u64, duplicate_candidate: bool| {
+            let (next_state, decision) = reduce_repair_step(
+                repair_plan,
+                repair_state,
+                RepairStepInput {
+                    outcome,
+                    attempt_cost,
+                    duplicate_candidate,
+                },
+            );
+            repair_state = next_state;
+            *repair_state_out = Some(repair_state);
+            decision
+        };
     let mut seen_failed_trees: BTreeSet<String> = BTreeSet::new();
     let mut confirmed_witnesses: BTreeSet<String> = BTreeSet::new();
     let mut repair_feedback: Option<serde_json::Value> = None;
-    let toolchain_tripwire = if matches!(request.mode, DelegationMode::Tested { .. } | DelegationMode::Formal { .. }) {
-        Some(checks::ToolchainSnapshot::capture(repo, checks::tripwire::checker_tools(&request.mode), &[])?)
+    let toolchain_tripwire = if matches!(
+        request.mode,
+        DelegationMode::Tested { .. } | DelegationMode::Formal { .. }
+    ) {
+        Some(checks::ToolchainSnapshot::capture(
+            repo,
+            checks::tripwire::checker_tools(&request.mode),
+            &[],
+        )?)
     } else {
         None
     };
@@ -933,7 +958,8 @@ fn execute(
             );
         }
         if matches!(request.mode, DelegationMode::Audit) {
-            result.reason = "audit completed without a worker worktree or checking operation".into();
+            result.reason =
+                "audit completed without a worker worktree or checking operation".into();
             return Ok(());
         }
         let submission: serde_json::Value = serde_json::from_str(worker.final_text.trim())
@@ -1015,9 +1041,8 @@ fn execute(
                 _ => RepairStopReason::DuplicateCandidate,
             };
             result.failure_kind = Some(FailureKind::ControllerRejected);
-            result.reason = format!(
-                "duplicate failed candidate tree {candidate_tree} rejected by repair loop"
-            );
+            result.reason =
+                format!("duplicate failed candidate tree {candidate_tree} rejected by repair loop");
             record_stop(result, attempt_index, stop_reason);
             return Err(result.reason.clone());
         }
@@ -1042,7 +1067,9 @@ fn execute(
             checks::validate_formal_artifacts(&checker.path, &contract.checks)?;
         }
 
-        let record = |result: &mut DelegationResult, mut checked: CheckResult| -> Result<(), String> {
+        let record = |result: &mut DelegationResult,
+                      mut checked: CheckResult|
+         -> Result<(), String> {
             let verified = with_cleanup_git(|| verify_checker_checkout(&checker.path, &head));
             if let Err(reason) = &verified {
                 checked.outcome = CheckingOutcome::Failed;
@@ -1055,7 +1082,8 @@ fn execute(
                 if !result.checks.iter().any(|check| check.unavailable) {
                     result.checked_commit = Some(head.as_str().into());
                 }
-                if err.contains("wall-clock timeout") && check_reason.contains("wall-clock timeout") {
+                if err.contains("wall-clock timeout") && check_reason.contains("wall-clock timeout")
+                {
                     return Err(check_reason);
                 }
                 return Err(err);
@@ -1081,8 +1109,10 @@ fn execute(
                     check_index,
                     result,
                 )?;
-                let (failed, unavailable) =
-                    (checked.outcome != CheckingOutcome::Passed, checked.unavailable);
+                let (failed, unavailable) = (
+                    checked.outcome != CheckingOutcome::Passed,
+                    checked.unavailable,
+                );
                 record(result, checked)?;
                 Ok((failed, unavailable))
             };
@@ -1128,7 +1158,11 @@ fn execute(
         if result.checks.iter().any(|check| check.unavailable) {
             result.reason = failed_checks_summary(&result.checks);
             step_repair(AttemptOutcome::InfrastructureBlocked, attempt_cost, false);
-            record_stop(result, attempt_index, RepairStopReason::InfrastructureBlocked);
+            record_stop(
+                result,
+                attempt_index,
+                RepairStopReason::InfrastructureBlocked,
+            );
             return Ok(());
         }
 
@@ -1164,7 +1198,8 @@ fn execute(
         seen_failed_trees.insert(candidate_tree);
         let mut new_witnesses: u32 = 0;
         for check in &result.checks {
-            if check.outcome != CheckingOutcome::Passed && confirmed_witnesses.insert(check.id.clone())
+            if check.outcome != CheckingOutcome::Passed
+                && confirmed_witnesses.insert(check.id.clone())
             {
                 new_witnesses = new_witnesses.saturating_add(1);
             }
@@ -1196,7 +1231,9 @@ fn execute(
                     &diagnostics,
                 ));
             }
-            RepairDecision::Terminate { reason: stop_reason } => {
+            RepairDecision::Terminate {
+                reason: stop_reason,
+            } => {
                 record_stop(result, attempt_index, stop_reason);
                 return Ok(());
             }
@@ -1217,7 +1254,10 @@ fn register_delegation_plan(
     let plan_payload = serde_json::to_value(request).map_err(|e| e.to_string())?;
     let expected_digest = canonical_object_digest(ObjectKind::Plan.as_str(), &plan_payload)
         .map_err(|e| e.to_string())?;
-    let existing_rev = match store.latest_plan(task.as_str()).map_err(|e| e.to_string())? {
+    let existing_rev = match store
+        .latest_plan(task.as_str())
+        .map_err(|e| e.to_string())?
+    {
         Some(existing) if existing.plan_digest == expected_digest => return Ok(existing),
         Some(existing) => Some(existing.revision),
         None => None,
@@ -1461,7 +1501,10 @@ fn publish_verification_bundle(
                 slot: 0,
                 expected_digest: primary_pub.primary_digest,
             }],
-            vec![primary_edge(primary_pub.primary_digest, EdgeKind::DerivesFrom)],
+            vec![primary_edge(
+                primary_pub.primary_digest,
+                EdgeKind::DerivesFrom,
+            )],
             EventKind::Published,
             diag_detail,
         )?;

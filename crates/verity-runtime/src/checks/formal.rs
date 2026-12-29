@@ -150,7 +150,8 @@ pub(super) fn verus_command(
     dep_info_path: &Path,
 ) -> Command {
     let mut cmd = command(program, project);
-    cmd.arg(target_path).arg(format!("--emit=dep-info={}", dep_info_path.display()));
+    cmd.arg(target_path)
+        .arg(format!("--emit=dep-info={}", dep_info_path.display()));
     cmd
 }
 
@@ -278,9 +279,9 @@ pub(super) fn classify_and_verify_dep_info(
         } else {
             dep_base_dir.join(raw_path)
         };
-        let canonical = resolved.canonicalize().map_err(|e| {
-            format!("dep-info path '{raw}' could not be canonicalized: {e}")
-        })?;
+        let canonical = resolved
+            .canonicalize()
+            .map_err(|e| format!("dep-info path '{raw}' could not be canonicalized: {e}"))?;
         if canonical.starts_with(checkout_root) {
             let rel = canonical
                 .strip_prefix(checkout_root)
@@ -584,7 +585,10 @@ pub(crate) fn run_formal_with_phase(
             }
             let source = fs::read_to_string(&source_path).map_err(|e| e.to_string())?;
             if !pinned_artifacts.contains(&rel_path) {
-                if let Some(violation) = hygiene_lint_worker_cfg(&rel_path, &source).violations.first() {
+                if let Some(violation) = hygiene_lint_worker_cfg(&rel_path, &source)
+                    .violations
+                    .first()
+                {
                     return Err(format!(
                         "formal hygiene {}:{} {}",
                         rel_path, violation.line, violation.detail
@@ -689,8 +693,20 @@ pub(crate) fn run_formal_with_phase(
                                 replay: ReplayStatus::Untried,
                                 evidence_digest,
                             },
-                            VerdictStatus::Inconclusive => infra_blocked(&check.id, "kani", "kani_inconclusive", check.scope, evidence_digest),
-                            VerdictStatus::InvalidReport => infra_blocked(&check.id, "kani", "kani_invalid_report", check.scope, evidence_digest),
+                            VerdictStatus::Inconclusive => infra_blocked(
+                                &check.id,
+                                "kani",
+                                "kani_inconclusive",
+                                check.scope,
+                                evidence_digest,
+                            ),
+                            VerdictStatus::InvalidReport => infra_blocked(
+                                &check.id,
+                                "kani",
+                                "kani_invalid_report",
+                                check.scope,
+                                evidence_digest,
+                            ),
                             VerdictStatus::Pass => unreachable!(),
                         };
                         result.counterexamples.push(counterexample);
@@ -818,7 +834,13 @@ pub(crate) fn run_formal_with_phase(
                 )?;
                 if !parsed.status.success() {
                     let combined = format!("{}{}", parsed.stdout, parsed.stderr);
-                    result.counterexamples.push(infra_blocked(&check.id, "lean", "preflight_rejected", check.scope, capture_evidence_digest(&parsed)));
+                    result.counterexamples.push(infra_blocked(
+                        &check.id,
+                        "lean",
+                        "preflight_rejected",
+                        check.scope,
+                        capture_evidence_digest(&parsed),
+                    ));
                     return Err(format_lean_preflight_error(
                         &combined,
                         &checkout_root,
@@ -894,8 +916,7 @@ pub(crate) fn run_formal_with_phase(
                     ));
                 }
                 on_phase("proof_check");
-                let trusted =
-                    external_native_path(&checker_dir.join(format!("{stem}-check.lean")));
+                let trusted = external_native_path(&checker_dir.join(format!("{stem}-check.lean")));
                 fs::write(&trusted, source).map_err(|e| e.to_string())?;
                 let output = run(
                     context,
@@ -910,7 +931,12 @@ pub(crate) fn run_formal_with_phase(
                     result.failed = check.obligations.len().max(1);
                     let evidence_digest = capture_evidence_digest(&output);
                     for obligation in &check.obligations {
-                        result.counterexamples.push(proof_obligation(check, &obligation.name, compact_line(&obligation.statement, 200), evidence_digest.clone()));
+                        result.counterexamples.push(proof_obligation(
+                            check,
+                            &obligation.name,
+                            compact_line(&obligation.statement, 200),
+                            evidence_digest.clone(),
+                        ));
                     }
                     return Err(format!(
                         "Lean statement check failed ({}; see evidence logs for {stem}-check)",
@@ -923,7 +949,12 @@ pub(crate) fn run_formal_with_phase(
                     result.failed = check.obligations.len().max(1);
                     let evidence_digest = capture_evidence_digest(&output);
                     for obligation in &check.obligations {
-                        result.counterexamples.push(proof_obligation(check, &obligation.name, compact_line(&err, 200), evidence_digest.clone()));
+                        result.counterexamples.push(proof_obligation(
+                            check,
+                            &obligation.name,
+                            compact_line(&err, 200),
+                            evidence_digest.clone(),
+                        ));
                     }
                     return Err(err);
                 }
@@ -946,7 +977,8 @@ pub(crate) fn run_formal_with_phase(
                     select_lean_replay_backend(is_linux, has_lake_check, allow_unsandboxed_export)?;
                 let export_path = checker_dir.join(format!("{stem}-export.ndjson"));
                 if backend == LeanReplayBackend::LakeCheckParanoid {
-                    let lakefile = fs::read_to_string(project.join("lakefile.toml")).unwrap_or_default();
+                    let lakefile =
+                        fs::read_to_string(project.join("lakefile.toml")).unwrap_or_default();
                     let roots = lake_default_roots(&lakefile);
                     if let Some(module) = imported_modules.iter().find(|m| !roots.contains(*m)) {
                         return Err(format!("unavailable: lake check replays only default targets; list Lean module {module} as a root of a lean_lib named in lakefile.toml defaultTargets"));
@@ -986,7 +1018,12 @@ pub(crate) fn run_formal_with_phase(
                 }
                 let mut replay_cmd = lean_replay_command(backend, &project_native, &export_path);
                 replay_cmd.envs(&environment);
-                let replayed = run(context, &deadline, &mut replay_cmd, &format!("{stem}-replay"))?;
+                let replayed = run(
+                    context,
+                    &deadline,
+                    &mut replay_cmd,
+                    &format!("{stem}-replay"),
+                )?;
                 match classify_lean_replay_exit(replayed.status.code()) {
                     LeanExitClass::Passed => {}
                     LeanExitClass::ProofFailure => {
@@ -1102,8 +1139,7 @@ pub(crate) fn run_formal_with_phase(
                         if !scanned_rust.insert(canonical.clone()) {
                             continue;
                         }
-                        let source =
-                            fs::read_to_string(&canonical).map_err(|e| e.to_string())?;
+                        let source = fs::read_to_string(&canonical).map_err(|e| e.to_string())?;
                         if !hygiene_lint_verus(&rel_path, &source).is_clean() {
                             return Err(format!(
                                 "Verus admission/assumption hygiene rejected dep-info file {rel_path}"
@@ -1235,7 +1271,13 @@ pub(crate) fn run_formal_with_phase(
         Err(reason) => {
             result.unavailable = reason.starts_with("unavailable:");
             if result.counterexamples.is_empty() {
-                result.counterexamples.push(infra_blocked(&check.id, formal_adapter_name(check.adapter), classify_infrastructure_code(&reason), check.scope, files_evidence_digest(&result.evidence, &reason)));
+                result.counterexamples.push(infra_blocked(
+                    &check.id,
+                    formal_adapter_name(check.adapter),
+                    classify_infrastructure_code(&reason),
+                    check.scope,
+                    files_evidence_digest(&result.evidence, &reason),
+                ));
             }
             result.reason = reason;
         }
@@ -1345,7 +1387,9 @@ fn tlc_error_summary(output: &Capture) -> String {
         .lines()
         .chain(output.stderr.lines())
         .map(str::trim)
-        .find(|line| line.starts_with("Error:") || line.contains("is violated") || line.contains("Deadlock"))
+        .find(|line| {
+            line.starts_with("Error:") || line.contains("is violated") || line.contains("Deadlock")
+        })
         .or_else(|| {
             output
                 .stderr
@@ -1412,7 +1456,10 @@ pub(super) fn extract_tlc_counterexample(
 pub(super) fn validate_tlc_capture(output: &Capture) -> Result<(), String> {
     validate_tlc(&output.stdout, output.status.success()).map_err(|reason| {
         let error_class = tlc_error_summary(output);
-        format!("{reason} ({}; {error_class}; see saved TLC evidence logs)", output.status)
+        format!(
+            "{reason} ({}; {error_class}; see saved TLC evidence logs)",
+            output.status
+        )
     })
 }
 
@@ -1426,7 +1473,12 @@ mod tests {
             (true, true, false, Ok(LeanReplayBackend::LakeCheckParanoid)),
             (true, false, true, Err("unavailable:")),
             (false, true, false, Err("unavailable:")),
-            (false, false, true, Ok(LeanReplayBackend::DegradedExportNoSandbox)),
+            (
+                false,
+                false,
+                true,
+                Ok(LeanReplayBackend::DegradedExportNoSandbox),
+            ),
         ] {
             let actual = select_lean_replay_backend(is_linux, check, allow_unsandboxed);
             match expected {
@@ -1453,10 +1505,18 @@ mod tests {
                 .map(|a| a.to_string_lossy().into_owned())
                 .collect::<Vec<_>>()
         };
-        assert_eq!(args(LeanReplayBackend::LakeCheckParanoid), vec!["check", "--paranoid"]);
+        assert_eq!(
+            args(LeanReplayBackend::LakeCheckParanoid),
+            vec!["check", "--paranoid"]
+        );
         assert_eq!(
             args(LeanReplayBackend::DegradedExportNoSandbox),
-            vec!["check", "--from-export", "export.ndjson", "--inadvisably-no-sandbox"]
+            vec![
+                "check",
+                "--from-export",
+                "export.ndjson",
+                "--inadvisably-no-sandbox"
+            ]
         );
     }
 
@@ -1535,8 +1595,9 @@ name = "C"
             "out: src/my\\ file.rs {}\n",
             sysroot_file.display().to_string().replace(' ', "\\ ")
         );
-        let inside = classify_and_verify_dep_info(&ok_dep, &checkout_canon, &checkout_canon, &exempt)
-            .expect("inside + sysroot dep-info should pass");
+        let inside =
+            classify_and_verify_dep_info(&ok_dep, &checkout_canon, &checkout_canon, &exempt)
+                .expect("inside + sysroot dep-info should pass");
         assert_eq!(inside.len(), 1);
         assert_eq!(inside[0].0, "src/my file.rs");
 

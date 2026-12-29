@@ -1288,10 +1288,18 @@ fn cancellation_removes_the_live_checker_worktree() {
         &ready,
         "checker-ready",
         "checker cleanup hung",
-        || assert!(!live_dirs().is_empty(), "expected live scratch checker checkout"),
+        || {
+            assert!(
+                !live_dirs().is_empty(),
+                "expected live scratch checker checkout"
+            )
+        },
     );
     assert_eq!(result.lifecycle, Lifecycle::Cancelled);
-    assert!(live_dirs().is_empty(), "cancelled checker checkout was retained");
+    assert!(
+        live_dirs().is_empty(),
+        "cancelled checker checkout was retained"
+    );
     let listed = run_git(repo.path(), &["worktree", "list", "--porcelain"]).unwrap();
     assert!(listed.status.success());
     assert!(!String::from_utf8_lossy(&listed.stdout)
@@ -1707,7 +1715,10 @@ return 'mutated answer to 0';"#,
     );
 
     let store = VerificationStore::open_for_repo(dir.path()).unwrap();
-    let plan = store.latest_plan(task_id).unwrap().expect("plan registered");
+    let plan = store
+        .latest_plan(task_id)
+        .unwrap()
+        .expect("plan registered");
     assert_eq!(plan.revision, 1);
 
     let (slot0_binding, slot0_obj) = resolve_slot(&store, task_id, 0);
@@ -1759,11 +1770,18 @@ return 'mutated answer to 0';"#,
 
     // Cleanup appends an immutable tombstone at slot 2 without mutating slot 0.
     let candidate_commit = result.candidate_commit.as_deref().unwrap();
-    assert!(cleanup(dir.path(), task_id, candidate_commit).unwrap().cleaned_up);
+    assert!(
+        cleanup(dir.path(), task_id, candidate_commit)
+            .unwrap()
+            .cleaned_up
+    );
 
     let (slot0_after, slot0_obj_after) = resolve_slot(&store, task_id, 0);
     assert_eq!(slot0_after.object_digest, slot0_binding.object_digest);
-    assert_eq!(slot0_obj_after.payload["consumer_receipt"]["cleaned_up"], false);
+    assert_eq!(
+        slot0_obj_after.payload["consumer_receipt"]["cleaned_up"],
+        false
+    );
 
     let (slot2_binding, slot2_obj) = resolve_slot(&store, task_id, 2);
     assert_eq!(slot2_obj.kind, ObjectKind::Tombstone);
@@ -1817,7 +1835,10 @@ return `CANARY_PROSE_ATTEMPT_${attempt}`;"#,
 
     // Verify VerificationStore: single shared plan_digest, private failed attempts, single final consumer publication.
     let store = VerificationStore::open_for_repo(repo.path()).unwrap();
-    assert_eq!(store.latest_plan(task_id).unwrap().expect("plan").revision, 1);
+    assert_eq!(
+        store.latest_plan(task_id).unwrap().expect("plan").revision,
+        1
+    );
 
     for attempt in [1, 2] {
         let private_job = format!("{task_id}:repair:{attempt}");
@@ -1959,8 +1980,22 @@ return `attempt ${attempt}`;"#,
         forbidden: vec![],
         acceptance: "alpha and beta pass".into(),
         checks: vec![
-            test_check("alpha", Language::JavaScript, TestAdapter::Node, ".", &["tests/alpha.test.mjs"], &[]),
-            test_check("beta", Language::JavaScript, TestAdapter::Node, ".", &["tests/beta.test.mjs"], &[]),
+            test_check(
+                "alpha",
+                Language::JavaScript,
+                TestAdapter::Node,
+                ".",
+                &["tests/alpha.test.mjs"],
+                &[],
+            ),
+            test_check(
+                "beta",
+                Language::JavaScript,
+                TestAdapter::Node,
+                ".",
+                &["tests/beta.test.mjs"],
+                &[],
+            ),
         ],
     };
 
@@ -2063,7 +2098,9 @@ return `attempt ${attempt}`;"#,
     assert_eq!(terminals.len(), 1, "{terminals:?}");
     assert_eq!(terminals[0].event_kind, EventKind::Cancelled);
     assert!(
-        !terminals.iter().any(|e| e.event_kind == EventKind::Published),
+        !terminals
+            .iter()
+            .any(|e| e.event_kind == EventKind::Published),
         "no passing receipt may be published after cancellation: {terminals:?}"
     );
 }
@@ -2095,7 +2132,9 @@ fn release_worker_options(release_file: &Path) -> DelegateOptions {
 
 #[test]
 fn outcome_claim_prevents_cancel_after_finish_and_forces_cancelled_when_cancel_wins() {
-    use verity_runtime::delegation::{cancel, cancel_with_grace, clear_pending_cancel, PendingCancelStatus};
+    use verity_runtime::delegation::{
+        cancel, cancel_with_grace, clear_pending_cancel, PendingCancelStatus,
+    };
 
     // Part (a): cancel after "finish" is claimed must fail and never overwrite outcome-claim.
     let repo = Repository::new();
@@ -2178,7 +2217,9 @@ fn outcome_claim_prevents_cancel_after_finish_and_forces_cancelled_when_cancel_w
 
 #[test]
 fn cancel_with_grace_undo_lets_task_complete_and_expiry_promotes_to_cancelled() {
-    use verity_runtime::delegation::{cancel_with_grace, clear_pending_cancel, PendingCancelStatus};
+    use verity_runtime::delegation::{
+        cancel_with_grace, clear_pending_cancel, PendingCancelStatus,
+    };
 
     // Part (a): pending cancel undone within grace window allows normal completion.
     let repo = Repository::new();
@@ -2195,11 +2236,9 @@ fn cancel_with_grace_undo_lets_task_complete_and_expiry_promotes_to_cancelled() 
     );
     cancel_with_grace(repo.path(), task_undo, 5_000).unwrap();
     assert!(dir_undo.join("cancel-pending").is_file());
-    assert!(
-        cancel_with_grace(repo.path(), task_undo, 5_000)
-            .unwrap_err()
-            .contains("already pending")
-    );
+    assert!(cancel_with_grace(repo.path(), task_undo, 5_000)
+        .unwrap_err()
+        .contains("already pending"));
     assert!(!dir_undo.join("cancel-requested").exists());
     assert_eq!(
         clear_pending_cancel(repo.path(), task_undo).unwrap(),
@@ -2222,7 +2261,10 @@ fn cancel_with_grace_undo_lets_task_complete_and_expiry_promotes_to_cancelled() 
 
     // Part (b): pending cancel whose grace window expires promotes to Cancelled.
     let task_expire = "grace-expire";
-    let dir_expire = repo.path().join(".git/verity-delegations").join(task_expire);
+    let dir_expire = repo
+        .path()
+        .join(".git/verity-delegations")
+        .join(task_expire);
     let release_expire = repo.path().join("release-expire");
     let opts_expire = release_worker_options(&release_expire);
     let req_expire = audit_request(&repo, task_expire);
@@ -2253,5 +2295,3 @@ fn cancel_with_grace_undo_lets_task_complete_and_expiry_promotes_to_cancelled() 
         "{expired_result:?}"
     );
 }
-
-

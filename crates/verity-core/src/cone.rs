@@ -29,10 +29,8 @@ mod inside_serde {
         map: &BTreeMap<RelPath, SpecDigest>,
         ser: S,
     ) -> Result<S::Ok, S::Error> {
-        let encoded: BTreeMap<&str, String> = map
-            .iter()
-            .map(|(k, v)| (k.as_str(), v.to_hex()))
-            .collect();
+        let encoded: BTreeMap<&str, String> =
+            map.iter().map(|(k, v)| (k.as_str(), v.to_hex())).collect();
         encoded.serialize(ser)
     }
 
@@ -58,10 +56,8 @@ mod tools_serde {
         map: &BTreeMap<String, SpecDigest>,
         ser: S,
     ) -> Result<S::Ok, S::Error> {
-        let encoded: BTreeMap<&str, String> = map
-            .iter()
-            .map(|(k, v)| (k.as_str(), v.to_hex()))
-            .collect();
+        let encoded: BTreeMap<&str, String> =
+            map.iter().map(|(k, v)| (k.as_str(), v.to_hex())).collect();
         encoded.serialize(ser)
     }
 

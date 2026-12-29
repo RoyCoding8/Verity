@@ -375,12 +375,36 @@ mod tests {
             "\"pending\""
         );
         for (abort, mode, worker_ok, checks_passed, expected) in [
-            (A::None, M::Audit, true, false, (L::Completed, C::NotChecked)),
-            (A::None, M::Unchecked, false, true, (L::Failed, C::NotChecked)),
+            (
+                A::None,
+                M::Audit,
+                true,
+                false,
+                (L::Completed, C::NotChecked),
+            ),
+            (
+                A::None,
+                M::Unchecked,
+                false,
+                true,
+                (L::Failed, C::NotChecked),
+            ),
             (A::None, M::Tested, true, true, (L::Completed, C::Passed)),
             (A::None, M::Formal, true, false, (L::Failed, C::Failed)),
-            (A::Cancelled, M::Audit, true, true, (L::Cancelled, C::NotChecked)),
-            (A::Cancelled, M::Tested, true, true, (L::Cancelled, C::Failed)),
+            (
+                A::Cancelled,
+                M::Audit,
+                true,
+                true,
+                (L::Cancelled, C::NotChecked),
+            ),
+            (
+                A::Cancelled,
+                M::Tested,
+                true,
+                true,
+                (L::Cancelled, C::Failed),
+            ),
             (A::TimedOut, M::Formal, true, true, (L::TimedOut, C::Failed)),
         ] {
             assert_eq!(
@@ -447,30 +471,65 @@ mod tests {
             min_retry_budget: 0,
         };
         for (p, input, expected_reason) in [
-            (plan, step(fail(1, 0), 71, false), RepairStopReason::BudgetExhausted),
-            (plan, step(fail(1, 0), u64::MAX, false), RepairStopReason::BudgetExhausted),
-            (tight, step(fail(1, 0), 0, false), RepairStopReason::BudgetExhausted),
-            (plan, step(fail(0, 1), 5, true), RepairStopReason::DuplicateCandidate),
-            (plan, step(AttemptOutcome::Cancelled, 5, false), RepairStopReason::Cancelled),
-            (plan, step(AttemptOutcome::TimedOut, 5, false), RepairStopReason::TimedOut),
+            (
+                plan,
+                step(fail(1, 0), 71, false),
+                RepairStopReason::BudgetExhausted,
+            ),
+            (
+                plan,
+                step(fail(1, 0), u64::MAX, false),
+                RepairStopReason::BudgetExhausted,
+            ),
+            (
+                tight,
+                step(fail(1, 0), 0, false),
+                RepairStopReason::BudgetExhausted,
+            ),
+            (
+                plan,
+                step(fail(0, 1), 5, true),
+                RepairStopReason::DuplicateCandidate,
+            ),
+            (
+                plan,
+                step(AttemptOutcome::Cancelled, 5, false),
+                RepairStopReason::Cancelled,
+            ),
+            (
+                plan,
+                step(AttemptOutcome::TimedOut, 5, false),
+                RepairStopReason::TimedOut,
+            ),
             (
                 plan,
                 step(AttemptOutcome::InfrastructureBlocked, 5, false),
                 RepairStopReason::InfrastructureBlocked,
             ),
             (
-                RepairPlan { max_attempts: 1, ..plan },
+                RepairPlan {
+                    max_attempts: 1,
+                    ..plan
+                },
                 step(fail(1, 0), 5, false),
                 RepairStopReason::MaxAttemptsReached,
             ),
             (
-                RepairPlan { max_attempts: 0, ..plan },
+                RepairPlan {
+                    max_attempts: 0,
+                    ..plan
+                },
                 step(AttemptOutcome::Passed, 5, false),
                 RepairStopReason::MaxAttemptsReached,
             ),
         ] {
             let (st, dec) = reduce_repair_step(p, RepairState::new(p), input);
-            assert_eq!(dec, RepairDecision::Terminate { reason: expected_reason });
+            assert_eq!(
+                dec,
+                RepairDecision::Terminate {
+                    reason: expected_reason
+                }
+            );
             assert!(st.terminated && !st.published);
             assert!(st.spent + st.reserved <= p.initial_budget);
         }
@@ -519,16 +578,77 @@ mod tests {
         };
         for (input, expected) in [
             (valid(), true),
-            (ConsumptionEligibilityInput { checked_oid: Some(&oid_b), ..valid() }, false),
-            (ConsumptionEligibilityInput { candidate_oid: None, ..valid() }, false),
-            (ConsumptionEligibilityInput { abort: AbortSignal::Cancelled, ..valid() }, false),
-            (ConsumptionEligibilityInput { mode: ModeKind::Audit, ..valid() }, false),
-            (ConsumptionEligibilityInput { planned_obligations: &[], observed_obligations: &[], ..valid() }, false),
-            (ConsumptionEligibilityInput { planned_obligations: &["a", "b", "a"], ..valid() }, false),
-            (ConsumptionEligibilityInput { observed_obligations: &dup3, ..valid() }, false),
-            (ConsumptionEligibilityInput { observed_obligations: &failed3, ..valid() }, false),
-            (ConsumptionEligibilityInput { observed_obligations: &reordered3[..2], ..valid() }, false),
-            (ConsumptionEligibilityInput { observed_obligations: &extra4, ..valid() }, false),
+            (
+                ConsumptionEligibilityInput {
+                    checked_oid: Some(&oid_b),
+                    ..valid()
+                },
+                false,
+            ),
+            (
+                ConsumptionEligibilityInput {
+                    candidate_oid: None,
+                    ..valid()
+                },
+                false,
+            ),
+            (
+                ConsumptionEligibilityInput {
+                    abort: AbortSignal::Cancelled,
+                    ..valid()
+                },
+                false,
+            ),
+            (
+                ConsumptionEligibilityInput {
+                    mode: ModeKind::Audit,
+                    ..valid()
+                },
+                false,
+            ),
+            (
+                ConsumptionEligibilityInput {
+                    planned_obligations: &[],
+                    observed_obligations: &[],
+                    ..valid()
+                },
+                false,
+            ),
+            (
+                ConsumptionEligibilityInput {
+                    planned_obligations: &["a", "b", "a"],
+                    ..valid()
+                },
+                false,
+            ),
+            (
+                ConsumptionEligibilityInput {
+                    observed_obligations: &dup3,
+                    ..valid()
+                },
+                false,
+            ),
+            (
+                ConsumptionEligibilityInput {
+                    observed_obligations: &failed3,
+                    ..valid()
+                },
+                false,
+            ),
+            (
+                ConsumptionEligibilityInput {
+                    observed_obligations: &reordered3[..2],
+                    ..valid()
+                },
+                false,
+            ),
+            (
+                ConsumptionEligibilityInput {
+                    observed_obligations: &extra4,
+                    ..valid()
+                },
+                false,
+            ),
         ] {
             assert_eq!(is_eligible_for_consumption(&input), expected);
         }

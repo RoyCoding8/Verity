@@ -109,16 +109,24 @@ impl fmt::Display for StoreError {
 
 impl std::error::Error for StoreError {}
 impl From<std::io::Error> for StoreError {
-    fn from(e: std::io::Error) -> Self { Self::Io(e.to_string()) }
+    fn from(e: std::io::Error) -> Self {
+        Self::Io(e.to_string())
+    }
 }
 impl From<rusqlite::Error> for StoreError {
-    fn from(e: rusqlite::Error) -> Self { Self::Sqlite(e) }
+    fn from(e: rusqlite::Error) -> Self {
+        Self::Sqlite(e)
+    }
 }
 impl From<CanonicalJsonError> for StoreError {
-    fn from(e: CanonicalJsonError) -> Self { Self::InvalidInput(format!("canonical JSON error: {e}")) }
+    fn from(e: CanonicalJsonError) -> Self {
+        Self::InvalidInput(format!("canonical JSON error: {e}"))
+    }
 }
 impl From<TypeError> for StoreError {
-    fn from(e: TypeError) -> Self { Self::InvalidInput(format!("invalid stored digest: {e}")) }
+    fn from(e: TypeError) -> Self {
+        Self::InvalidInput(format!("invalid stored digest: {e}"))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -233,15 +241,25 @@ impl VerificationStore {
         Ok(Self { conn })
     }
 
-    pub fn put_object(&mut self, kind: ObjectKind, payload: &serde_json::Value) -> Result<SpecDigest, StoreError> {
-        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    pub fn put_object(
+        &mut self,
+        kind: ObjectKind,
+        payload: &serde_json::Value,
+    ) -> Result<SpecDigest, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let digest = insert_object_tx(&tx, kind, payload, now_unix_ms())?;
         tx.commit()?;
         Ok(digest)
     }
 
-    pub fn put_derivation(&mut self, payload: &serde_json::Value) -> Result<DerivationDigest, StoreError> {
-        self.put_object(ObjectKind::Derivation, payload).map(DerivationDigest::from_spec_digest)
+    pub fn put_derivation(
+        &mut self,
+        payload: &serde_json::Value,
+    ) -> Result<DerivationDigest, StoreError> {
+        self.put_object(ObjectKind::Derivation, payload)
+            .map(DerivationDigest::from_spec_digest)
     }
 
     pub fn get_object(&self, digest: SpecDigest) -> Result<Option<StoredObject>, StoreError> {
@@ -259,7 +277,9 @@ impl VerificationStore {
             return Err(StoreError::InvalidInput("plan_id cannot be empty".into()));
         }
         let now_ms = now_unix_ms();
-        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         let current_rev = latest_plan_conn(&tx, plan_id)?.map(|p| p.revision);
         if current_rev != expected_revision {
@@ -277,12 +297,29 @@ impl VerificationStore {
             "INSERT INTO plan (plan_id, revision, plan_digest, created_at_ms) VALUES (?1, ?2, ?3, ?4)",
             params![plan_id, rev_i64, digest_hex, now_ms],
         )?;
-        insert_event_tx(&tx, plan_id, plan_id, rev_i64, EventKind::PlanRegistered, &digest_hex, "{}", now_ms)?;
+        insert_event_tx(
+            &tx,
+            plan_id,
+            plan_id,
+            rev_i64,
+            EventKind::PlanRegistered,
+            &digest_hex,
+            "{}",
+            now_ms,
+        )?;
         tx.commit()?;
-        Ok(PlanVersion { plan_id: plan_id.to_string(), revision: next_revision, plan_digest })
+        Ok(PlanVersion {
+            plan_id: plan_id.to_string(),
+            revision: next_revision,
+            plan_digest,
+        })
     }
 
-    pub(crate) fn ensure_plan(&mut self, plan_id: &str, payload: &serde_json::Value) -> Result<PlanVersion, StoreError> {
+    pub(crate) fn ensure_plan(
+        &mut self,
+        plan_id: &str,
+        payload: &serde_json::Value,
+    ) -> Result<PlanVersion, StoreError> {
         if let Some(existing) = self.latest_plan(plan_id)? {
             return Ok(existing);
         }
@@ -297,16 +334,19 @@ impl VerificationStore {
     /// and edges, binds `(job_id, slot)`, and appends an audit event.
     pub fn publish(&mut self, request: &PublishRequest) -> Result<PublishReceipt, StoreError> {
         if request.job_id.is_empty() || request.plan_id.is_empty() {
-            return Err(StoreError::InvalidInput("job_id and plan_id cannot be empty".into()));
+            return Err(StoreError::InvalidInput(
+                "job_id and plan_id cannot be empty".into(),
+            ));
         }
         let detail_json = String::from_utf8(canonical_json_bytes(&request.event_detail)?)
             .map_err(|_| StoreError::InvalidInput("event detail is not valid UTF-8".into()))?;
         let now_ms = now_unix_ms();
-        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-        let latest = latest_plan_conn(&tx, &request.plan_id)?.ok_or_else(|| {
-            StoreError::Conflict(format!("plan '{}' not found", request.plan_id))
-        })?;
+        let latest = latest_plan_conn(&tx, &request.plan_id)?
+            .ok_or_else(|| StoreError::Conflict(format!("plan '{}' not found", request.plan_id)))?;
         if latest.revision != request.expected_plan_revision {
             return Err(StoreError::Conflict(format!(
                 "stale plan revision for '{}': expected Some({}), actual Some({})",
@@ -317,19 +357,27 @@ impl VerificationStore {
             if latest.plan_digest != expected_digest {
                 return Err(StoreError::Conflict(format!(
                     "plan digest mismatch for '{}': expected {}, actual {}",
-                    request.plan_id, expected_digest.to_hex(), latest.plan_digest.to_hex()
+                    request.plan_id,
+                    expected_digest.to_hex(),
+                    latest.plan_digest.to_hex()
                 )));
             }
         }
 
         for req in &request.parent_bindings {
             let bound = resolve_binding_conn(&tx, &req.job_id, req.slot)?.ok_or_else(|| {
-                StoreError::Conflict(format!("missing parent binding for job '{}' slot {}", req.job_id, req.slot))
+                StoreError::Conflict(format!(
+                    "missing parent binding for job '{}' slot {}",
+                    req.job_id, req.slot
+                ))
             })?;
             if bound.object_digest != req.expected_digest {
                 return Err(StoreError::Conflict(format!(
                     "parent binding mismatch for job '{}' slot {}: expected {}, actual {}",
-                    req.job_id, req.slot, req.expected_digest.to_hex(), bound.object_digest.to_hex()
+                    req.job_id,
+                    req.slot,
+                    req.expected_digest.to_hex(),
+                    bound.object_digest.to_hex()
                 )));
             }
             require_object_conn(&tx, bound.object_digest, "referenced object missing")?;
@@ -338,7 +386,8 @@ impl VerificationStore {
         for (kind, payload) in &request.extra_objects {
             insert_object_tx(&tx, *kind, payload, now_ms)?;
         }
-        let primary_digest = insert_object_tx(&tx, request.primary_kind, &request.primary_payload, now_ms)?;
+        let primary_digest =
+            insert_object_tx(&tx, request.primary_kind, &request.primary_payload, now_ms)?;
         let primary_hex = primary_digest.to_hex();
 
         for edge in &request.edges {
@@ -361,7 +410,10 @@ impl VerificationStore {
             {
                 return Err(StoreError::Conflict(format!(
                     "conflicting slot binding for job '{}' slot {}: existing {}, attempted {}",
-                    request.job_id, request.slot, existing.object_digest.to_hex(), primary_hex
+                    request.job_id,
+                    request.slot,
+                    existing.object_digest.to_hex(),
+                    primary_hex
                 )));
             }
         } else {
@@ -373,19 +425,33 @@ impl VerificationStore {
         }
 
         insert_event_tx(
-            &tx, &request.job_id, &request.plan_id, rev_i64, request.event_kind,
-            &primary_hex, &detail_json, now_ms,
+            &tx,
+            &request.job_id,
+            &request.plan_id,
+            rev_i64,
+            request.event_kind,
+            &primary_hex,
+            &detail_json,
+            now_ms,
         )?;
         tx.commit()?;
         Ok(PublishReceipt { primary_digest })
     }
 
     /// Resolves `(job_id, slot)` and verifies the object digest. Fails closed on corruption.
-    pub fn resolve_slot(&self, job_id: &str, slot: u32) -> Result<Option<(SlotBinding, StoredObject)>, StoreError> {
+    pub fn resolve_slot(
+        &self,
+        job_id: &str,
+        slot: u32,
+    ) -> Result<Option<(SlotBinding, StoredObject)>, StoreError> {
         let Some(binding) = resolve_binding_conn(&self.conn, job_id, slot)? else {
             return Ok(None);
         };
-        let obj = require_object_conn(&self.conn, binding.object_digest, "binding references missing object")?;
+        let obj = require_object_conn(
+            &self.conn,
+            binding.object_digest,
+            "binding references missing object",
+        )?;
         Ok(Some((binding, obj)))
     }
 
@@ -399,7 +465,10 @@ impl VerificationStore {
     }
 
     /// Returns `(next_slot, latest_receipt_or_tombstone)` for `job_id` in one query.
-    pub(crate) fn tombstone_slot_state(&self, job_id: &str) -> Result<(u32, Option<(u32, SpecDigest)>), StoreError> {
+    pub(crate) fn tombstone_slot_state(
+        &self,
+        job_id: &str,
+    ) -> Result<(u32, Option<(u32, SpecDigest)>), StoreError> {
         let (max_slot, prev_slot, prev_digest): (Option<i64>, Option<i64>, Option<String>) =
             self.conn.query_row(
                 "WITH latest AS (
@@ -415,13 +484,16 @@ impl VerificationStore {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )?;
         let next_slot = match max_slot {
-            Some(s) => u32::try_from(s).ok().and_then(|n| n.checked_add(1))
+            Some(s) => u32::try_from(s)
+                .ok()
+                .and_then(|n| n.checked_add(1))
                 .ok_or_else(|| StoreError::InvalidInput("tombstone slot overflow".into()))?,
             None => 0,
         };
         let previous = match (prev_slot, prev_digest) {
             (Some(s), Some(hex)) => Some((
-                u32::try_from(s).map_err(|_| StoreError::InvalidInput("negative slot in database".into()))?,
+                u32::try_from(s)
+                    .map_err(|_| StoreError::InvalidInput("negative slot in database".into()))?,
                 SpecDigest::parse_hex(&hex)?,
             )),
             _ => None,
@@ -435,15 +507,20 @@ impl VerificationStore {
              WHERE child_digest = ?1 ORDER BY parent_digest ASC, edge_kind ASC",
         )?;
         let rows = stmt.query_map(params![child.to_hex()], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
         })?;
         rows.map(|row| {
             let (child_hex, parent_hex, kind_str) = row?;
             Ok(ObjectEdge {
                 child_digest: SpecDigest::parse_hex(&child_hex)?,
                 parent_digest: SpecDigest::parse_hex(&parent_hex)?,
-                edge_kind: EdgeKind::parse(&kind_str)
-                    .ok_or_else(|| StoreError::InvalidInput("unknown edge_kind in database".into()))?,
+                edge_kind: EdgeKind::parse(&kind_str).ok_or_else(|| {
+                    StoreError::InvalidInput("unknown edge_kind in database".into())
+                })?,
             })
         })
         .collect()
@@ -456,8 +533,12 @@ impl VerificationStore {
         )?;
         let rows = stmt.query_map(params![job_id], |r| {
             Ok((
-                r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?,
-                r.get::<_, i64>(3)?, r.get::<_, String>(4)?, r.get::<_, Option<String>>(5)?,
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, Option<String>>(5)?,
                 r.get::<_, String>(6)?,
             ))
         })?;
@@ -467,13 +548,19 @@ impl VerificationStore {
                 seq,
                 job_id,
                 plan_id,
-                plan_revision: u64::try_from(plan_rev)
-                    .map_err(|_| StoreError::InvalidInput("negative plan revision in database".into()))?,
-                event_kind: EventKind::parse(&kind_str)
-                    .ok_or_else(|| StoreError::InvalidInput("unknown event_kind in database".into()))?,
-                object_digest: digest_hex.as_deref().map(SpecDigest::parse_hex).transpose()?,
-                detail: serde_json::from_str(&detail_json)
-                    .map_err(|_| StoreError::InvalidInput("invalid event detail_json in database".into()))?,
+                plan_revision: u64::try_from(plan_rev).map_err(|_| {
+                    StoreError::InvalidInput("negative plan revision in database".into())
+                })?,
+                event_kind: EventKind::parse(&kind_str).ok_or_else(|| {
+                    StoreError::InvalidInput("unknown event_kind in database".into())
+                })?,
+                object_digest: digest_hex
+                    .as_deref()
+                    .map(SpecDigest::parse_hex)
+                    .transpose()?,
+                detail: serde_json::from_str(&detail_json).map_err(|_| {
+                    StoreError::InvalidInput("invalid event detail_json in database".into())
+                })?,
             })
         })
         .collect()
@@ -481,13 +568,22 @@ impl VerificationStore {
 }
 
 fn now_unix_ms() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).ok().and_then(|d| i64::try_from(d.as_millis()).ok()).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_millis()).ok())
+        .unwrap_or(0)
 }
 
-fn fetch_raw_object(conn: &Connection, digest_hex: &str) -> rusqlite::Result<Option<(String, Vec<u8>)>> {
-    conn.query_row("SELECT kind, body FROM object WHERE digest = ?1", params![digest_hex], |r| {
-        Ok((r.get(0)?, r.get(1)?))
-    })
+fn fetch_raw_object(
+    conn: &Connection,
+    digest_hex: &str,
+) -> rusqlite::Result<Option<(String, Vec<u8>)>> {
+    conn.query_row(
+        "SELECT kind, body FROM object WHERE digest = ?1",
+        params![digest_hex],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
     .optional()
 }
 
@@ -535,26 +631,45 @@ fn insert_event_tx(
     Ok(())
 }
 
-fn get_object_conn(conn: &Connection, digest: SpecDigest) -> Result<Option<StoredObject>, StoreError> {
+fn get_object_conn(
+    conn: &Connection,
+    digest: SpecDigest,
+) -> Result<Option<StoredObject>, StoreError> {
     let corrupt = |reason: String| StoreError::CorruptedObject { digest, reason };
     let Some((kind_str, body)) = fetch_raw_object(conn, &digest.to_hex())? else {
         return Ok(None);
     };
     let kind = ObjectKind::parse(&kind_str)
         .ok_or_else(|| corrupt(format!("unknown object kind '{kind_str}'")))?;
-    let recomputed = domain_separated_digest(&kind_str, &body)
-        .map_err(|err| corrupt(format!("invalid stored kind for digest verification: {err}")))?;
+    let recomputed = domain_separated_digest(&kind_str, &body).map_err(|err| {
+        corrupt(format!(
+            "invalid stored kind for digest verification: {err}"
+        ))
+    })?;
     if recomputed != digest {
-        return Err(corrupt(format!("digest mismatch: stored body hashes to {}", recomputed.to_hex())));
+        return Err(corrupt(format!(
+            "digest mismatch: stored body hashes to {}",
+            recomputed.to_hex()
+        )));
     }
     let payload = serde_json::from_slice(&body)
         .map_err(|err| corrupt(format!("stored body is not valid JSON: {err}")))?;
-    Ok(Some(StoredObject { digest, kind, payload }))
+    Ok(Some(StoredObject {
+        digest,
+        kind,
+        payload,
+    }))
 }
 
-fn require_object_conn(conn: &Connection, digest: SpecDigest, missing_reason: &str) -> Result<StoredObject, StoreError> {
-    get_object_conn(conn, digest)?
-        .ok_or_else(|| StoreError::CorruptedObject { digest, reason: missing_reason.into() })
+fn require_object_conn(
+    conn: &Connection,
+    digest: SpecDigest,
+    missing_reason: &str,
+) -> Result<StoredObject, StoreError> {
+    get_object_conn(conn, digest)?.ok_or_else(|| StoreError::CorruptedObject {
+        digest,
+        reason: missing_reason.into(),
+    })
 }
 
 fn latest_plan_conn(conn: &Connection, plan_id: &str) -> Result<Option<PlanVersion>, StoreError> {
@@ -568,8 +683,9 @@ fn latest_plan_conn(conn: &Connection, plan_id: &str) -> Result<Option<PlanVersi
     row.map(|(rev, digest_hex)| {
         Ok(PlanVersion {
             plan_id: plan_id.to_string(),
-            revision: u64::try_from(rev)
-                .map_err(|_| StoreError::InvalidInput("negative plan revision in database".into()))?,
+            revision: u64::try_from(rev).map_err(|_| {
+                StoreError::InvalidInput("negative plan revision in database".into())
+            })?,
             plan_digest: SpecDigest::parse_hex(&digest_hex)?,
         })
     })
@@ -577,7 +693,13 @@ fn latest_plan_conn(conn: &Connection, plan_id: &str) -> Result<Option<PlanVersi
 }
 
 fn decode_binding_row(row: &Row<'_>) -> rusqlite::Result<(String, i64, String, String, i64)> {
-    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+    ))
 }
 
 fn parse_binding(
@@ -594,7 +716,11 @@ fn parse_binding(
     })
 }
 
-fn resolve_binding_conn(conn: &Connection, job_id: &str, slot: u32) -> Result<Option<SlotBinding>, StoreError> {
+fn resolve_binding_conn(
+    conn: &Connection,
+    job_id: &str,
+    slot: u32,
+) -> Result<Option<SlotBinding>, StoreError> {
     conn.query_row(
         "SELECT job_id, slot, object_digest, plan_id, plan_revision
          FROM binding WHERE job_id = ?1 AND slot = ?2",
@@ -630,21 +756,33 @@ mod tests {
             fs::create_dir_all(&root).unwrap();
             Self(root)
         }
-        fn path(&self) -> &Path { &self.0 }
+        fn path(&self) -> &Path {
+            &self.0
+        }
     }
 
     impl Drop for TempDir {
-        fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
     }
 
     fn open_with_plan(label: &str, plan_id: &str) -> (TempDir, VerificationStore, PlanVersion) {
         let dir = TempDir::new(label);
         let mut store = VerificationStore::open(dir.path().join(VERIFICATION_DB_FILENAME)).unwrap();
-        let plan = store.register_plan(plan_id, None, &json!({"v": 1})).unwrap();
+        let plan = store
+            .register_plan(plan_id, None, &json!({"v": 1}))
+            .unwrap();
         (dir, store, plan)
     }
 
-    fn base_publish(job_id: &str, plan_id: &str, rev: u64, slot: u32, payload: serde_json::Value) -> PublishRequest {
+    fn base_publish(
+        job_id: &str,
+        plan_id: &str,
+        rev: u64,
+        slot: u32,
+        payload: serde_json::Value,
+    ) -> PublishRequest {
         PublishRequest {
             job_id: job_id.into(),
             plan_id: plan_id.into(),
@@ -664,11 +802,24 @@ mod tests {
     #[test]
     fn db_path_lives_under_git_common_dir_with_wal_and_foreign_keys() {
         let dir = TempDir::new("repo-path");
-        assert!(git::run_git(dir.path(), &["init", "-b", "main"]).unwrap().status.success());
+        assert!(git::run_git(dir.path(), &["init", "-b", "main"])
+            .unwrap()
+            .status
+            .success());
         let store = VerificationStore::open_for_repo(dir.path()).unwrap();
-        assert!(dir.path().join(".git/verity-delegations").join(VERIFICATION_DB_FILENAME).is_file());
-        let fk: i64 = store.conn.query_row("PRAGMA foreign_keys;", [], |r| r.get(0)).unwrap();
-        let journal: String = store.conn.query_row("PRAGMA journal_mode;", [], |r| r.get(0)).unwrap();
+        assert!(dir
+            .path()
+            .join(".git/verity-delegations")
+            .join(VERIFICATION_DB_FILENAME)
+            .is_file());
+        let fk: i64 = store
+            .conn
+            .query_row("PRAGMA foreign_keys;", [], |r| r.get(0))
+            .unwrap();
+        let journal: String = store
+            .conn
+            .query_row("PRAGMA journal_mode;", [], |r| r.get(0))
+            .unwrap();
         assert_eq!((fk, journal.to_ascii_lowercase().as_str()), (1, "wal"));
     }
 
@@ -677,9 +828,15 @@ mod tests {
         let (_dir, mut store, plan) = open_with_plan("typed-digests", "plan-1");
         assert_eq!(plan.revision, 1);
 
-        let val_a = store.put_object(ObjectKind::Value, &json!({"b": 2, "a": 1})).unwrap();
-        let val_b = store.put_object(ObjectKind::Value, &json!({"a": 1, "b": 2})).unwrap();
-        let action = store.put_object(ObjectKind::Action, &json!({"a": 1, "b": 2})).unwrap();
+        let val_a = store
+            .put_object(ObjectKind::Value, &json!({"b": 2, "a": 1}))
+            .unwrap();
+        let val_b = store
+            .put_object(ObjectKind::Value, &json!({"a": 1, "b": 2}))
+            .unwrap();
+        let action = store
+            .put_object(ObjectKind::Action, &json!({"a": 1, "b": 2}))
+            .unwrap();
         let deriv = store.put_derivation(&json!({"a": 1, "b": 2})).unwrap();
         assert_eq!(val_a, val_b);
         assert_ne!(val_a, action);
@@ -688,22 +845,41 @@ mod tests {
 
         let mut req = base_publish("job-1", "plan-1", 1, 0, json!({"status": "passed"}));
         req.edges = vec![
-            EdgeSpec { child: EdgeEndpoint::Primary, parent: val_a, kind: EdgeKind::DependsOnValue },
-            EdgeSpec { child: EdgeEndpoint::Primary, parent: deriv.as_spec_digest(), kind: EdgeKind::DerivesFrom },
+            EdgeSpec {
+                child: EdgeEndpoint::Primary,
+                parent: val_a,
+                kind: EdgeKind::DependsOnValue,
+            },
+            EdgeSpec {
+                child: EdgeEndpoint::Primary,
+                parent: deriv.as_spec_digest(),
+                kind: EdgeKind::DerivesFrom,
+            },
         ];
         let receipt = store.publish(&req).unwrap();
         let parents = store.parents_of(receipt.primary_digest).unwrap();
         assert_eq!(parents.len(), 2);
-        assert!(parents.iter().any(|e| e.parent_digest == val_a && e.edge_kind == EdgeKind::DependsOnValue));
+        assert!(parents
+            .iter()
+            .any(|e| e.parent_digest == val_a && e.edge_kind == EdgeKind::DependsOnValue));
 
         let (binding, obj) = store.resolve_slot("job-1", 0).unwrap().unwrap();
-        assert_eq!((binding.object_digest, obj.kind, obj.payload), (receipt.primary_digest, ObjectKind::Receipt, json!({"status": "passed"})));
+        assert_eq!(
+            (binding.object_digest, obj.kind, obj.payload),
+            (
+                receipt.primary_digest,
+                ObjectKind::Receipt,
+                json!({"status": "passed"})
+            )
+        );
     }
 
     #[test]
     fn publish_rejects_conflicts_and_fk_failures_without_partial_writes() {
         let (_dir, mut store, rev1) = open_with_plan("rollback-table", "plan-rb");
-        let rev2 = store.register_plan("plan-rb", Some(1), &json!({"v": 2})).unwrap();
+        let rev2 = store
+            .register_plan("plan-rb", Some(1), &json!({"v": 2}))
+            .unwrap();
         assert_eq!((rev1.revision, rev2.revision), (1, 2));
         assert!(matches!(
             store.register_plan("plan-rb", Some(1), &json!({"v": 3})),
@@ -712,74 +888,168 @@ mod tests {
 
         let existing_req = base_publish("job-occupied", "plan-rb", 2, 0, json!({"result": "a"}));
         let existing = store.publish(&existing_req).unwrap();
-        assert_eq!(store.publish(&existing_req).unwrap().primary_digest, existing.primary_digest);
-        let upstream = store.publish(&base_publish("upstream-job", "plan-rb", 2, 0, json!({"up": 1}))).unwrap();
+        assert_eq!(
+            store.publish(&existing_req).unwrap().primary_digest,
+            existing.primary_digest
+        );
+        let upstream = store
+            .publish(&base_publish(
+                "upstream-job",
+                "plan-rb",
+                2,
+                0,
+                json!({"up": 1}),
+            ))
+            .unwrap();
 
         let wrong = SpecDigest::of_spec("wrong-digest");
         let with_parent = |job: &str, parent_job: &str, c: i32| {
             let mut r = base_publish(job, "plan-rb", 2, 0, json!({"c": c}));
             r.parent_bindings.push(ParentBindingRequirement {
-                job_id: parent_job.into(), slot: 0, expected_digest: wrong,
+                job_id: parent_job.into(),
+                slot: 0,
+                expected_digest: wrong,
             });
             r
         };
         let mut plan_digest_req = base_publish("job-plan-digest", "plan-rb", 2, 0, json!({"c": 2}));
         plan_digest_req.expected_plan_digest = Some(wrong);
         let mut fk_req = base_publish("job-fk", "plan-rb", 2, 0, json!({"c": 4}));
-        fk_req.extra_objects.push((ObjectKind::Evidence, json!({"ev": "fk"})));
-        fk_req.edges.push(EdgeSpec { child: EdgeEndpoint::Primary, parent: wrong, kind: EdgeKind::DerivesFrom });
+        fk_req
+            .extra_objects
+            .push((ObjectKind::Evidence, json!({"ev": "fk"})));
+        fk_req.edges.push(EdgeSpec {
+            child: EdgeEndpoint::Primary,
+            parent: wrong,
+            kind: EdgeKind::DerivesFrom,
+        });
 
         let cases: [(&str, PublishRequest, Option<&str>); 6] = [
-            ("stale_plan_revision", base_publish("job-stale", "plan-rb", 1, 0, json!({"c": 1})), Some("stale plan revision")),
-            ("plan_digest_mismatch", plan_digest_req, Some("plan digest mismatch")),
-            ("conflicting_slot_binding", base_publish("job-occupied", "plan-rb", 2, 0, json!({"c": 3})), Some("conflicting slot binding")),
+            (
+                "stale_plan_revision",
+                base_publish("job-stale", "plan-rb", 1, 0, json!({"c": 1})),
+                Some("stale plan revision"),
+            ),
+            (
+                "plan_digest_mismatch",
+                plan_digest_req,
+                Some("plan digest mismatch"),
+            ),
+            (
+                "conflicting_slot_binding",
+                base_publish("job-occupied", "plan-rb", 2, 0, json!({"c": 3})),
+                Some("conflicting slot binding"),
+            ),
             ("edge_fk_violation", fk_req, None),
-            ("missing_parent_binding", with_parent("job-no-parent", "no-such-job", 5), Some("missing parent binding")),
-            ("parent_binding_mismatch", with_parent("job-bad-parent", "upstream-job", 6), Some("parent binding mismatch")),
+            (
+                "missing_parent_binding",
+                with_parent("job-no-parent", "no-such-job", 5),
+                Some("missing parent binding"),
+            ),
+            (
+                "parent_binding_mismatch",
+                with_parent("job-bad-parent", "upstream-job", 6),
+                Some("parent binding mismatch"),
+            ),
         ];
 
         for (label, req, expect_conflict) in cases {
-            let primary = verity_core::canonical_object_digest(req.primary_kind.as_str(), &req.primary_payload).unwrap();
-            let extras: Vec<_> = req.extra_objects.iter()
+            let primary = verity_core::canonical_object_digest(
+                req.primary_kind.as_str(),
+                &req.primary_payload,
+            )
+            .unwrap();
+            let extras: Vec<_> = req
+                .extra_objects
+                .iter()
                 .map(|(k, p)| verity_core::canonical_object_digest(k.as_str(), p).unwrap())
                 .collect();
             let err = store.publish(&req).unwrap_err();
             match expect_conflict {
-                Some(sub) => assert!(matches!(&err, StoreError::Conflict(m) if m.contains(sub)), "{label}: {err}"),
+                Some(sub) => assert!(
+                    matches!(&err, StoreError::Conflict(m) if m.contains(sub)),
+                    "{label}: {err}"
+                ),
                 None => assert!(matches!(err, StoreError::Sqlite(_)), "{label}: {err}"),
             }
-            assert!(store.get_object(primary).unwrap().is_none(), "{label}: primary leaked");
+            assert!(
+                store.get_object(primary).unwrap().is_none(),
+                "{label}: primary leaked"
+            );
             for d in extras {
-                assert!(store.get_object(d).unwrap().is_none(), "{label}: extra leaked");
+                assert!(
+                    store.get_object(d).unwrap().is_none(),
+                    "{label}: extra leaked"
+                );
             }
             if req.job_id == "job-occupied" {
-                assert_eq!(store.resolve_slot("job-occupied", 0).unwrap().unwrap().0.object_digest, existing.primary_digest);
+                assert_eq!(
+                    store
+                        .resolve_slot("job-occupied", 0)
+                        .unwrap()
+                        .unwrap()
+                        .0
+                        .object_digest,
+                    existing.primary_digest
+                );
             } else {
-                assert!(store.list_bindings(&req.job_id).unwrap().is_empty(), "{label}");
-                assert!(store.events_for_job(&req.job_id).unwrap().is_empty(), "{label}");
+                assert!(
+                    store.list_bindings(&req.job_id).unwrap().is_empty(),
+                    "{label}"
+                );
+                assert!(
+                    store.events_for_job(&req.job_id).unwrap().is_empty(),
+                    "{label}"
+                );
             }
         }
-        assert_eq!(store.resolve_slot("upstream-job", 0).unwrap().unwrap().0.object_digest, upstream.primary_digest);
+        assert_eq!(
+            store
+                .resolve_slot("upstream-job", 0)
+                .unwrap()
+                .unwrap()
+                .0
+                .object_digest,
+            upstream.primary_digest
+        );
     }
 
     #[test]
     fn corrupted_blob_fails_closed_on_read_slot_resolution_and_parent_check() {
         let (_dir, mut store, _) = open_with_plan("corrupt-blob", "plan-c");
-        let parent = store.publish(&base_publish("parent-job", "plan-c", 1, 0, json!({"ok": true}))).unwrap();
-        store.conn.execute(
-            "UPDATE object SET body = ?1 WHERE digest = ?2",
-            params![b"{\"ok\":false}".as_slice(), parent.primary_digest.to_hex()],
-        ).unwrap();
+        let parent = store
+            .publish(&base_publish(
+                "parent-job",
+                "plan-c",
+                1,
+                0,
+                json!({"ok": true}),
+            ))
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "UPDATE object SET body = ?1 WHERE digest = ?2",
+                params![b"{\"ok\":false}".as_slice(), parent.primary_digest.to_hex()],
+            )
+            .unwrap();
 
         fn assert_corrupt<T>(r: Result<T, StoreError>, expected: SpecDigest) {
-            assert!(matches!(r, Err(StoreError::CorruptedObject { digest, .. }) if digest == expected));
+            assert!(
+                matches!(r, Err(StoreError::CorruptedObject { digest, .. }) if digest == expected)
+            );
         }
-        assert_corrupt(store.get_object(parent.primary_digest), parent.primary_digest);
+        assert_corrupt(
+            store.get_object(parent.primary_digest),
+            parent.primary_digest,
+        );
         assert_corrupt(store.resolve_slot("parent-job", 0), parent.primary_digest);
 
         let mut child = base_publish("child-job", "plan-c", 1, 0, json!({"derived": true}));
         child.parent_bindings.push(ParentBindingRequirement {
-            job_id: "parent-job".into(), slot: 0, expected_digest: parent.primary_digest,
+            job_id: "parent-job".into(),
+            slot: 0,
+            expected_digest: parent.primary_digest,
         });
         assert_corrupt(store.publish(&child), parent.primary_digest);
         assert!(store.list_bindings("child-job").unwrap().is_empty());
@@ -799,8 +1069,22 @@ mod tests {
                 thread::spawn(move || {
                     let mut store = VerificationStore::open(&db_path).unwrap();
                     barrier.wait();
-                    let unique = store.publish(&base_publish(&format!("worker-{idx}"), "shared-plan", 1, 0, json!({"worker": idx}))).unwrap();
-                    let race = store.publish(&base_publish("contended-job", "shared-plan", 1, 0, json!({"winner": idx})));
+                    let unique = store
+                        .publish(&base_publish(
+                            &format!("worker-{idx}"),
+                            "shared-plan",
+                            1,
+                            0,
+                            json!({"worker": idx}),
+                        ))
+                        .unwrap();
+                    let race = store.publish(&base_publish(
+                        "contended-job",
+                        "shared-plan",
+                        1,
+                        0,
+                        json!({"winner": idx}),
+                    ));
                     (idx, unique, race)
                 })
             })
@@ -810,16 +1094,30 @@ mod tests {
         let verify_store = VerificationStore::open(&db_path).unwrap();
         for handle in handles {
             let (idx, unique, race) = handle.join().unwrap();
-            let (binding, obj) = verify_store.resolve_slot(&format!("worker-{idx}"), 0).unwrap().unwrap();
-            assert_eq!((binding.object_digest, obj.payload), (unique.primary_digest, json!({"worker": idx})));
+            let (binding, obj) = verify_store
+                .resolve_slot(&format!("worker-{idx}"), 0)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                (binding.object_digest, obj.payload),
+                (unique.primary_digest, json!({"worker": idx}))
+            );
             match race {
                 Ok(_) => winners += 1,
-                Err(StoreError::Conflict(m)) if m.contains("conflicting slot binding") => conflicts += 1,
+                Err(StoreError::Conflict(m)) if m.contains("conflicting slot binding") => {
+                    conflicts += 1
+                }
                 Err(other) => panic!("unexpected concurrent publish error: {other}"),
             }
         }
         assert_eq!((winners, conflicts), (1, workers - 1));
-        assert_eq!(verify_store.events_for_job("contended-job").unwrap().len(), 1);
-        assert!(verify_store.resolve_slot("contended-job", 0).unwrap().is_some());
+        assert_eq!(
+            verify_store.events_for_job("contended-job").unwrap().len(),
+            1
+        );
+        assert!(verify_store
+            .resolve_slot("contended-job", 0)
+            .unwrap()
+            .is_some());
     }
 }

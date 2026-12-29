@@ -46,6 +46,7 @@ impl fmt::Display for GitError {
 impl std::error::Error for GitError {}
 
 thread_local! {
+    #[allow(clippy::missing_const_for_thread_local)]
     static BUDGET: RefCell<Option<(Deadline, Arc<AtomicBool>)>> = const { RefCell::new(None) };
 }
 
@@ -321,7 +322,10 @@ pub fn create_scratch_checkout(
             "* -text -eol -ident -filter -diff -merge -working-tree-encoding\n",
         )
         .map_err(|e| GitError::Io(e.to_string()))?;
-        require_git_ok(dest, &["fetch", "--no-tags", "--", repo_str, commit.as_str()])?;
+        require_git_ok(
+            dest,
+            &["fetch", "--no-tags", "--", repo_str, commit.as_str()],
+        )?;
         require_git_ok(
             dest,
             &[
@@ -386,9 +390,8 @@ pub fn verify_checkout_integrity(checkout: &Path, expected: &CommitOid) -> Resul
             continue;
         }
         let disk_path = checkout.join(rel);
-        let meta = std::fs::symlink_metadata(&disk_path).map_err(|e| {
-            GitError::InvalidOutput(format!("missing checkout entry '{rel}': {e}"))
-        })?;
+        let meta = std::fs::symlink_metadata(&disk_path)
+            .map_err(|e| GitError::InvalidOutput(format!("missing checkout entry '{rel}': {e}")))?;
         if mode == "120000" {
             if !meta.file_type().is_symlink() {
                 return Err(GitError::InvalidOutput(format!(

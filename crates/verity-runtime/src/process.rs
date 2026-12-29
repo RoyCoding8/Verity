@@ -558,7 +558,8 @@ pub fn capture_with_stdout(
             "cwd": cwd,
         }),
     );
-    let stdout_path = stdout_file.map_or_else(|| evidence.with_extension("stdout"), Path::to_path_buf);
+    let stdout_path =
+        stdout_file.map_or_else(|| evidence.with_extension("stdout"), Path::to_path_buf);
     let stderr_path = evidence.with_extension("stderr");
     let stdout = File::create(&stdout_path).map_err(|e| e.to_string())?;
     let stderr = File::create(&stderr_path).map_err(|e| e.to_string())?;
@@ -612,7 +613,11 @@ pub fn capture_with_stdout(
             return Err(formatted);
         }
     };
-    let limited = if stdout_file.is_some() { vec![&stderr_path] } else { vec![&stdout_path, &stderr_path] };
+    let limited = if stdout_file.is_some() {
+        vec![&stderr_path]
+    } else {
+        vec![&stdout_path, &stderr_path]
+    };
     for path in limited {
         if fs::metadata(path).map_err(|e| e.to_string())?.len() > MAX_CAPTURE_BYTES {
             return Err(CAPTURE_LIMIT_ERROR.into());

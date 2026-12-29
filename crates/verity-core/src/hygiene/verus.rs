@@ -78,7 +78,10 @@ mod tests {
         for (src, should_reject) in [
             ("verus! { proof fn f() { assume_(false); } }", true),
             ("verus! { proof fn f() { assume_new(x); } }", true),
-            ("verus! { proof fn f() { assume_specification[foo](bar); } }", true),
+            (
+                "verus! { proof fn f() { assume_specification[foo](bar); } }",
+                true,
+            ),
             ("verus! { proof fn f() { verus_builtin::admit(); } }", true),
             ("verus! { proof fn f() { builtin::assert_(true); } }", true),
             ("use verus_builtin::admit;", true),
