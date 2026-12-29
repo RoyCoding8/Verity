@@ -320,7 +320,10 @@ pub fn validate_lean_axioms(
             if axiom.is_empty() {
                 return Err("malformed Lean axiom report".into());
             }
-            if axiom == "sorryAx" || !allowed.iter().any(|name| name == axiom) {
+            if axiom == "sorryAx"
+                || axiom.contains("._native.")
+                || !allowed.iter().any(|name| name == axiom)
+            {
                 return Err(format!("unauthorized Lean axiom {axiom}"));
             }
         }
@@ -526,22 +529,34 @@ mod tests {
     }
 
     #[test]
-    fn validate_lean_axioms_rejects_sorry_even_if_allowlisted() {
+    fn validate_lean_axioms_rejects_sorry_and_native_even_if_allowlisted() {
         let obligations = [Obligation {
             name: "r".into(),
             statement: "T".into(),
         }];
-        assert!(validate_lean_axioms("'r' [sorryAx]", &obligations, &[]).is_err());
-        assert!(validate_lean_axioms("'r' [sorryAx]", &obligations, &["sorryAx".into()]).is_err());
-        assert!(validate_lean_axioms("'r' [C]", &obligations, &["C".into()]).is_ok());
-        assert!(validate_lean_axioms("'r' [C]", &obligations, &[]).is_err());
-        assert!(
-            validate_lean_axioms("'r' does not depend on any axioms", &obligations, &[]).is_ok()
-        );
-        assert!(validate_lean_axioms("no report", &obligations, &[]).is_err());
-        assert!(validate_lean_axioms("'r' malformed", &obligations, &[]).is_err());
-        assert!(validate_lean_axioms("'r' []", &obligations, &[]).is_ok());
-        assert!(validate_lean_axioms("'r' [ , ]", &obligations, &[]).is_err());
+        for (stdout, allowed, expected_ok) in [
+            ("'r' [sorryAx]", vec![], false),
+            ("'r' [sorryAx]", vec!["sorryAx".into()], false),
+            ("'r' [foo._native.bv_decide.ax_1]", vec![], false),
+            (
+                "'r' [foo._native.bv_decide.ax_1]",
+                vec!["foo._native.bv_decide.ax_1".into()],
+                false,
+            ),
+            ("'r' [C]", vec!["C".into()], true),
+            ("'r' [C]", vec![], false),
+            ("'r' does not depend on any axioms", vec![], true),
+            ("no report", vec![], false),
+            ("'r' malformed", vec![], false),
+            ("'r' []", vec![], true),
+            ("'r' [ , ]", vec![], false),
+        ] {
+            assert_eq!(
+                validate_lean_axioms(stdout, &obligations, &allowed).is_ok(),
+                expected_ok,
+                "stdout={stdout:?}, allowed={allowed:?}"
+            );
+        }
         assert!(validate_lean_axioms("'r' does not depend on any axioms", &[], &[]).is_err());
     }
 

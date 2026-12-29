@@ -22,9 +22,131 @@ use verity_core::hygiene::{
     hygiene_lint_verus, rust_tokens_from_stripped, strip_rust_source,
     validate_lean_elaboration_boundary,
 };
-use verity_core::{CommitOid, RelPath, SpecDigest, VerdictStatus};
+use verity_core::{CommitOid, RelPath, VerdictStatus};
 
 const LEAN_TRUSTED_CHECKER: &str = include_str!("../../resources/verity-trusted-check.lean");
+const LEAN_ALLOW_UNSANDBOXED_ENV: &str = "VERITY_LEAN_ALLOW_UNSANDBOXED_EXPORT";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LeanReplayBackend {
+    ComparatorParanoid,
+    LakeCheckParanoid,
+    LeanCheckerFresh,
+    DegradedExportNoSandbox,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LeanExitClass {
+    Passed,
+    ProofFailure,
+    InfraBlocked,
+}
+
+pub(super) fn classify_lean_replay_exit(code: Option<i32>) -> LeanExitClass {
+    match code {
+        Some(0) => LeanExitClass::Passed,
+        Some(1) => LeanExitClass::ProofFailure,
+        _ => LeanExitClass::InfraBlocked,
+    }
+}
+
+pub(super) fn select_lean_replay_backend(
+    is_linux: bool,
+    has_comparator: bool,
+    has_lake_check: bool,
+    has_leanchecker: bool,
+    allow_unsandboxed_export: bool,
+) -> Result<LeanReplayBackend, String> {
+    if is_linux {
+        if has_comparator {
+            Ok(LeanReplayBackend::ComparatorParanoid)
+        } else if has_lake_check {
+            Ok(LeanReplayBackend::LakeCheckParanoid)
+        } else if has_leanchecker {
+            Ok(LeanReplayBackend::LeanCheckerFresh)
+        } else {
+            Err("unavailable: no external Lean replay checker (lake comparator, lake check, or leanchecker) available".into())
+        }
+    } else if allow_unsandboxed_export {
+        Ok(LeanReplayBackend::DegradedExportNoSandbox)
+    } else {
+        Err(format!(
+            "unavailable: Lean replay requires Linux sandboxing (bwrap); set {LEAN_ALLOW_UNSANDBOXED_ENV}=1 to opt into degraded export replay"
+        ))
+    }
+}
+
+pub(super) fn lean_replay_command(
+    backend: LeanReplayBackend,
+    project: &Path,
+    challenge_config: &Path,
+    export_path: &Path,
+    modules: &[String],
+) -> Command {
+    match backend {
+        LeanReplayBackend::ComparatorParanoid => {
+            let mut cmd = command("lake", project);
+            cmd.args(["comparator", "--config"])
+                .arg(challenge_config)
+                .arg("--paranoid");
+            cmd
+        }
+        LeanReplayBackend::LakeCheckParanoid => {
+            let mut cmd = command("lake", project);
+            cmd.args(["check", "--paranoid"]);
+            cmd
+        }
+        LeanReplayBackend::LeanCheckerFresh => {
+            let mut cmd = command("leanchecker", project);
+            cmd.arg("--fresh").args(modules);
+            cmd
+        }
+        LeanReplayBackend::DegradedExportNoSandbox => {
+            let mut cmd = command("lake", project);
+            cmd.args(["check", "--from-export"])
+                .arg(export_path)
+                .arg("--inadvisably-no-sandbox");
+            cmd
+        }
+    }
+}
+
+fn lake_subcommand_available(
+    context: &CheckContext<'_>,
+    deadline: &Deadline,
+    project_native: &Path,
+    env: &BTreeMap<String, String>,
+    subcommand: &str,
+    log_stem: &str,
+) -> bool {
+    run(
+        context,
+        deadline,
+        command("lake", project_native)
+            .envs(env)
+            .args([subcommand, "--help"]),
+        log_stem,
+    )
+    .is_ok_and(|out| out.status.success())
+}
+
+fn leanchecker_available(
+    context: &CheckContext<'_>,
+    deadline: &Deadline,
+    project_native: &Path,
+    env: &BTreeMap<String, String>,
+    log_stem: &str,
+) -> bool {
+    run(
+        context,
+        deadline,
+        command("leanchecker", project_native)
+            .envs(env)
+            .arg("--help"),
+        log_stem,
+    )
+    .is_ok_and(|out| out.status.success())
+}
 
 pub(super) fn tlc_model_command(
     project: &Path,
@@ -461,11 +583,15 @@ pub(crate) fn run_formal_with_phase(
                     .filter_map(|line| line.split_once('='))
                     .map(|(key, value)| (key.to_string(), value.to_string()))
                     .collect();
+                let checker_dir = context.evidence.join(format!("{stem}-lean-checker"));
                 let modules = context.evidence.join(format!("{stem}-lean-modules"));
+                fs::create_dir(&checker_dir).map_err(|e| e.to_string())?;
                 fs::create_dir(&modules).map_err(|e| e.to_string())?;
+                let checker_dir =
+                    external_native_path(&checker_dir.canonicalize().map_err(|e| e.to_string())?);
                 let modules =
                     external_native_path(&modules.canonicalize().map_err(|e| e.to_string())?);
-                let mut search_path = vec![modules.clone()];
+                let mut search_path = vec![checker_dir.clone(), modules.clone()];
                 search_path.extend(std::env::split_paths(&std::ffi::OsString::from(
                     environment
                         .get("LEAN_PATH")
@@ -478,50 +604,36 @@ pub(crate) fn run_formal_with_phase(
                         .to_string_lossy()
                         .into_owned(),
                 );
-                let trusted = modules.join("VerityTrustedCheck.lean");
+                let trusted = checker_dir.join("VerityTrustedCheck.lean");
                 let trusted_olean = trusted.with_extension("olean");
-                let cache_key =
-                    SpecDigest::of_spec(&format!("{lean_version}\n{LEAN_TRUSTED_CHECKER}"))
-                        .to_hex();
-                let cache_dir = external_native_path(
-                    &std::env::temp_dir()
-                        .join("verity-lean-cache")
-                        .join(&cache_key),
-                );
-                let cached_olean = cache_dir.join("VerityTrustedCheck.olean");
-                let used_cache =
-                    cached_olean.is_file() && fs::copy(&cached_olean, &trusted_olean).is_ok();
-                if !used_cache {
-                    on_phase("helper_compile");
-                    fs::write(&trusted, LEAN_TRUSTED_CHECKER).map_err(|e| e.to_string())?;
-                    let compiled = run(
-                        context,
-                        &deadline,
-                        command("lean", &project_native)
-                            .envs(&environment)
-                            .arg("--root")
-                            .arg(&modules)
-                            .arg("-o")
-                            .arg(&trusted_olean)
-                            .arg(&trusted),
-                        &format!("{stem}-trusted"),
-                    )?;
-                    if !compiled.status.success() {
-                        result.counterexamples.push(infra_blocked(&check.id, "lean", "trusted_checker_compile_failed", check.scope, capture_evidence_digest(&compiled)));
-                        return Err(format!(
-                            "Lean trusted checker did not compile ({}; see evidence logs for {stem}-trusted)",
-                            compiled.status
-                        ));
-                    }
-                    if fs::create_dir_all(&cache_dir).is_ok() {
-                        let tmp = cache_dir
-                            .join(format!("VerityTrustedCheck.{}.tmp", std::process::id()));
-                        if fs::copy(&trusted_olean, &tmp).is_ok() {
-                            let _ = fs::rename(&tmp, &cached_olean);
-                        }
-                    }
+                on_phase("helper_compile");
+                fs::write(&trusted, LEAN_TRUSTED_CHECKER).map_err(|e| e.to_string())?;
+                let compiled = run(
+                    context,
+                    &deadline,
+                    command("lean", &project_native)
+                        .envs(&environment)
+                        .arg("--root")
+                        .arg(&checker_dir)
+                        .arg("-o")
+                        .arg(&trusted_olean)
+                        .arg(&trusted),
+                    &format!("{stem}-trusted"),
+                )?;
+                if !compiled.status.success() {
+                    result.counterexamples.push(infra_blocked(
+                        &check.id,
+                        "lean",
+                        "trusted_checker_compile_failed",
+                        check.scope,
+                        capture_evidence_digest(&compiled),
+                    ));
+                    return Err(format!(
+                        "Lean trusted checker did not compile ({}; see evidence logs for {stem}-trusted)",
+                        compiled.status
+                    ));
                 }
-                let preflight = modules.join("VeritySourcePreflight.lean");
+                let preflight = checker_dir.join("VeritySourcePreflight.lean");
                 let mut source = "import VerityTrustedCheck\n".to_string();
                 for path in lean_sources {
                     let native = external_native_path(&path);
@@ -618,7 +730,7 @@ pub(crate) fn run_formal_with_phase(
                 }
                 on_phase("proof_check");
                 let trusted =
-                    external_native_path(&context.evidence.join(format!("{stem}-check.lean")));
+                    external_native_path(&checker_dir.join(format!("{stem}-check.lean")));
                 fs::write(&trusted, source).map_err(|e| e.to_string())?;
                 let output = run(
                     context,
@@ -649,6 +761,130 @@ pub(crate) fn run_formal_with_phase(
                         result.counterexamples.push(proof_obligation(check, &obligation.name, compact_line(&err, 200), evidence_digest.clone()));
                     }
                     return Err(err);
+                }
+                on_phase("replay");
+                let allow_unsandboxed_export = matches!(
+                    std::env::var(LEAN_ALLOW_UNSANDBOXED_ENV).as_deref(),
+                    Ok("1") | Ok("true")
+                );
+                let is_linux = cfg!(target_os = "linux");
+                let has_comparator = is_linux
+                    && lake_subcommand_available(
+                        context,
+                        &deadline,
+                        &project_native,
+                        &environment,
+                        "comparator",
+                        &format!("{stem}-probe-comparator"),
+                    );
+                let has_lake_check = is_linux
+                    && !has_comparator
+                    && lake_subcommand_available(
+                        context,
+                        &deadline,
+                        &project_native,
+                        &environment,
+                        "check",
+                        &format!("{stem}-probe-lake-check"),
+                    );
+                let has_leanchecker = is_linux
+                    && !has_comparator
+                    && !has_lake_check
+                    && leanchecker_available(
+                        context,
+                        &deadline,
+                        &project_native,
+                        &environment,
+                        &format!("{stem}-probe-leanchecker"),
+                    );
+                let backend = select_lean_replay_backend(
+                    is_linux,
+                    has_comparator,
+                    has_lake_check,
+                    has_leanchecker,
+                    allow_unsandboxed_export,
+                )?;
+                let challenge_config = checker_dir.join(format!("{stem}-challenge.json"));
+                let export_path = checker_dir.join(format!("{stem}-export.out"));
+                let challenge_payload = serde_json::json!({
+                    "modules": imported_modules,
+                    "obligations": check.obligations.iter().map(|o| &o.name).collect::<Vec<_>>(),
+                    "allowed_axioms": check.allowed_axioms,
+                });
+                fs::write(
+                    &challenge_config,
+                    serde_json::to_vec_pretty(&challenge_payload).map_err(|e| e.to_string())?,
+                )
+                .map_err(|e| e.to_string())?;
+                if backend == LeanReplayBackend::DegradedExportNoSandbox {
+                    let exported = run(
+                        context,
+                        &deadline,
+                        command("lake", &project_native)
+                            .envs(&environment)
+                            .args(["env", "leanexport", "--out"])
+                            .arg(&export_path)
+                            .args(&imported_modules),
+                        &format!("{stem}-leanexport"),
+                    )?;
+                    if !exported.status.success() {
+                        result.counterexamples.push(infra_blocked(
+                            &check.id,
+                            "lean",
+                            "leanexport_failed",
+                            check.scope,
+                            capture_evidence_digest(&exported),
+                        ));
+                        return Err(format!(
+                            "Lean export for degraded replay failed ({}; see evidence logs for {stem}-leanexport)",
+                            exported.status
+                        ));
+                    }
+                    result.assumptions.push(
+                        "degraded_mode: Lean replay used --inadvisably-no-sandbox without OS sandboxing (bwrap)"
+                            .into(),
+                    );
+                }
+                let mut replay_cmd = lean_replay_command(
+                    backend,
+                    &project_native,
+                    &challenge_config,
+                    &export_path,
+                    &imported_modules,
+                );
+                replay_cmd.envs(&environment);
+                let replayed = run(context, &deadline, &mut replay_cmd, &format!("{stem}-replay"))?;
+                match classify_lean_replay_exit(replayed.status.code()) {
+                    LeanExitClass::Passed => {}
+                    LeanExitClass::ProofFailure => {
+                        result.failed = check.obligations.len().max(1);
+                        let evidence_digest = capture_evidence_digest(&replayed);
+                        for obligation in &check.obligations {
+                            result.counterexamples.push(proof_obligation(
+                                check,
+                                &obligation.name,
+                                compact_line(&obligation.statement, 200),
+                                evidence_digest.clone(),
+                            ));
+                        }
+                        return Err(format!(
+                            "Lean external replay failed proof obligation ({}; see evidence logs for {stem}-replay)",
+                            replayed.status
+                        ));
+                    }
+                    LeanExitClass::InfraBlocked => {
+                        result.counterexamples.push(infra_blocked(
+                            &check.id,
+                            "lean",
+                            "replay_infra_blocked",
+                            check.scope,
+                            capture_evidence_digest(&replayed),
+                        ));
+                        return Err(format!(
+                            "Lean external replay infrastructure blocked ({}; see evidence logs for {stem}-replay)",
+                            replayed.status
+                        ));
+                    }
                 }
             }
             FormalAdapter::Verus => {
@@ -982,4 +1218,65 @@ pub(super) fn validate_tlc_capture(output: &Capture) -> Result<(), String> {
         let error_class = tlc_error_summary(output);
         format!("{reason} ({}; {error_class}; see saved TLC evidence logs)", output.status)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lean_replay_backend_selection_and_exit_classification() {
+        for (is_linux, comp, check, checker, allow_unsandboxed, expected) in [
+            (true, true, true, true, false, Ok(LeanReplayBackend::ComparatorParanoid)),
+            (true, false, true, true, false, Ok(LeanReplayBackend::LakeCheckParanoid)),
+            (true, false, false, true, false, Ok(LeanReplayBackend::LeanCheckerFresh)),
+            (true, false, false, false, false, Err("unavailable:")),
+            (false, true, true, true, false, Err("unavailable:")),
+            (false, false, false, false, true, Ok(LeanReplayBackend::DegradedExportNoSandbox)),
+        ] {
+            let actual = select_lean_replay_backend(is_linux, comp, check, checker, allow_unsandboxed);
+            match expected {
+                Ok(backend) => assert_eq!(actual, Ok(backend)),
+                Err(prefix) => assert!(
+                    actual.as_ref().is_err_and(|e| e.starts_with(prefix)),
+                    "expected prefix {prefix}, got {actual:?}"
+                ),
+            }
+        }
+
+        for (code, expected) in [
+            (Some(0), LeanExitClass::Passed),
+            (Some(1), LeanExitClass::ProofFailure),
+            (Some(2), LeanExitClass::InfraBlocked),
+            (None, LeanExitClass::InfraBlocked),
+        ] {
+            assert_eq!(classify_lean_replay_exit(code), expected, "code={code:?}");
+        }
+
+        let modules = vec!["Spec".to_string()];
+        let challenge = Path::new("challenge.json");
+        let export = Path::new("export.out");
+        let cmd_comp = lean_replay_command(
+            LeanReplayBackend::ComparatorParanoid,
+            Path::new("."),
+            challenge,
+            export,
+            &modules,
+        );
+        let args_comp: Vec<_> = cmd_comp.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(args_comp, vec!["comparator", "--config", "challenge.json", "--paranoid"]);
+
+        let cmd_degraded = lean_replay_command(
+            LeanReplayBackend::DegradedExportNoSandbox,
+            Path::new("."),
+            challenge,
+            export,
+            &modules,
+        );
+        let args_degraded: Vec<_> = cmd_degraded.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(
+            args_degraded,
+            vec!["check", "--from-export", "export.out", "--inadvisably-no-sandbox"]
+        );
+    }
 }

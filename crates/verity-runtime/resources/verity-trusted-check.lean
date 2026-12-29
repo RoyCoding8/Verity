@@ -39,7 +39,8 @@ def check (name : Name) (statement : Syntax) (allowed : List String) : TermElabM
     throwError "Lean statement check failed: type mismatch"
   let axioms <- collectAxioms name
   for dependency in axioms do
-    if dependency.toString == "sorryAx" || !allowed.contains dependency.toString then
+    let dep := dependency.toString
+    if dep == "sorryAx" || (dep.splitOn "._native.").length > 1 || !allowed.contains dep then
       throwError "unauthorized Lean axiom"
   logInfo m!"'{name}' depends on axioms: {axioms.qsort Name.lt |>.map MessageData.ofConstName |>.toList}"
 end VerityTrustedCheck

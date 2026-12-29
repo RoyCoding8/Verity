@@ -139,6 +139,9 @@ pub fn validate_lean_elaboration_boundary(source: &str) -> Result<(), String> {
             "declare_syntax_cat",
             "elab",
             "elab_rules",
+            "by_elab",
+            "term_elab",
+            "skipKernelTC",
             "notation",
             "infix",
             "infixl",
@@ -170,4 +173,26 @@ pub fn validate_lean_elaboration_boundary(source: &str) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn elaboration_boundary_rejects_escape_tokens_and_allows_plain_proof() {
+        for (source, should_pass) in [
+            ("theorem ok : True := by trivial\n", true),
+            ("theorem t : True := by_elab return .const ``True.intro []\n", false),
+            ("elab_rules : tactic | `(tactic| foo) => throwError \"x\"\n", false),
+            ("term_elab foo : Nat => return .lit (.natVal 0)\n", false),
+            ("open Lean in set_option debug.skipKernelTC true\n", false),
+        ] {
+            assert_eq!(
+                validate_lean_elaboration_boundary(source).is_ok(),
+                should_pass,
+                "source: {source:?}"
+            );
+        }
+    }
 }
