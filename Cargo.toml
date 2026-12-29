@@ -7,3 +7,6 @@ members = [
 ]
 exclude = ["desktop/src-tauri"]
 resolver = "2"
+
+[profile.dev.package.verity-core]
+opt-level = 2

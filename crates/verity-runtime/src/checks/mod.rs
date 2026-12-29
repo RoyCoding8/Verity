@@ -1,6 +1,7 @@
 mod baseline;
 mod formal;
 mod test_runners;
+pub mod tripwire;
 
 use crate::process::{capture, clean_environment, Capture, Deadline};
 use std::fs;
@@ -24,6 +25,7 @@ pub(crate) use formal::{
     run_formal_with_phase, validate_base_formal_artifacts, validate_formal_artifacts,
 };
 pub use test_runners::run_test;
+pub use tripwire::{ResolvedTool, ToolchainSnapshot};
 
 pub struct CheckContext<'a> {
     pub repo: &'a Path,

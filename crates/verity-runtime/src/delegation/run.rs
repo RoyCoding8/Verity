@@ -810,6 +810,11 @@ fn execute(
     let mut seen_failed_trees: BTreeSet<String> = BTreeSet::new();
     let mut confirmed_witnesses: BTreeSet<String> = BTreeSet::new();
     let mut repair_feedback: Option<serde_json::Value> = None;
+    let toolchain_tripwire = if matches!(request.mode, DelegationMode::Tested { .. } | DelegationMode::Formal { .. }) {
+        Some(checks::ToolchainSnapshot::capture(&[])?)
+    } else {
+        None
+    };
     let mut current_ref_commit = base_commit.clone();
     let mut total_tool_calls: usize = 0;
 
@@ -1014,6 +1019,9 @@ fn execute(
             return Err(result.reason.clone());
         }
 
+        if let Some(ref snapshot) = toolchain_tripwire {
+            snapshot.verify_unchanged().map_err(|e| format!("toolchain tripwire triggered: {e}"))?;
+        }
         result.phase = Some("checking".into());
         let _ = write_result(directory, result);
         let evidence_dir = if attempt_index == 1 {
