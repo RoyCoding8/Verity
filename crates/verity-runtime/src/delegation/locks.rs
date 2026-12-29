@@ -136,6 +136,7 @@ fn legacy_controller_alive(pid: u32) -> Result<bool, String> {
 pub(super) const OUTCOME_CLAIM_FILE: &str = "outcome-claim";
 pub(super) const CANCEL_REQUESTED_FILE: &str = "cancel-requested";
 pub(super) const CANCEL_PENDING_FILE: &str = "cancel-pending";
+const CANCEL_PROMOTING_FILE: &str = "cancel-promoting";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum OutcomeClaim {
@@ -172,31 +173,32 @@ pub(super) fn read_outcome_claim(directory: &Path) -> Result<Option<OutcomeClaim
         .ok_or_else(|| format!("invalid outcome-claim marker: {:?}", raw.trim()))
 }
 
+pub(super) fn publish_new_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+    let temp = path.with_extension(format!("{}.{seq}.tmp", std::process::id()));
+    let published = (|| -> std::io::Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::hard_link(&temp, path)
+    })();
+    let _ = fs::remove_file(&temp);
+    published
+}
+
 pub(super) fn claim_outcome(directory: &Path, claim: OutcomeClaim) -> Result<OutcomeClaim, String> {
     let path = directory.join(OUTCOME_CLAIM_FILE);
-    match OpenOptions::new().write(true).create_new(true).open(&path) {
-        Ok(mut file) => {
-            file.write_all(claim.as_marker())
-                .and_then(|_| file.sync_all())
-                .map_err(io)?;
-            Ok(claim)
-        }
+    match publish_new_file(&path, claim.as_marker()) {
+        Ok(()) => Ok(claim),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            // Brief retry if another thread just created the file before writing its bytes.
-            for attempt in 0..20 {
-                match fs::read_to_string(&path) {
-                    Ok(raw) if raw.trim().is_empty() && attempt < 19 => {
-                        std::thread::sleep(Duration::from_millis(5));
-                    }
-                    Ok(raw) => {
-                        return OutcomeClaim::parse(&raw).ok_or_else(|| {
-                            format!("invalid outcome-claim marker: {:?}", raw.trim())
-                        });
-                    }
-                    Err(read_err) => return Err(io(read_err)),
-                }
-            }
-            Err("outcome-claim marker remained empty".into())
+            let raw = fs::read_to_string(&path).map_err(io)?;
+            OutcomeClaim::parse(&raw)
+                .ok_or_else(|| format!("invalid outcome-claim marker: {:?}", raw.trim()))
         }
         Err(error) => Err(io(error)),
     }
@@ -238,6 +240,7 @@ impl CancellationMonitor {
         let dir = directory.to_path_buf();
         let marker = dir.join(CANCEL_REQUESTED_FILE);
         let pending = dir.join(CANCEL_PENDING_FILE);
+        let promoting = dir.join(CANCEL_PROMOTING_FILE);
         let thread = std::thread::spawn(move || {
             let mut pending_seen: Option<(String, Instant)> = None;
             while !stopped.load(Ordering::Relaxed) {
@@ -256,18 +259,21 @@ impl CancellationMonitor {
                                     now
                                 }
                             };
-                            if seen_at.elapsed() >= Duration::from_millis(grace_ms) {
-                                match claim_outcome(&dir, OutcomeClaim::Cancel) {
+                            if seen_at.elapsed() >= Duration::from_millis(grace_ms)
+                                && fs::rename(&pending, &promoting).is_ok()
+                            {
+                                let claim = claim_outcome(&dir, OutcomeClaim::Cancel);
+                                if claim.is_err() {
+                                    let _ = fs::hard_link(&promoting, &pending);
+                                }
+                                let _ = fs::remove_file(&promoting);
+                                match claim {
                                     Ok(OutcomeClaim::Cancel) => {
                                         let _ = write_cancel_requested(&dir);
-                                        let _ = fs::remove_file(&pending);
                                         cancelled.store(true, Ordering::Relaxed);
                                         return;
                                     }
-                                    Ok(OutcomeClaim::Finish) => {
-                                        let _ = fs::remove_file(&pending);
-                                        pending_seen = None;
-                                    }
+                                    Ok(OutcomeClaim::Finish) => pending_seen = None,
                                     Err(_) => {}
                                 }
                             }

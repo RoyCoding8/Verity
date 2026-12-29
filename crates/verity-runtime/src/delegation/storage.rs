@@ -1,6 +1,6 @@
 use super::locks::{
-    claim_outcome, controller_active, read_outcome_claim, with_cleanup_git, write_cancel_requested,
-    ActiveTask, OutcomeClaim, CANCEL_PENDING_FILE,
+    claim_outcome, controller_active, publish_new_file, read_outcome_claim, with_cleanup_git,
+    write_cancel_requested, ActiveTask, OutcomeClaim, CANCEL_PENDING_FILE,
 };
 use super::verification_store::{
     EdgeEndpoint, EdgeKind, EdgeSpec, EventKind, ObjectKind, ParentBindingRequirement,
@@ -322,51 +322,35 @@ pub fn cancel_with_grace(repo: &Path, task_id: &str, grace_ms: u64) -> Result<()
         };
     }
     let pending = directory.join(CANCEL_PENDING_FILE);
-    if pending.exists() {
-        return Err("cancel is already pending".into());
-    }
     let nonce = next_cancel_nonce();
     let payload = serde_json::json!({
         "nonce": nonce,
         "grace_ms": grace_ms,
     })
     .to_string();
-    let temp = directory.join(format!("{CANCEL_PENDING_FILE}.tmp-{nonce}"));
-    let result = (|| -> Result<(), String> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp)
-            .map_err(io)?;
-        file.write_all(payload.as_bytes())
-            .and_then(|_| file.sync_all())
-            .map_err(io)?;
-        drop(file);
-        if pending.exists() {
-            return Err("cancel is already pending".into());
+    match publish_new_file(&pending, payload.as_bytes()) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            Err("cancel is already pending".into())
         }
-        fs::rename(&temp, &pending).map_err(io)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temp);
+        Err(error) => Err(io(error)),
     }
-    result
 }
 
 pub fn clear_pending_cancel(repo: &Path, task_id: &str) -> Result<PendingCancelStatus, String> {
     let repo = repository(repo)?;
     let directory = task_directory(&repo, task_id)?;
-    match fs::remove_file(directory.join(CANCEL_PENDING_FILE)) {
-        Ok(()) => Ok(PendingCancelStatus::Undone),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            match read_outcome_claim(&directory)? {
-                Some(OutcomeClaim::Cancel) => Ok(PendingCancelStatus::AlreadyCancelled),
-                Some(OutcomeClaim::Finish) => Ok(PendingCancelStatus::AlreadyFinished),
-                None => Ok(PendingCancelStatus::NotPending),
-            }
-        }
-        Err(error) => Err(io(error)),
-    }
+    let removed = match fs::remove_file(directory.join(CANCEL_PENDING_FILE)) {
+        Ok(()) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => return Err(io(error)),
+    };
+    Ok(match read_outcome_claim(&directory)? {
+        Some(OutcomeClaim::Cancel) => PendingCancelStatus::AlreadyCancelled,
+        Some(OutcomeClaim::Finish) => PendingCancelStatus::AlreadyFinished,
+        None if removed => PendingCancelStatus::Undone,
+        None => PendingCancelStatus::NotPending,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
