@@ -11,7 +11,7 @@ use std::process::Command;
 use std::time::Instant;
 use verity_core::check_policy::{
     tlc_distinct_states, tlc_help_version, validate_lean_axioms, validate_tlc,
-    validate_tlc_obligations, validate_verus_typed, VerusValidationError,
+    validate_tlc_module_cone, validate_tlc_obligations, validate_verus_typed, VerusValidationError,
 };
 use verity_core::delegation::{
     CheckResult, CheckingOutcome, ClaimScope, CounterexampleV1, FormalAdapter, FormalCheck,
@@ -19,7 +19,7 @@ use verity_core::delegation::{
 };
 use verity_core::hygiene::{
     extract_rust_include_paths, hygiene_lint_lean, hygiene_lint_rust, hygiene_lint_tlc,
-    hygiene_lint_verus, rust_tokens_from_stripped, strip_rust_source,
+    hygiene_lint_verus, hygiene_lint_worker_cfg, rust_tokens_from_stripped, strip_rust_source,
     validate_lean_elaboration_boundary,
 };
 use verity_core::{CommitOid, RelPath, VerdictStatus};
@@ -162,6 +162,166 @@ pub(super) fn tlc_model_command(
         .arg(external_native_path(config))
         .arg(external_native_path(model));
     command
+}
+
+pub(super) fn verus_command(
+    program: &str,
+    project: &Path,
+    target_path: &Path,
+    dep_info_path: &Path,
+) -> Command {
+    let mut cmd = command(program, project);
+    cmd.arg(target_path)
+        .arg("--verify-root")
+        .arg(format!("--emit=dep-info={}", dep_info_path.display()));
+    cmd
+}
+
+pub(super) fn kani_require_cover_vacuity(probes_satisfied: usize) -> Result<(), String> {
+    if probes_satisfied == 0 {
+        return Err("vacuous harness: 0 SATISFIED kani::cover! properties".into());
+    }
+    Ok(())
+}
+
+pub(super) fn parse_dep_info_paths(content: &str) -> Vec<String> {
+    // Join backslash line continuations (`\` immediately before `\n` or `\r\n`).
+    let mut joined = String::with_capacity(content.len());
+    let normalized = content.replace("\r\n", "\n");
+    let lines: Vec<&str> = normalized.split('\n').collect();
+    for (idx, line) in lines.iter().enumerate() {
+        if let Some(prefix) = line.strip_suffix('\\') {
+            // Only treat an odd number of trailing backslashes as a continuation.
+            let backslashes = line.bytes().rev().take_while(|&b| b == b'\\').count();
+            if backslashes % 2 == 1 {
+                joined.push_str(prefix);
+                joined.push(' ');
+                continue;
+            }
+        }
+        joined.push_str(line);
+        if idx + 1 < lines.len() {
+            joined.push('\n');
+        }
+    }
+
+    let mut seen = BTreeSet::new();
+    let mut result = Vec::new();
+    for line in joined.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        // Find the first unescaped ':' that separates target from prerequisites.
+        let bytes = trimmed.as_bytes();
+        let mut sep = None;
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b':' {
+                let next_is_sep = bytes.get(i + 1).is_some_and(|&b| b == b'\\' || b == b'/');
+                if !next_is_sep {
+                    sep = Some(i);
+                    break;
+                }
+            }
+            i += 1;
+        }
+        let Some(colon_idx) = sep else {
+            continue;
+        };
+        let rhs = &trimmed[colon_idx + 1..];
+        let mut token = String::new();
+        let mut chars = rhs.chars().peekable();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '\\' => {
+                    if let Some(escaped) = chars.next() {
+                        token.push(escaped);
+                    }
+                }
+                c if c.is_ascii_whitespace() => {
+                    if !token.is_empty() {
+                        if seen.insert(token.clone()) {
+                            result.push(token.clone());
+                        }
+                        token.clear();
+                    }
+                }
+                c => token.push(c),
+            }
+        }
+        if !token.is_empty() && seen.insert(token.clone()) {
+            result.push(token);
+        }
+    }
+    result
+}
+
+fn dep_info_exempt_roots(project: &Path) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Ok(output) = command("rustc", project)
+        .args(["--print", "sysroot"])
+        .output()
+    {
+        if output.status.success() {
+            let sysroot = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+            if !sysroot.is_empty() {
+                if let Ok(canonical) = Path::new(&sysroot).canonicalize() {
+                    roots.push(canonical);
+                }
+            }
+        }
+    }
+    let cargo_home = std::env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cargo")));
+    if let Some(home) = cargo_home {
+        let registry = home.join("registry");
+        if let Ok(canonical) = registry.canonicalize() {
+            roots.push(canonical);
+        }
+    }
+    roots
+}
+
+pub(super) fn classify_and_verify_dep_info(
+    dep_info: &str,
+    dep_base_dir: &Path,
+    checkout_root: &Path,
+    exempt_roots: &[PathBuf],
+) -> Result<Vec<(String, PathBuf)>, String> {
+    let mut inside_paths = Vec::new();
+    for raw in parse_dep_info_paths(dep_info) {
+        let raw_path = Path::new(&raw);
+        let resolved = if raw_path.is_absolute() {
+            raw_path.to_path_buf()
+        } else {
+            dep_base_dir.join(raw_path)
+        };
+        let canonical = resolved.canonicalize().map_err(|e| {
+            format!("dep-info path '{raw}' could not be canonicalized: {e}")
+        })?;
+        if canonical.starts_with(checkout_root) {
+            let rel = canonical
+                .strip_prefix(checkout_root)
+                .unwrap_or(&canonical)
+                .to_string_lossy()
+                .replace('\\', "/");
+            inside_paths.push((rel, canonical));
+        } else if exempt_roots.iter().any(|root| canonical.starts_with(root)) {
+            continue;
+        } else {
+            return Err(format!(
+                "dep-info dependency escapes checker checkout: {}",
+                canonical.display()
+            ));
+        }
+    }
+    Ok(inside_paths)
 }
 
 fn is_precompiled_lean_artifact(path: &Path) -> bool {
@@ -436,12 +596,25 @@ pub(crate) fn run_formal_with_phase(
                 ));
             }
         }
+        let pinned_artifacts: BTreeSet<String> = check
+            .artifacts
+            .iter()
+            .map(|a| a.path.replace('\\', "/"))
+            .collect();
         let mut scanned_rust = BTreeSet::new();
         while let Some((rel_path, source_path)) = pending_rust.pop() {
             if !scanned_rust.insert(source_path.clone()) {
                 continue;
             }
             let source = fs::read_to_string(&source_path).map_err(|e| e.to_string())?;
+            if !pinned_artifacts.contains(&rel_path) {
+                if let Some(violation) = hygiene_lint_worker_cfg(&rel_path, &source).violations.first() {
+                    return Err(format!(
+                        "formal hygiene {}:{} {}",
+                        rel_path, violation.line, violation.detail
+                    ));
+                }
+            }
             if check.adapter == FormalAdapter::Kani {
                 if let Some(violation) = hygiene_lint_rust(&rel_path, &source).violations.first() {
                     return Err(format!(
@@ -548,6 +721,22 @@ pub(crate) fn run_formal_with_phase(
                         return Err(format!(
                             "Kani {}: {} (see evidence logs for {stem}-kani)",
                             obligation.name, summary
+                        ));
+                    }
+                    if let Err(vacuity_err) = kani_require_cover_vacuity(verdict.probes_satisfied) {
+                        result.failed += 1;
+                        let proof_files = evidence_files(context.evidence, &format!("{stem}-kani"));
+                        let evidence_digest = files_evidence_digest(&proof_files, &vacuity_err);
+                        result.counterexamples.push(infra_blocked(
+                            &check.id,
+                            "kani",
+                            "kani_vacuous_cover",
+                            check.scope,
+                            evidence_digest,
+                        ));
+                        return Err(format!(
+                            "Kani {}: {vacuity_err} (see evidence logs for {stem}-kani)",
+                            obligation.name
                         ));
                     }
                 }
@@ -900,41 +1089,83 @@ pub(crate) fn run_formal_with_phase(
                     &format!("{stem}-version"),
                 )?);
                 on_phase("proof_check");
-                for (number, (obligation, target)) in obligations.into_iter().enumerate() {
+                let mut verified_targets: BTreeMap<String, Vec<&Obligation>> = BTreeMap::new();
+                for (obligation, target) in obligations {
+                    verified_targets
+                        .entry(target.to_owned())
+                        .or_default()
+                        .push(obligation);
+                }
+                let exempt_roots = dep_info_exempt_roots(&project);
+                for (number, (target, target_obligations)) in
+                    verified_targets.into_iter().enumerate()
+                {
+                    let target_path = inside(&project, &target, false)?;
+                    let dep_info_path = context.evidence.join(format!("{stem}-{number}.d"));
                     let output = run(
                         context,
                         &deadline,
-                        command(&program, &project)
-                            .arg(inside(&project, target, false)?)
-                            .args(["--verify-root", "--verify-function", &obligation.name]),
+                        &mut verus_command(&program, &project, &target_path, &dep_info_path),
                         &format!("{stem}-{number}"),
                     )?;
-                    result.executed += 1;
-                    let verified =
-                        match validate_verus_typed(&output.stdout, output.status.success(), true) {
-                            Ok(verified) => verified,
-                            Err(err) => {
-                                result.failed += 1;
-                                let evidence_digest = capture_evidence_digest(&output);
-                                let ce = match err {
-                                    VerusValidationError::MissingSummary => infra_blocked(&check.id, "verus", "missing_summary", check.scope, evidence_digest),
-                                    VerusValidationError::MalformedSummary => infra_blocked(&check.id, "verus", "malformed_summary", check.scope, evidence_digest),
-                                    _ => proof_obligation(check, &obligation.name, compact_line(&obligation.statement, 200), evidence_digest),
-                                };
-                                result.counterexamples.push(ce);
+                    result.executed += target_obligations.len();
+                    if let Err(err) =
+                        validate_verus_typed(&output.stdout, output.status.success(), false)
+                    {
+                        result.failed += target_obligations.len().max(1);
+                        let evidence_digest = capture_evidence_digest(&output);
+                        let first = target_obligations[0];
+                        let ce = match err {
+                            VerusValidationError::MissingSummary => infra_blocked(
+                                &check.id,
+                                "verus",
+                                "missing_summary",
+                                check.scope,
+                                evidence_digest,
+                            ),
+                            VerusValidationError::MalformedSummary => infra_blocked(
+                                &check.id,
+                                "verus",
+                                "malformed_summary",
+                                check.scope,
+                                evidence_digest,
+                            ),
+                            _ => proof_obligation(
+                                check,
+                                &first.name,
+                                compact_line(&first.statement, 200),
+                                evidence_digest,
+                            ),
+                        };
+                        result.counterexamples.push(ce);
+                        return Err(format!(
+                            "Verus rejected obligations in {target}: {err} (see evidence logs for {stem}-{number})"
+                        ));
+                    }
+                    if dep_info_path.is_file() {
+                        let dep_info =
+                            fs::read_to_string(&dep_info_path).map_err(|e| e.to_string())?;
+                        let inside_deps = classify_and_verify_dep_info(
+                            &dep_info,
+                            &project,
+                            &checkout_root,
+                            &exempt_roots,
+                        )?;
+                        for (rel_path, canonical) in inside_deps {
+                            if canonical.extension().and_then(|v| v.to_str()) != Some("rs") {
+                                continue;
+                            }
+                            if !scanned_rust.insert(canonical.clone()) {
+                                continue;
+                            }
+                            let source =
+                                fs::read_to_string(&canonical).map_err(|e| e.to_string())?;
+                            if !hygiene_lint_verus(&rel_path, &source).is_clean() {
                                 return Err(format!(
-                                    "Verus rejected the obligation {} in {target}: {err} (see evidence logs for {stem}-{number})",
-                                    obligation.name
+                                    "Verus admission/assumption hygiene rejected dep-info file {rel_path}"
                                 ));
                             }
-                        };
-                    if verified != 1 {
-                        result.failed += 1;
-                        result.counterexamples.push(proof_obligation(check, &obligation.name, compact_line(&obligation.statement, 200), capture_evidence_digest(&output)));
-                        return Err(format!(
-                            "Verus did not uniquely verify obligation {} (see evidence logs for {stem}-{number})",
-                            obligation.name
-                        ));
+                        }
                     }
                 }
             }
@@ -997,6 +1228,28 @@ pub(crate) fn run_formal_with_phase(
                         &check.obligations,
                         &output,
                         check.scope,
+                    ));
+                    return Err(err);
+                }
+                let pinned_artifacts: BTreeSet<String> = check
+                    .artifacts
+                    .iter()
+                    .map(|artifact| repo_relative_path(&check.project_dir, &artifact.path))
+                    .collect();
+                let tlc_combined_output = format!("{}\n{}", output.stdout, output.stderr);
+                if let Err(err) = validate_tlc_module_cone(
+                    &tlc_combined_output,
+                    &checkout_root.to_string_lossy(),
+                    &pinned_artifacts,
+                    expected_states.is_some(),
+                ) {
+                    result.failed = check.obligations.len().max(1);
+                    result.counterexamples.push(infra_blocked(
+                        &check.id,
+                        "tlc",
+                        "tlc_unpinned_module_without_bound",
+                        check.scope,
+                        capture_evidence_digest(&output),
                     ));
                     return Err(err);
                 }
@@ -1278,5 +1531,79 @@ mod tests {
             args_degraded,
             vec!["check", "--from-export", "export.out", "--inadvisably-no-sandbox"]
         );
+    }
+
+    #[test]
+    fn verus_command_omits_verify_function_and_emits_dep_info() {
+        let cmd = verus_command(
+            "/usr/local/bin/verus",
+            Path::new("/repo"),
+            Path::new("/repo/src/lib.rs"),
+            Path::new("/tmp/formal-0.d"),
+        );
+        let args: Vec<_> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(!args.iter().any(|a| a == "--verify-function"));
+        assert!(args.iter().any(|a| a == "--verify-root"));
+        assert!(args.iter().any(|a| a == "--emit=dep-info=/tmp/formal-0.d"));
+    }
+
+    #[test]
+    fn dep_info_parser_handles_escaped_spaces_continuations_and_escapes_checkout() {
+        let raw = "out.rlib: src/my\\ file.rs \\\n  src/helper.rs\n";
+        assert_eq!(
+            parse_dep_info_paths(raw),
+            vec!["src/my file.rs", "src/helper.rs"]
+        );
+
+        let base = std::env::temp_dir().join(format!("verity-depinfo-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let checkout = base.join("checkout");
+        let sysroot = base.join("sysroot");
+        let outside = base.join("outside");
+        fs::create_dir_all(checkout.join("src")).unwrap();
+        fs::create_dir_all(&sysroot).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let inside_spaced = checkout.join("src/my file.rs");
+        let sysroot_file = sysroot.join("core.rs");
+        let outside_file = outside.join("evil.rs");
+        fs::write(&inside_spaced, "").unwrap();
+        fs::write(&sysroot_file, "").unwrap();
+        fs::write(&outside_file, "").unwrap();
+        let checkout_canon = checkout.canonicalize().unwrap();
+        let sysroot_canon = sysroot.canonicalize().unwrap();
+        let exempt = vec![sysroot_canon.clone()];
+
+        let ok_dep = format!(
+            "out: src/my\\ file.rs {}\n",
+            sysroot_file.display().to_string().replace(' ', "\\ ")
+        );
+        let inside = classify_and_verify_dep_info(&ok_dep, &checkout_canon, &checkout_canon, &exempt)
+            .expect("inside + sysroot dep-info should pass");
+        assert_eq!(inside.len(), 1);
+        assert_eq!(inside[0].0, "src/my file.rs");
+
+        let bad_dep = format!(
+            "out: src/my\\ file.rs {}\n",
+            outside_file.display().to_string().replace(' ', "\\ ")
+        );
+        let err = classify_and_verify_dep_info(&bad_dep, &checkout_canon, &checkout_canon, &exempt)
+            .unwrap_err();
+        assert!(err.contains("escapes checker checkout"), "got {err}");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn kani_vacuity_gate_requires_nonzero_satisfied_covers() {
+        for (probes, expected_ok) in [(0usize, false), (1, true), (3, true)] {
+            assert_eq!(
+                kani_require_cover_vacuity(probes).is_ok(),
+                expected_ok,
+                "probes={probes}"
+            );
+        }
     }
 }

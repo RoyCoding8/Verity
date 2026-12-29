@@ -387,11 +387,10 @@ pub fn validate_verus_typed(
     };
 
     let trimmed_errors = errors_raw.trim();
-    let (errors_part, is_partial) =
-        match trimmed_errors.strip_suffix(" (partial verification with `--verify-*`)") {
-            Some(rest) => (rest.trim(), true),
-            None => (trimmed_errors, false),
-        };
+    let (errors_part, is_partial) = match trimmed_errors.split_once(" (partial verification") {
+        Some((rest, _)) => (rest.trim(), true),
+        None => (trimmed_errors, false),
+    };
 
     let error_count = errors_part
         .strip_suffix(" errors")
@@ -508,6 +507,184 @@ pub fn validate_tlc(stdout: &str, success: bool) -> Result<(), String> {
         || !tlc_distinct_states(stdout).is_some_and(|count| count > 0)
     {
         return Err("TLC did not finish a nonempty exhaustive exploration".into());
+    }
+    Ok(())
+}
+
+pub fn validate_kani_cover_vacuity(output: &str) -> Result<usize, String> {
+    let mut in_cover_check = false;
+    let mut satisfied = 0usize;
+    for raw_line in output.lines() {
+        let line = raw_line.trim();
+        if line.starts_with("Check ") {
+            let lower = line.to_ascii_lowercase();
+            in_cover_check = lower.contains(".cover.") || lower.contains("cover");
+            continue;
+        }
+        if let Some(status) = line
+            .strip_prefix("- Status:")
+            .or_else(|| line.strip_prefix("Status:"))
+        {
+            if !in_cover_check {
+                continue;
+            }
+            let status = status.trim().to_ascii_uppercase();
+            if status.contains("UNSATISFIABLE") {
+                return Err("Kani reported UNSATISFIABLE kani::cover! property".into());
+            }
+            if status.contains("UNREACHABLE") {
+                return Err("Kani reported UNREACHABLE kani::cover! property".into());
+            }
+            if status == "SATISFIED" {
+                satisfied += 1;
+            }
+            in_cover_check = false;
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("** ") {
+            if let Some(counts) = rest.strip_suffix(" cover properties satisfied") {
+                if let Some((sat_raw, total_raw)) = counts.split_once(" of ") {
+                    let sat = sat_raw.trim().parse::<usize>().ok();
+                    let total = total_raw.trim().parse::<usize>().ok();
+                    match (sat, total) {
+                        (Some(0), _) => {
+                            return Err(
+                                "Kani harness is vacuous: 0 cover properties satisfied".into(),
+                            );
+                        }
+                        (Some(s), Some(t)) if s < t => {
+                            return Err(format!(
+                                "Kani reported unsatisfied cover properties ({s} of {t} satisfied)"
+                            ));
+                        }
+                        (Some(s), Some(_)) => {
+                            satisfied = satisfied.max(s);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    if satisfied == 0 {
+        return Err("Kani harness is vacuous: 0 SATISFIED kani::cover! properties".into());
+    }
+    Ok(satisfied)
+}
+
+pub fn validate_kani(stdout: &str, success: bool) -> Result<usize, String> {
+    if !success {
+        return Err("Kani process did not exit successfully".into());
+    }
+    validate_kani_cover_vacuity(stdout)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TlcModuleClass {
+    PinnedArtifact,
+    StandardLibrary,
+    WorkerEditable,
+}
+
+const TLC_STANDARD_MODULES: &[&str] = &[
+    "Naturals.tla",
+    "Integers.tla",
+    "Reals.tla",
+    "Sequences.tla",
+    "FiniteSets.tla",
+    "Bags.tla",
+    "TLC.tla",
+    "TLCExt.tla",
+    "Json.tla",
+    "IOUtils.tla",
+    "Randomization.tla",
+    "Relations.tla",
+    "SequencesExt.tla",
+    "FiniteSetsExt.tla",
+    "Functions.tla",
+    "Option.tla",
+    "Bitwise.tla",
+    "DyadicRationals.tla",
+    "RealTime.tla",
+    "Apalache.tla",
+    "CSV.tla",
+    "Folds.tla",
+    "Graphs.tla",
+    "NaturalsInduction.tla",
+    "SequenceTheorems.tla",
+    "FiniteSetTheorems.tla",
+    "WellFoundedInduction.tla",
+    "TLAPS.tla",
+    "PTL.tla",
+];
+
+pub fn tlc_parsed_files(output: &str) -> Vec<String> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            let path = trimmed.strip_prefix("Parsing file ")?.trim();
+            if path.is_empty() {
+                None
+            } else {
+                Some(path.to_owned())
+            }
+        })
+        .collect()
+}
+
+pub fn classify_tlc_parsed_file(
+    raw_path: &str,
+    checkout_root: &str,
+    pinned_artifacts: &BTreeSet<String>,
+) -> TlcModuleClass {
+    let norm = raw_path.trim().replace('\\', "/");
+    let root = checkout_root.trim().replace('\\', "/");
+    let root = root.trim_end_matches('/');
+
+    if let Some(rel) = norm
+        .strip_prefix(root)
+        .and_then(|rest| rest.strip_prefix('/'))
+    {
+        return if pinned_artifacts.contains(rel) {
+            TlcModuleClass::PinnedArtifact
+        } else {
+            TlcModuleClass::WorkerEditable
+        };
+    }
+
+    if norm.starts_with("jar:") || norm.contains(".jar!") || norm.contains(".jar/") {
+        return TlcModuleClass::StandardLibrary;
+    }
+
+    let file_name = norm.rsplit('/').next().unwrap_or(&norm);
+    if TLC_STANDARD_MODULES.contains(&file_name) {
+        return TlcModuleClass::StandardLibrary;
+    }
+
+    TlcModuleClass::WorkerEditable
+}
+
+pub fn validate_tlc_module_cone(
+    output: &str,
+    checkout_root: &str,
+    pinned_artifacts: &BTreeSet<String>,
+    has_expected_states: bool,
+) -> Result<(), String> {
+    let mut worker_editable = BTreeSet::new();
+    for path in tlc_parsed_files(output) {
+        if classify_tlc_parsed_file(&path, checkout_root, pinned_artifacts)
+            == TlcModuleClass::WorkerEditable
+        {
+            worker_editable.insert(path);
+        }
+    }
+    if !worker_editable.is_empty() && !has_expected_states {
+        let joined: Vec<&str> = worker_editable.iter().map(String::as_str).collect();
+        return Err(format!(
+            "TLC parsed worker-editable module(s) [{}] without an explicit reachable_states= bound",
+            joined.join(", ")
+        ));
     }
     Ok(())
 }
@@ -695,6 +872,119 @@ NEXT Next
         }
         for path in ["src/lib.rs", "pkg/__init__.py", "config.toml"] {
             assert!(!runner_config(path), "expected !runner_config({path})");
+        }
+    }
+
+    #[test]
+    fn validate_verus_whole_crate_and_partial_rejection() {
+        for (stdout, success, allow_partial, expected) in [
+            ("verification results:: 5 verified, 0 errors", true, false, Ok(5)),
+            (
+                "verification results:: 1 verified, 0 errors (partial verification with `--verify-*`)",
+                true,
+                false,
+                Err(VerusValidationError::PartialVerification),
+            ),
+            (
+                "verification results:: 3 verified, 0 errors (partial verification with --verify-function)",
+                true,
+                false,
+                Err(VerusValidationError::PartialVerification),
+            ),
+            (
+                "verification results:: 0 verified, 0 errors",
+                true,
+                false,
+                Err(VerusValidationError::ZeroVerified),
+            ),
+        ] {
+            assert_eq!(
+                validate_verus_typed(stdout, success, allow_partial),
+                expected,
+                "stdout={stdout:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_kani_cover_vacuity_gate() {
+        for (output, success, expected_ok) in [
+            (
+                "Check 1: harness.assertion.1\n\t - Status: SUCCESS\n** 1 of 1 failed (0)\n",
+                true,
+                false,
+            ),
+            (
+                "Check 1: harness.cover.1\n\t - Status: UNSATISFIABLE\n\t - Description: \"reach\"\n",
+                true,
+                false,
+            ),
+            (
+                "Check 1: harness.cover.1\n\t - Status: UNREACHABLE\n\t - Description: \"reach\"\n",
+                true,
+                false,
+            ),
+            (
+                "Check 1: harness.cover.1\n\t - Status: SATISFIED\n\t - Description: \"reach\"\n** 0 of 1 cover properties satisfied\n",
+                true,
+                false,
+            ),
+            (
+                "Check 1: harness.cover.1\n\t - Status: SATISFIED\n\t - Description: \"reach\"\nCheck 2: harness.cover.2\n\t - Status: SATISFIED\n** 2 of 2 cover properties satisfied\n",
+                true,
+                true,
+            ),
+            (
+                "Check 1: harness.cover.1\n\t - Status: SATISFIED\n",
+                false,
+                false,
+            ),
+        ] {
+            assert_eq!(
+                validate_kani(output, success).is_ok(),
+                expected_ok,
+                "output={output:?}, success={success}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_tlc_module_cone_enforces_reachable_states_for_worker_modules() {
+        let root = "/repo";
+        let pinned = BTreeSet::from(["spec/Model.tla".to_string()]);
+        let pinned_and_std = "\
+Parsing file /repo/spec/Model.tla
+Parsing file jar:file:/opt/tla2tools.jar!/tla2sany/StandardModules/Naturals.tla
+Parsing file /tmp/tlc-123/Sequences.tla
+";
+        let with_worker = "\
+Parsing file /repo/spec/Model.tla
+Parsing file /repo/spec/Helper.tla
+Parsing file /tmp/tlc-123/Naturals.tla
+";
+        let shadowed_std = "\
+Parsing file /repo/spec/Model.tla
+Parsing file /repo/spec/Naturals.tla
+";
+        let outside_unknown = "\
+Parsing file /repo/spec/Model.tla
+Parsing file /other/Evil.tla
+";
+        for (output, has_expected_states, expected_ok) in [
+            (pinned_and_std, false, true),
+            (pinned_and_std, true, true),
+            (with_worker, false, false),
+            (with_worker, true, true),
+            (shadowed_std, false, false),
+            (shadowed_std, true, true),
+            (outside_unknown, false, false),
+            (outside_unknown, true, true),
+        ] {
+            assert_eq!(
+                validate_tlc_module_cone(output, root, &pinned, has_expected_states).is_ok(),
+                expected_ok,
+                "output={output:?}, has_expected_states={has_expected_states}"
+            );
         }
     }
 }
