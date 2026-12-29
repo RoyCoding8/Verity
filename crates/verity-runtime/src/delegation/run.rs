@@ -484,7 +484,10 @@ fn run_planned_check(
         DelegationMode::Tested { checks, .. } => {
             let check = &checks[check_index];
             let mut checked = checks::run_test(&context, check, check_index);
-            if let Some(required) = baseline_cases.get(&check.id) {
+            if let Some(required) = baseline_cases
+                .get(&check.id)
+                .filter(|_| checked.outcome == CheckingOutcome::Passed)
+            {
                 if let Some(missing) = required
                     .iter()
                     .find(|identity| !checked.case_ids.contains(identity))
