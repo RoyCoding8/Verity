@@ -325,7 +325,7 @@ fn live_formal_kani_checks_candidate_and_rejects_invalid_controls() {
 }
 
 const LAKEFILE: &str =
-    "name = \"verity_formal_live\"\nversion = \"0.1.0\"\n\n[[lean_lib]]\nname = \"Candidate\"\n";
+    "name = \"verity_formal_live\"\nversion = \"0.1.0\"\ndefaultTargets = [\"Candidate\"]\n\n[[lean_lib]]\nname = \"Candidate\"\n";
 const LEAN_PROOF: &str = "theorem required_identity (n : Nat) : n = n := by rfl\n";
 
 fn lean_fixture(label: &str, source: &str) -> Fixture {

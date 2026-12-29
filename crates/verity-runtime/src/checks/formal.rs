@@ -79,6 +79,35 @@ pub(super) fn lean_replay_command(
     cmd
 }
 
+/// Root modules of the `lakefile.toml` default targets, the only modules `lake check` replays.
+pub(super) fn lake_default_roots(lakefile: &str) -> BTreeSet<String> {
+    let Ok(config) = lakefile.parse::<toml::Table>() else {
+        return BTreeSet::new();
+    };
+    let strings = |value: Option<&toml::Value>| -> Vec<String> {
+        value
+            .and_then(toml::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect()
+    };
+    let defaults = strings(config.get("defaultTargets"));
+    config
+        .get("lean_lib")
+        .and_then(toml::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(toml::Value::as_table)
+        .filter_map(|lib| Some((lib.get("name")?.as_str()?, lib)))
+        .filter(|(name, _)| defaults.iter().any(|d| d == name))
+        .flat_map(|(name, lib)| match strings(lib.get("roots")) {
+            roots if roots.is_empty() => vec![name.to_owned()],
+            roots => roots,
+        })
+        .collect()
+}
+
 fn lake_subcommand_available(
     context: &CheckContext<'_>,
     deadline: &Deadline,
@@ -916,6 +945,13 @@ pub(crate) fn run_formal_with_phase(
                 let backend =
                     select_lean_replay_backend(is_linux, has_lake_check, allow_unsandboxed_export)?;
                 let export_path = checker_dir.join(format!("{stem}-export.ndjson"));
+                if backend == LeanReplayBackend::LakeCheckParanoid {
+                    let lakefile = fs::read_to_string(project.join("lakefile.toml")).unwrap_or_default();
+                    let roots = lake_default_roots(&lakefile);
+                    if let Some(module) = imported_modules.iter().find(|m| !roots.contains(*m)) {
+                        return Err(format!("unavailable: lake check replays only default targets; list Lean module {module} as a root of a lean_lib named in lakefile.toml defaultTargets"));
+                    }
+                }
                 if backend == LeanReplayBackend::DegradedExportNoSandbox {
                     if super::tripwire::resolve_program("env").is_none() {
                         return Err("unavailable: degraded Lean replay needs an `env` program on PATH for `lake check` (Git for Windows ships one in usr\\bin)".into());
@@ -1422,6 +1458,30 @@ mod tests {
             args(LeanReplayBackend::DegradedExportNoSandbox),
             vec!["check", "--from-export", "export.ndjson", "--inadvisably-no-sandbox"]
         );
+    }
+
+    #[test]
+    fn lake_default_roots_cover_only_default_lean_libs() {
+        let lakefile = r#"
+name = "p"
+defaultTargets = ["A", "B"]
+
+[[lean_lib]]
+name = "A"
+
+[[lean_lib]]
+name = "B"
+roots = ["B.Main", "B.Extra"]
+
+[[lean_lib]]
+name = "C"
+"#;
+        assert_eq!(
+            lake_default_roots(lakefile),
+            BTreeSet::from(["A".into(), "B.Main".into(), "B.Extra".into()])
+        );
+        assert!(lake_default_roots("name = \"p\"\n[[lean_lib]]\nname = \"A\"\n").is_empty());
+        assert!(lake_default_roots("not toml [").is_empty());
     }
 
     #[test]
