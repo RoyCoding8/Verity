@@ -545,7 +545,23 @@ const BANNED_WORKER_CFGS: &[&str] = &[
     "kani",
 ];
 
-/// Reject checker-specific `cfg(...)` / `cfg_attr(...)` predicates in worker-editable files.
+fn worker_cfg_open(tokens: &[(&str, usize)], i: usize) -> Option<usize> {
+    let at = |k: usize, want: &str| tokens.get(k).is_some_and(|(t, _)| *t == want);
+    let open = if tokens[i].0 == "#" {
+        let bracket = if at(i + 1, "!") { i + 2 } else { i + 1 };
+        if !at(bracket, "[") || !(at(bracket + 1, "cfg") || at(bracket + 1, "cfg_attr")) {
+            return None;
+        }
+        bracket + 2
+    } else if tokens[i].0 == "cfg" && at(i + 1, "!") {
+        i + 2
+    } else {
+        return None;
+    };
+    at(open, "(").then_some(open)
+}
+
+/// Reject checker-specific predicates in `cfg`, `cfg_attr`, and `cfg!` in worker-editable files.
 pub fn hygiene_lint_worker_cfg(rel_path: &str, source: &str) -> HygieneReport {
     let stripped = strip_rust_source(source, true);
     let tokens = rust_tokens_from_stripped(&stripped);
@@ -553,33 +569,12 @@ pub fn hygiene_lint_worker_cfg(rel_path: &str, source: &str) -> HygieneReport {
     let mut i = 0usize;
 
     while i < tokens.len() {
-        if tokens[i].0 != "#" {
+        let Some(open) = worker_cfg_open(&tokens, i) else {
             i += 1;
             continue;
-        }
-        let mut j = i + 1;
-        if tokens.get(j).is_some_and(|(t, _)| *t == "!") {
-            j += 1;
-        }
-        if !tokens.get(j).is_some_and(|(t, _)| *t == "[") {
-            i += 1;
-            continue;
-        }
-        j += 1;
-        let Some(&(attr_name, _)) = tokens.get(j) else {
-            break;
         };
-        if attr_name != "cfg" && attr_name != "cfg_attr" {
-            i += 1;
-            continue;
-        }
-        j += 1;
-        if !tokens.get(j).is_some_and(|(t, _)| *t == "(") {
-            i += 1;
-            continue;
-        }
         let mut depth = 1usize;
-        j += 1;
+        let mut j = open + 1;
         while j < tokens.len() && depth > 0 {
             let (tok, line) = tokens[j];
             match tok {
@@ -635,13 +630,19 @@ mod tests {
     }
 
     #[test]
-    fn worker_cfg_lint_rejects_checker_cfgs_only_in_attributes() {
+    fn worker_cfg_lint_rejects_checker_cfgs_in_attributes_and_cfg_macro() {
         for (src, should_reject) in [
             ("#[cfg(verus_only)] fn f() {}", true),
             ("#![cfg(verus_keep_ghost)]", true),
             ("#[cfg(all(not(verus_keep_ghost_body), test))] fn f() {}", true),
             ("#[cfg_attr(kani, kani::proof)] fn f() {}", true),
+            ("fn f() -> u8 { if cfg!(verus_keep_ghost) { 1 } else { 2 } }", true),
+            ("fn f() -> bool { cfg!(all(test, not(kani))) }", true),
+            ("fn f() -> bool { cfg ! ( verus_only ) }", true),
             ("#[cfg(feature = \"verus_only\")] fn f() {}", false),
+            ("fn f() -> bool { cfg!(feature = \"kani\") }", false),
+            ("fn f() -> bool { cfg!(kani_helper) }", false),
+            ("fn f() { let cfg = 1; let _ = cfg; }", false),
             ("// #[cfg(verus_only)]\nfn f() { let kani = 1; }", false),
             ("#[cfg(kani_helper)] fn f() {}", false),
             ("#[cfg(test)] mod tests {}", false),
