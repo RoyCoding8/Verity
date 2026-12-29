@@ -290,23 +290,16 @@ impl IsolatedCargoHome {
                     let dst = canonical.join(cache_dir);
                     #[cfg(unix)]
                     let _ = std::os::unix::fs::symlink(&src, &dst);
-                    #[cfg(not(unix))]
-                    {
-                        fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
-                            fs::create_dir_all(dst)?;
-                            for entry in fs::read_dir(src)? {
-                                let entry = entry?;
-                                let target = dst.join(entry.file_name());
-                                if entry.file_type()?.is_dir() {
-                                    copy_dir_recursive(&entry.path(), &target)?;
-                                } else {
-                                    fs::copy(entry.path(), target)?;
-                                }
-                            }
-                            Ok(())
-                        }
-                        let _ = copy_dir_recursive(&src, &dst);
-                    }
+                    #[cfg(windows)]
+                    let _ = command(
+                        &(std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into())
+                            + r"\System32\cmd.exe"),
+                        &canonical,
+                    )
+                    .args(["/C", "mklink", "/J"])
+                    .arg(external_native_path(&dst))
+                    .arg(external_native_path(&src))
+                    .output();
                 }
             }
         }
@@ -320,6 +313,9 @@ impl IsolatedCargoHome {
 
 impl Drop for IsolatedCargoHome {
     fn drop(&mut self) {
+        for cache_dir in ["registry", "git"] {
+            let _ = fs::remove_dir(self.path.join(cache_dir));
+        }
         let _ = fs::remove_dir_all(&self.path);
     }
 }
@@ -1587,5 +1583,44 @@ exit 1\n",
         fs::write(parent_cargo.join("config.toml"), "[build]\n").unwrap();
         let err = reject_ancestor_cargo_config(&checkout).unwrap_err();
         assert!(err.contains("ancestor Cargo config"), "{err}");
+    }
+
+    #[test]
+    fn isolated_cargo_home_links_host_caches_and_keeps_them_on_drop() {
+        struct RestoreCargoHome(Option<std::ffi::OsString>);
+        impl Drop for RestoreCargoHome {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(val) => std::env::set_var("CARGO_HOME", val),
+                    None => std::env::remove_var("CARGO_HOME"),
+                }
+            }
+        }
+
+        let sb = CheckSandbox::new();
+        let host = sb.root.join("host cargo home");
+        fs::create_dir_all(host.join("registry/src/x")).unwrap();
+        fs::write(host.join("registry/src/x/lib.rs"), "pub fn x() {}\n").unwrap();
+        fs::create_dir_all(host.join("git/db")).unwrap();
+        fs::write(host.join("git/db/y"), "y\n").unwrap();
+        let checkout = sb.root.join("checkout");
+        fs::create_dir_all(&checkout).unwrap();
+
+        let _restore = RestoreCargoHome(std::env::var_os("CARGO_HOME"));
+        std::env::set_var("CARGO_HOME", &host);
+        let home = IsolatedCargoHome::new(&checkout, "test-cargo-home").unwrap();
+        let isolated = home.path().to_path_buf();
+        assert_eq!(
+            fs::read_to_string(isolated.join("registry/src/x/lib.rs")).unwrap(),
+            "pub fn x() {}\n"
+        );
+        fs::write(isolated.join("registry/marker"), "m").unwrap();
+        assert!(host.join("registry/marker").is_file());
+        drop(home);
+
+        assert!(!isolated.exists());
+        assert!(host.join("registry/src/x/lib.rs").is_file());
+        assert!(host.join("git/db/y").is_file());
+        assert!(host.join("registry/marker").is_file());
     }
 }
