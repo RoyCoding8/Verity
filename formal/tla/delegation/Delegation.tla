@@ -147,7 +147,6 @@ FinishController ==
     /\ result = "None"
     /\ LET claim == IF outcomeClaim = "None" THEN "Finish" ELSE outcomeClaim
        IN /\ outcomeClaim' = claim
-          /\ cancelPending' = IF claim = "Finish" THEN FALSE ELSE cancelPending
           /\ result' \in IF (claim = "Cancel" \/ cancelRequested)
                          THEN {"Cancelled"}
                          ELSE {"Completed", "Failed", "TimedOut"}
@@ -157,7 +156,7 @@ FinishController ==
     /\ wakeQueued' = (runState = "Backgrounded")
     /\ wakeCount' = IF runState = "Backgrounded" THEN wakeCount ELSE wakeCount + 1
     /\ UNCHANGED <<worktree, ref, cleanupLock, cleanedUp, cancelRequested,
-                   latch, cleanupCrashed, wasBackgrounded>>
+                   cancelPending, latch, cleanupCrashed, wasBackgrounded>>
 
 DrainWakeBatch ==
     /\ runState = "CompletedPendingWake"
@@ -309,5 +308,8 @@ NotIdempotentCleanupAfterCrash ==
 
 NotBackgroundedWakeDelivered ==
     ~(wasBackgrounded /\ result # "None" /\ runState = "Notified" /\ wakeCount = 1)
+
+NotPendingAfterFinish ==
+    ~(outcomeClaim = "Finish" /\ result # "None" /\ cancelPending)
 
 ====

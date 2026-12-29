@@ -202,7 +202,7 @@ jobs:
         run: |
           java -XX:+UseParallelGC -jar "$RUNNER_TEMP/tla2tools.jar" \
             -metadir "$RUNNER_TEMP/tlc-delegation" -workers 1 -config Delegation.cfg Delegation.tla
-          bash ../check-witnesses.sh "$RUNNER_TEMP/tla2tools.jar" Delegation Delegation NotIdempotentCleanupAfterCrash
+          bash ../check-witnesses.sh "$RUNNER_TEMP/tla2tools.jar" Delegation Delegation NotIdempotentCleanupAfterCrash NotBackgroundedWakeDelivered NotPendingAfterFinish
 
   kani:
     name: Kani proofs (formal/)
