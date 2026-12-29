@@ -602,6 +602,88 @@ impl CounterexampleV1 {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SpecRefutationKind {
+    KernelCheckedNegation,
+    ReplayedCounterexample,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SpecRefutationEvidence {
+    obligation: String,
+    kind: SpecRefutationKind,
+    evidence_digest: String,
+    summary: String,
+}
+
+impl SpecRefutationEvidence {
+    pub fn new(
+        obligation: impl Into<String>,
+        kind: SpecRefutationKind,
+        evidence_digest: impl Into<String>,
+        summary: impl Into<String>,
+    ) -> Result<Self, String> {
+        let evidence = Self {
+            obligation: obligation.into(),
+            kind,
+            evidence_digest: evidence_digest.into(),
+            summary: summary.into(),
+        };
+        evidence.validate()?;
+        Ok(evidence)
+    }
+
+    pub fn obligation(&self) -> &str {
+        &self.obligation
+    }
+
+    pub fn kind(&self) -> SpecRefutationKind {
+        self.kind
+    }
+
+    pub fn evidence_digest(&self) -> &str {
+        &self.evidence_digest
+    }
+
+    pub fn summary(&self) -> &str {
+        &self.summary
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if !qualified_identifier(&self.obligation) {
+            return Err("invalid obligation name".into());
+        }
+        SpecDigest::parse_hex(&self.evidence_digest)
+            .map_err(|e| format!("invalid evidence_digest: {e}"))?;
+        nonempty(&self.summary, "summary")
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SpecRefuted {
+    pub evidence: SpecRefutationEvidence,
+}
+
+impl SpecRefuted {
+    pub fn new(evidence: SpecRefutationEvidence) -> Result<Self, String> {
+        evidence.validate()?;
+        Ok(Self { evidence })
+    }
+
+    pub fn from_json(raw: &str) -> Result<Self, String> {
+        let state: Self = serde_json::from_str(raw).map_err(|e| e.to_string())?;
+        state.evidence.validate()?;
+        Ok(state)
+    }
+
+    pub fn to_json(&self) -> String {
+        serde_json::to_string(self).expect("serializable spec_refuted")
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ConsumerCheckDto {
@@ -1202,5 +1284,48 @@ mod tests {
         );
         assert_rejects_unknown_field(&dto, "summary");
         assert_rejects_unknown_field(&dto.checks[0], "reason");
+    }
+
+    #[test]
+    fn spec_refuted_requires_backed_evidence_and_round_trips() {
+        let digest = SpecDigest::of_spec("negation-proof").to_hex();
+        for kind in [
+            SpecRefutationKind::KernelCheckedNegation,
+            SpecRefutationKind::ReplayedCounterexample,
+        ] {
+            let evidence =
+                SpecRefutationEvidence::new("Spec.invariant", kind, digest.clone(), "refuted")
+                    .unwrap();
+            let state = SpecRefuted::new(evidence).unwrap();
+            let decoded = SpecRefuted::from_json(&state.to_json()).unwrap();
+            assert_eq!(decoded, state);
+            assert_rejects_unknown_field(&state, "unprovable");
+        }
+
+        for (obligation, bad_digest, summary, expected_err) in [
+            ("::.", digest.as_str(), "refuted", "obligation"),
+            ("Spec.inv", "abcd", "refuted", "evidence_digest"),
+            ("Spec.inv", digest.as_str(), "   ", "summary"),
+        ] {
+            let err = SpecRefutationEvidence::new(
+                obligation,
+                SpecRefutationKind::KernelCheckedNegation,
+                bad_digest,
+                summary,
+            )
+            .unwrap_err();
+            assert!(err.contains(expected_err), "{err}");
+        }
+
+        let bad_json = serde_json::json!({
+            "evidence": {
+                "obligation": "Spec.inv",
+                "kind": "unprovable",
+                "evidence_digest": digest,
+                "summary": "solver timed out"
+            }
+        })
+        .to_string();
+        assert!(SpecRefuted::from_json(&bad_json).is_err());
     }
 }

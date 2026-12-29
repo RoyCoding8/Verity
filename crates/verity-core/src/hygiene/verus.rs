@@ -35,13 +35,17 @@ impl<'a> VerusScanState<'a> {
             5 => token == "admit",
             6 => token == "assume",
             13 => token == "external_body" || token == "uninterpreted",
-            20 => token == "assume_specification",
             25 => token == "external_fn_specification",
             27 => token == "external_type_specification",
             28 => token == "external_trait_specification",
             _ => false,
-        };
-        if external || banned {
+        } || token.starts_with("assume_");
+        let banned_crate_use = matches!(token, "builtin" | "verus_builtin") && self.prev1 == "use";
+        let banned_crate_path = token == ":"
+            && self.prev1 == ":"
+            && matches!(self.prev2, "builtin" | "verus_builtin")
+            && self.prev3 != "use";
+        if external || banned || banned_crate_use || banned_crate_path {
             violations.push(HygieneViolation {
                 rule: "no-verus-admission".into(),
                 path: rel_path.into(),
@@ -63,4 +67,32 @@ pub fn hygiene_lint_verus(rel_path: &str, source: &str) -> HygieneReport {
         state.check_token(token, line_no, rel_path, &mut violations);
     });
     HygieneReport { violations }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blocks_assume_prefix_and_builtin_crate_paths() {
+        for (src, should_reject) in [
+            ("verus! { proof fn f() { assume_(false); } }", true),
+            ("verus! { proof fn f() { assume_new(x); } }", true),
+            ("verus! { proof fn f() { assume_specification[foo](bar); } }", true),
+            ("verus! { proof fn f() { verus_builtin::admit(); } }", true),
+            ("verus! { proof fn f() { builtin::assert_(true); } }", true),
+            ("use verus_builtin::admit;", true),
+            ("use builtin::exec_allows_no_decreases_clause;", true),
+            ("use builtin;", true),
+            ("fn builtin() { let verus_builtin = 1; }", false),
+            ("verus! { proof fn ok() ensures true {} }", false),
+        ] {
+            let report = hygiene_lint_verus("proof.rs", src);
+            assert_eq!(
+                !report.is_clean(),
+                should_reject,
+                "src={src:?}, report={report:?}"
+            );
+        }
+    }
 }

@@ -6,8 +6,8 @@ mod verus;
 pub use lean::{hygiene_lint_lean, validate_lean_elaboration_boundary};
 pub use rust::{
     extract_rust_include_paths, find_rust_raw_string_end, find_rust_string_end, hygiene_lint_rust,
-    match_rust_char_literal, match_rust_raw_string_start, parse_rust_string_literal,
-    rust_tokens_from_stripped, skip_rust_literal, strip_rust_source,
+    hygiene_lint_worker_cfg, match_rust_char_literal, match_rust_raw_string_start,
+    parse_rust_string_literal, rust_tokens_from_stripped, skip_rust_literal, strip_rust_source,
 };
 pub use tla::{hygiene_lint_tlc, tla_code};
 pub use verus::hygiene_lint_verus;

@@ -2,6 +2,8 @@ pub mod attachments;
 pub mod background;
 #[cfg(not(verus_only))]
 pub mod check_policy;
+#[cfg(not(verus_only))]
+pub mod cone;
 pub mod delegation;
 pub mod extension_ui_core;
 pub mod git_parse;
@@ -31,6 +33,8 @@ pub use background::{
     parent_abort_cancels, record_completion, transition_to_background, BackgroundThreshold,
     BoundedWakeQueue, TaskRunState, WakeQueue, DEFAULT_WAKE_QUEUE_CAPACITY,
 };
+#[cfg(not(verus_only))]
+pub use cone::{cone_paths, ConeOrigin, ObligationCone};
 pub use delegation::{resolve_delegation_outcome, AbortSignal, ModeKind};
 pub use git_parse::{
     decide_merge_action, is_regular_git_mode, normalize_branch_ref, parse_cat_file_batch,

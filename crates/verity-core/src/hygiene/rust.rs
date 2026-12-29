@@ -419,14 +419,19 @@ fn kani_assumption_lines(tokens: &[(&str, usize)]) -> (BTreeSet<usize>, BTreeSet
         if !import.iter().any(|(token, _)| namespaces.contains(*token)) {
             continue;
         }
-        if import
-            .iter()
-            .any(|(token, _)| *token == "assume" || *token == "*")
-        {
+        let has_glob = import.iter().any(|(token, _)| *token == "*");
+        let has_assume = import.iter().any(|(token, _)| *token == "assume");
+        let has_any_where = import.iter().any(|(token, _)| *token == "any_where");
+        if has_glob || has_assume || has_any_where {
             imports.insert(statement[start].1);
-            aliases.insert("assume");
+            if has_glob || has_assume {
+                aliases.insert("assume");
+            }
+            if has_glob || has_any_where {
+                aliases.insert("any_where");
+            }
             for triple in import.windows(3) {
-                if triple[0].0 == "assume" && triple[1].0 == "as" {
+                if (triple[0].0 == "assume" || triple[0].0 == "any_where") && triple[1].0 == "as" {
                     aliases.insert(triple[2].0);
                 }
             }
@@ -441,7 +446,7 @@ fn kani_assumption_lines(tokens: &[(&str, usize)]) -> (BTreeSet<usize>, BTreeSet
         if *token == ";" {
             in_import = false;
         }
-        let qualified = *token == "assume"
+        let qualified = (*token == "assume" || *token == "any_where")
             && index >= 3
             && tokens[index - 1].0 == ":"
             && tokens[index - 2].0 == ":"
@@ -531,4 +536,122 @@ pub fn hygiene_lint_rust(rel_path: &str, source: &str) -> HygieneReport {
         }
     }
     HygieneReport { violations }
+}
+
+const BANNED_WORKER_CFGS: &[&str] = &[
+    "verus_keep_ghost",
+    "verus_keep_ghost_body",
+    "verus_only",
+    "kani",
+];
+
+/// Reject checker-specific `cfg(...)` / `cfg_attr(...)` predicates in worker-editable files.
+pub fn hygiene_lint_worker_cfg(rel_path: &str, source: &str) -> HygieneReport {
+    let stripped = strip_rust_source(source, true);
+    let tokens = rust_tokens_from_stripped(&stripped);
+    let mut violations = Vec::new();
+    let mut i = 0usize;
+
+    while i < tokens.len() {
+        if tokens[i].0 != "#" {
+            i += 1;
+            continue;
+        }
+        let mut j = i + 1;
+        if tokens.get(j).is_some_and(|(t, _)| *t == "!") {
+            j += 1;
+        }
+        if !tokens.get(j).is_some_and(|(t, _)| *t == "[") {
+            i += 1;
+            continue;
+        }
+        j += 1;
+        let Some(&(attr_name, _)) = tokens.get(j) else {
+            break;
+        };
+        if attr_name != "cfg" && attr_name != "cfg_attr" {
+            i += 1;
+            continue;
+        }
+        j += 1;
+        if !tokens.get(j).is_some_and(|(t, _)| *t == "(") {
+            i += 1;
+            continue;
+        }
+        let mut depth = 1usize;
+        j += 1;
+        while j < tokens.len() && depth > 0 {
+            let (tok, line) = tokens[j];
+            match tok {
+                "(" => depth += 1,
+                ")" => depth -= 1,
+                _ if BANNED_WORKER_CFGS.contains(&tok) => {
+                    violations.push(HygieneViolation {
+                        rule: "no-worker-checker-cfg".into(),
+                        path: rel_path.into(),
+                        line,
+                        detail: format!(
+                            "worker-editable files must not diverge on checker cfg `{tok}`"
+                        ),
+                    });
+                }
+                _ => {}
+            }
+            j += 1;
+        }
+        i = j;
+    }
+
+    HygieneReport { violations }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kani_any_where_is_blocked_like_assume() {
+        for (src, expected_rule) in [
+            ("fn h() { let _ = kani::any_where(|x: u8| x < 3); }", Some("unreviewed-kani-assume")),
+            ("fn h() { let _ = kani::\nany_where(|x: u8| x < 3); }", Some("unreviewed-kani-assume")),
+            ("use kani::any_where;\nfn h() { let _ = any_where(|x: u8| x < 3); }", Some("no-kani-assume-import")),
+            ("use kani::any_where as pick;\nfn h() { let _ = pick(|x: u8| x < 3); }", Some("unreviewed-kani-assume")),
+            ("use kani::*;\nfn h() { let _ = any_where(|x: u8| x < 3); }", Some("no-kani-assume-import")),
+            ("use kani as k;\nfn h() { let _ = k::any_where(|x: u8| x < 3); }", Some("unreviewed-kani-assume")),
+            ("use kani::assume;\nfn h() { let _ = local::any_where(1); }", None),
+        ] {
+            let report = hygiene_lint_rust("proof.rs", src);
+            match expected_rule {
+                Some(rule) => assert!(
+                    report.violations.iter().any(|v| v.rule == rule),
+                    "expected {rule} for {src:?}, got {report:?}"
+                ),
+                None => assert!(
+                    report.violations.iter().all(|v| v.rule != "unreviewed-kani-assume"),
+                    "unexpected unreviewed-kani-assume for {src:?}, got {report:?}"
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn worker_cfg_lint_rejects_checker_cfgs_only_in_attributes() {
+        for (src, should_reject) in [
+            ("#[cfg(verus_only)] fn f() {}", true),
+            ("#![cfg(verus_keep_ghost)]", true),
+            ("#[cfg(all(not(verus_keep_ghost_body), test))] fn f() {}", true),
+            ("#[cfg_attr(kani, kani::proof)] fn f() {}", true),
+            ("#[cfg(feature = \"verus_only\")] fn f() {}", false),
+            ("// #[cfg(verus_only)]\nfn f() { let kani = 1; }", false),
+            ("#[cfg(kani_helper)] fn f() {}", false),
+            ("#[cfg(test)] mod tests {}", false),
+        ] {
+            let report = hygiene_lint_worker_cfg("worker.rs", src);
+            assert_eq!(
+                !report.is_clean(),
+                should_reject,
+                "src={src:?}, report={report:?}"
+            );
+        }
+    }
 }
