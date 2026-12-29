@@ -2068,3 +2068,189 @@ return `attempt ${attempt}`;"#,
     );
 }
 
+#[cfg(unix)]
+fn audit_request(repo: &Repository, task_id: &str) -> DelegationRequest {
+    let mut req = repo.request(task_id, "audit");
+    req.execution.thinking = None;
+    req
+}
+
+#[cfg(unix)]
+fn wait_until_sh_options(release_file: &Path) -> DelegateOptions {
+    let script = format!(
+        r#"read -r _
+printf '%s\n' '{{"type":"response","id":"verity-model","success":true}}'
+read -r _
+printf '%s\n' '{{"type":"response","id":"verity-state","success":true,"data":{{"model":{{"provider":"fixture","id":"model"}}}}}}'
+read -r _
+while [ ! -f "{release}" ]; do sleep 0.02; done
+printf '%s\n' '{{"type":"message_update","delta":"audit ok"}}'
+printf '%s\n' '{{"type":"agent_settled"}}'"#,
+        release = release_file.display()
+    );
+    DelegateOptions {
+        pi_program: Some("/bin/sh".into()),
+        pi_args: vec!["-c".into(), script],
+        providers_json: Some(
+            r#"[{"id":"fixture","base_url":"http://127.0.0.1:1/v1","api":"openai_compatible","models":["model"],"api_key_env":null}]"#
+                .into(),
+        ),
+        cancelled: Arc::new(AtomicBool::new(false)),
+        ..DelegateOptions::default()
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn outcome_claim_prevents_cancel_after_finish_and_forces_cancelled_when_cancel_wins() {
+    use verity_runtime::delegation::{cancel, cancel_with_grace, clear_pending_cancel, PendingCancelStatus};
+
+    // Part (a): cancel after "finish" is claimed must fail and never overwrite outcome-claim.
+    let repo = Repository::new();
+    let task_finished = "claim-finish-wins";
+    let dir_finished = repo
+        .path()
+        .join(".git/verity-delegations")
+        .join(task_finished);
+    let release_finished = repo.path().join("release-finished");
+    let opts_finished = wait_until_sh_options(&release_finished);
+    let req_finished = audit_request(&repo, task_finished);
+    let handle = std::thread::spawn(move || delegate_with_options(req_finished, opts_finished));
+    wait_for(
+        || dir_finished.join("result.json").is_file(),
+        Duration::from_secs(5),
+        "task dir created",
+    );
+    fs::write(dir_finished.join("outcome-claim"), "finish\n").unwrap();
+    let err = cancel(repo.path(), task_finished).unwrap_err();
+    assert!(err.contains("already finished"), "{err}");
+    assert!(!dir_finished.join("cancel-requested").exists());
+    assert!(cancel_with_grace(repo.path(), task_finished, 1000)
+        .unwrap_err()
+        .contains("already finished"));
+    assert_eq!(
+        clear_pending_cancel(repo.path(), task_finished).unwrap(),
+        PendingCancelStatus::AlreadyFinished
+    );
+    fs::write(&release_finished, "go").unwrap();
+    let finished = handle.join().unwrap().unwrap();
+    assert_eq!(finished.lifecycle, Lifecycle::Completed, "{finished:?}");
+    assert_eq!(
+        fs::read_to_string(dir_finished.join("outcome-claim"))
+            .unwrap()
+            .trim(),
+        "finish"
+    );
+
+    // Part (b): cancel winning outcome-claim forces Cancelled outcome.
+    let task_cancelled = "claim-cancel-wins";
+    let dir_cancelled = repo
+        .path()
+        .join(".git/verity-delegations")
+        .join(task_cancelled);
+    let release_cancelled = repo.path().join("release-cancelled");
+    let opts_cancelled = wait_until_sh_options(&release_cancelled);
+    let req_cancelled = audit_request(&repo, task_cancelled);
+    let handle = std::thread::spawn(move || delegate_with_options(req_cancelled, opts_cancelled));
+    wait_for(
+        || dir_cancelled.join("result.json").is_file(),
+        Duration::from_secs(5),
+        "second task dir created",
+    );
+    cancel(repo.path(), task_cancelled).unwrap();
+    assert_eq!(
+        fs::read_to_string(dir_cancelled.join("outcome-claim"))
+            .unwrap()
+            .trim(),
+        "cancel"
+    );
+    assert!(dir_cancelled.join("cancel-requested").is_file());
+    assert_eq!(
+        clear_pending_cancel(repo.path(), task_cancelled).unwrap(),
+        PendingCancelStatus::AlreadyCancelled
+    );
+    fs::write(&release_cancelled, "go").unwrap();
+    let cancelled = handle.join().unwrap().unwrap();
+    assert_eq!(cancelled.lifecycle, Lifecycle::Cancelled, "{cancelled:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn cancel_with_grace_undo_lets_task_complete_and_expiry_promotes_to_cancelled() {
+    use verity_runtime::delegation::{cancel_with_grace, clear_pending_cancel, PendingCancelStatus};
+
+    // Part (a): pending cancel undone within grace window allows normal completion.
+    let repo = Repository::new();
+    let task_undo = "grace-undo";
+    let dir_undo = repo.path().join(".git/verity-delegations").join(task_undo);
+    let release_undo = repo.path().join("release-undo");
+    let opts_undo = wait_until_sh_options(&release_undo);
+    let req_undo = audit_request(&repo, task_undo);
+    let handle = std::thread::spawn(move || delegate_with_options(req_undo, opts_undo));
+    wait_for(
+        || dir_undo.join("result.json").is_file(),
+        Duration::from_secs(5),
+        "undo task active",
+    );
+    cancel_with_grace(repo.path(), task_undo, 5_000).unwrap();
+    assert!(dir_undo.join("cancel-pending").is_file());
+    assert!(
+        cancel_with_grace(repo.path(), task_undo, 5_000)
+            .unwrap_err()
+            .contains("already pending")
+    );
+    assert!(!dir_undo.join("cancel-requested").exists());
+    assert_eq!(
+        clear_pending_cancel(repo.path(), task_undo).unwrap(),
+        PendingCancelStatus::Undone
+    );
+    assert!(!dir_undo.join("cancel-pending").exists());
+    fs::write(&release_undo, "go").unwrap();
+    let undone_result = handle.join().unwrap().unwrap();
+    assert_eq!(
+        undone_result.lifecycle,
+        Lifecycle::Completed,
+        "{undone_result:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(dir_undo.join("outcome-claim"))
+            .unwrap()
+            .trim(),
+        "finish"
+    );
+
+    // Part (b): pending cancel whose grace window expires promotes to Cancelled.
+    let task_expire = "grace-expire";
+    let dir_expire = repo.path().join(".git/verity-delegations").join(task_expire);
+    let release_expire = repo.path().join("release-expire");
+    let opts_expire = wait_until_sh_options(&release_expire);
+    let req_expire = audit_request(&repo, task_expire);
+    let handle = std::thread::spawn(move || delegate_with_options(req_expire, opts_expire));
+    wait_for(
+        || dir_expire.join("result.json").is_file(),
+        Duration::from_secs(5),
+        "expire task active",
+    );
+    cancel_with_grace(repo.path(), task_expire, 150).unwrap();
+    wait_for(
+        || dir_expire.join("cancel-requested").is_file(),
+        Duration::from_secs(5),
+        "grace promoted to cancel-requested",
+    );
+    assert!(!dir_expire.join("cancel-pending").exists());
+    assert_eq!(
+        fs::read_to_string(dir_expire.join("outcome-claim"))
+            .unwrap()
+            .trim(),
+        "cancel"
+    );
+    fs::write(&release_expire, "go").unwrap();
+    let expired_result = handle.join().unwrap().unwrap();
+    assert_eq!(
+        expired_result.lifecycle,
+        Lifecycle::Cancelled,
+        "{expired_result:?}"
+    );
+}
+
+

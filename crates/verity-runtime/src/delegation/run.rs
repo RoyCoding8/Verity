@@ -1,4 +1,7 @@
-use super::locks::{with_cleanup_git, CancellationMonitor};
+use super::locks::{
+    claim_outcome, with_cleanup_git, CancellationMonitor, OutcomeClaim, CANCEL_PENDING_FILE,
+    CANCEL_REQUESTED_FILE,
+};
 use super::storage::{
     atomic_write, private_directory, repository, reserve_task_directory, task_dir,
     TranscriptBuilder,
@@ -205,8 +208,11 @@ pub fn delegate_with_options(
         }
     }
     drop(cancellation);
-    if directory.join("cancel-requested").is_file() {
+    let claimed = claim_outcome(&directory, OutcomeClaim::Finish)?;
+    if claimed == OutcomeClaim::Cancel || directory.join(CANCEL_REQUESTED_FILE).is_file() {
         options.cancelled.store(true, Ordering::Relaxed);
+    } else {
+        let _ = fs::remove_file(directory.join(CANCEL_PENDING_FILE));
     }
     let abort = match deadline.abort_signal(&options.cancelled) {
         AbortSignal::None if worker_timed_out => AbortSignal::TimedOut,

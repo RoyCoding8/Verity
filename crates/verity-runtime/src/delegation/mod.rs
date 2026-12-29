@@ -11,8 +11,9 @@ use verity_core::TaskId;
 
 pub use run::delegate_with_options;
 pub use storage::{
-    cancel, cleanup, list_results, list_results_with_errors, load_result, load_transcript,
-    try_load_result, UnreadableTaskResult,
+    cancel, cancel_with_grace, cleanup, clear_pending_cancel, list_results,
+    list_results_with_errors, load_result, load_transcript, try_load_result, PendingCancelStatus,
+    UnreadableTaskResult,
 };
 pub use verification_store::{
     AuditEvent, EdgeEndpoint, EdgeKind, EdgeSpec, EventKind, ObjectEdge, ObjectKind,

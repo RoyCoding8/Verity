@@ -3,18 +3,19 @@
 EXTENDS Naturals
 
 VARIABLES dir, worktree, ref, activeLock, cleanupLock, result, cleanedUp,
-          cancelRequested, cleanupCrashed, runState, wakeQueued, wakeCount,
-          wasBackgrounded
+          cancelRequested, cancelPending, outcomeClaim, latch,
+          cleanupCrashed, runState, wakeQueued, wakeCount, wasBackgrounded
 
 vars == <<dir, worktree, ref, activeLock, cleanupLock, result, cleanedUp,
-          cancelRequested, cleanupCrashed, runState, wakeQueued, wakeCount,
-          wasBackgrounded>>
+          cancelRequested, cancelPending, outcomeClaim, latch,
+          cleanupCrashed, runState, wakeQueued, wakeCount, wasBackgrounded>>
 
 DirStates == {"None", "Partial", "Committed"}
 ResourceStates == {"None", "Present", "Removed"}
 ActiveLockStates == {"Free", "Held", "StaleCrash"}
 CleanupLockStates == {"Free", "Held"}
 ResultStates == {"None", "Completed", "Failed", "Cancelled", "TimedOut"}
+OutcomeClaimStates == {"None", "Finish", "Cancel"}
 RunStates == {"Foreground", "Backgrounded", "CompletedPendingWake", "Notified"}
 
 Init ==
@@ -26,6 +27,9 @@ Init ==
     /\ result = "None"
     /\ cleanedUp = FALSE
     /\ cancelRequested = FALSE
+    /\ cancelPending = FALSE
+    /\ outcomeClaim = "None"
+    /\ latch = FALSE
     /\ cleanupCrashed = FALSE
     /\ runState = "Foreground"
     /\ wakeQueued = FALSE
@@ -42,6 +46,9 @@ ReserveTaskDir ==
     /\ ref' = "None"
     /\ activeLock' = "Free"
     /\ cancelRequested' = FALSE
+    /\ cancelPending' = FALSE
+    /\ outcomeClaim' = "None"
+    /\ latch' = FALSE
     /\ runState' = "Foreground"
     /\ wakeQueued' = FALSE
     /\ wakeCount' = 0
@@ -55,8 +62,9 @@ StartController ==
     /\ result = "None"
     /\ activeLock' = "Held"
     /\ UNCHANGED <<dir, worktree, ref, cleanupLock, result, cleanedUp,
-                   cancelRequested, cleanupCrashed, runState, wakeQueued,
-                   wakeCount, wasBackgrounded>>
+                   cancelRequested, cancelPending, outcomeClaim, latch,
+                   cleanupCrashed, runState, wakeQueued, wakeCount,
+                   wasBackgrounded>>
 
 CreateWorktreeAndRef ==
     /\ dir = "Partial"
@@ -67,8 +75,9 @@ CreateWorktreeAndRef ==
     /\ worktree' = "Present"
     /\ ref' = "Present"
     /\ UNCHANGED <<dir, activeLock, cleanupLock, result, cleanedUp,
-                   cancelRequested, cleanupCrashed, runState, wakeQueued,
-                   wakeCount, wasBackgrounded>>
+                   cancelRequested, cancelPending, outcomeClaim, latch,
+                   cleanupCrashed, runState, wakeQueued, wakeCount,
+                   wasBackgrounded>>
 
 BackgroundTask ==
     /\ activeLock = "Held"
@@ -77,13 +86,57 @@ BackgroundTask ==
     /\ runState' = "Backgrounded"
     /\ wasBackgrounded' = TRUE
     /\ UNCHANGED <<dir, worktree, ref, activeLock, cleanupLock, result,
-                   cleanedUp, cancelRequested, cleanupCrashed, wakeQueued,
-                   wakeCount>>
+                   cleanedUp, cancelRequested, cancelPending, outcomeClaim,
+                   latch, cleanupCrashed, wakeQueued, wakeCount>>
+
+RequestPendingCancel ==
+    /\ activeLock = "Held"
+    /\ outcomeClaim = "None"
+    /\ ~cancelPending
+    /\ ~cancelRequested
+    /\ cancelPending' = TRUE
+    /\ UNCHANGED <<dir, worktree, ref, activeLock, cleanupLock, result,
+                   cleanedUp, cancelRequested, outcomeClaim, latch,
+                   cleanupCrashed, runState, wakeQueued, wakeCount,
+                   wasBackgrounded>>
+
+ClearPendingCancel ==
+    /\ cancelPending
+    /\ cancelPending' = FALSE
+    /\ UNCHANGED <<dir, worktree, ref, activeLock, cleanupLock, result,
+                   cleanedUp, cancelRequested, outcomeClaim, latch,
+                   cleanupCrashed, runState, wakeQueued, wakeCount,
+                   wasBackgrounded>>
+
+PromotePendingCancel ==
+    /\ activeLock = "Held"
+    /\ cancelPending
+    /\ outcomeClaim = "None"
+    /\ outcomeClaim' = "Cancel"
+    /\ cancelRequested' = TRUE
+    /\ cancelPending' = FALSE
+    /\ latch' = TRUE
+    /\ UNCHANGED <<dir, worktree, ref, activeLock, cleanupLock, result,
+                   cleanedUp, cleanupCrashed, runState, wakeQueued, wakeCount,
+                   wasBackgrounded>>
+
+DiscardPendingCancelAfterFinish ==
+    /\ cancelPending
+    /\ outcomeClaim = "Finish"
+    /\ cancelPending' = FALSE
+    /\ UNCHANGED <<dir, worktree, ref, activeLock, cleanupLock, result,
+                   cleanedUp, cancelRequested, outcomeClaim, latch,
+                   cleanupCrashed, runState, wakeQueued, wakeCount,
+                   wasBackgrounded>>
 
 RequestCancel ==
     /\ activeLock = "Held"
+    /\ outcomeClaim \in {"None", "Cancel"}
     /\ ~cancelRequested
+    /\ outcomeClaim' = "Cancel"
     /\ cancelRequested' = TRUE
+    /\ cancelPending' = FALSE
+    /\ latch' = TRUE
     /\ UNCHANGED <<dir, worktree, ref, activeLock, cleanupLock, result,
                    cleanedUp, cleanupCrashed, runState, wakeQueued, wakeCount,
                    wasBackgrounded>>
@@ -92,14 +145,19 @@ FinishController ==
     /\ dir = "Partial"
     /\ activeLock = "Held"
     /\ result = "None"
+    /\ LET claim == IF outcomeClaim = "None" THEN "Finish" ELSE outcomeClaim
+       IN /\ outcomeClaim' = claim
+          /\ cancelPending' = IF claim = "Finish" THEN FALSE ELSE cancelPending
+          /\ result' \in IF (claim = "Cancel" \/ cancelRequested)
+                         THEN {"Cancelled"}
+                         ELSE {"Completed", "Failed", "TimedOut"}
     /\ dir' = "Committed"
     /\ activeLock' = "Free"
-    /\ result' \in IF cancelRequested THEN {"Cancelled"} ELSE {"Completed", "Failed", "TimedOut"}
     /\ runState' = IF runState = "Backgrounded" THEN "CompletedPendingWake" ELSE "Notified"
     /\ wakeQueued' = (runState = "Backgrounded")
     /\ wakeCount' = IF runState = "Backgrounded" THEN wakeCount ELSE wakeCount + 1
     /\ UNCHANGED <<worktree, ref, cleanupLock, cleanedUp, cancelRequested,
-                   cleanupCrashed, wasBackgrounded>>
+                   latch, cleanupCrashed, wasBackgrounded>>
 
 DrainWakeBatch ==
     /\ runState = "CompletedPendingWake"
@@ -108,14 +166,16 @@ DrainWakeBatch ==
     /\ wakeQueued' = FALSE
     /\ wakeCount' = wakeCount + 1
     /\ UNCHANGED <<dir, worktree, ref, activeLock, cleanupLock, result,
-                   cleanedUp, cancelRequested, cleanupCrashed, wasBackgrounded>>
+                   cleanedUp, cancelRequested, cancelPending, outcomeClaim,
+                   latch, cleanupCrashed, wasBackgrounded>>
 
 ControllerCrash ==
     /\ activeLock = "Held"
     /\ activeLock' = "StaleCrash"
     /\ UNCHANGED <<dir, worktree, ref, cleanupLock, result, cleanedUp,
-                   cancelRequested, cleanupCrashed, runState, wakeQueued,
-                   wakeCount, wasBackgrounded>>
+                   cancelRequested, cancelPending, outcomeClaim, latch,
+                   cleanupCrashed, runState, wakeQueued, wakeCount,
+                   wasBackgrounded>>
 
 CleanupAcquire ==
     /\ dir = "Committed"
@@ -126,8 +186,9 @@ CleanupAcquire ==
     /\ (worktree # "None" \/ ref # "None")
     /\ cleanupLock' = "Held"
     /\ UNCHANGED <<dir, worktree, ref, activeLock, result, cleanedUp,
-                   cancelRequested, cleanupCrashed, runState, wakeQueued,
-                   wakeCount, wasBackgrounded>>
+                   cancelRequested, cancelPending, outcomeClaim, latch,
+                   cleanupCrashed, runState, wakeQueued, wakeCount,
+                   wasBackgrounded>>
 
 CleanupRemoveWorktree ==
     /\ cleanupLock = "Held"
@@ -135,8 +196,9 @@ CleanupRemoveWorktree ==
     /\ worktree = "Present"
     /\ worktree' = "Removed"
     /\ UNCHANGED <<dir, ref, activeLock, cleanupLock, result, cleanedUp,
-                   cancelRequested, cleanupCrashed, runState, wakeQueued,
-                   wakeCount, wasBackgrounded>>
+                   cancelRequested, cancelPending, outcomeClaim, latch,
+                   cleanupCrashed, runState, wakeQueued, wakeCount,
+                   wasBackgrounded>>
 
 CleanupDeleteRef ==
     /\ cleanupLock = "Held"
@@ -145,8 +207,9 @@ CleanupDeleteRef ==
     /\ ref = "Present"
     /\ ref' = "Removed"
     /\ UNCHANGED <<dir, worktree, activeLock, cleanupLock, result, cleanedUp,
-                   cancelRequested, cleanupCrashed, runState, wakeQueued,
-                   wakeCount, wasBackgrounded>>
+                   cancelRequested, cancelPending, outcomeClaim, latch,
+                   cleanupCrashed, runState, wakeQueued, wakeCount,
+                   wasBackgrounded>>
 
 CleanupMarkDone ==
     /\ cleanupLock = "Held"
@@ -156,8 +219,9 @@ CleanupMarkDone ==
     /\ cleanedUp' = TRUE
     /\ cleanupLock' = "Free"
     /\ activeLock' = "Free"
-    /\ UNCHANGED <<dir, worktree, ref, result, cancelRequested, cleanupCrashed,
-                   runState, wakeQueued, wakeCount, wasBackgrounded>>
+    /\ UNCHANGED <<dir, worktree, ref, result, cancelRequested, cancelPending,
+                   outcomeClaim, latch, cleanupCrashed, runState, wakeQueued,
+                   wakeCount, wasBackgrounded>>
 
 CleanupCrash ==
     /\ cleanupLock = "Held"
@@ -165,14 +229,18 @@ CleanupCrash ==
     /\ cleanupLock' = "Free"
     /\ cleanupCrashed' = (cleanupCrashed \/ (worktree = "Removed" /\ ref = "Present"))
     /\ UNCHANGED <<dir, worktree, ref, activeLock, result, cleanedUp,
-                   cancelRequested, runState, wakeQueued, wakeCount,
-                   wasBackgrounded>>
+                   cancelRequested, cancelPending, outcomeClaim, latch,
+                   runState, wakeQueued, wakeCount, wasBackgrounded>>
 
 Next ==
     \/ ReserveTaskDir
     \/ StartController
     \/ CreateWorktreeAndRef
     \/ BackgroundTask
+    \/ RequestPendingCancel
+    \/ ClearPendingCancel
+    \/ PromotePendingCancel
+    \/ DiscardPendingCancelAfterFinish
     \/ RequestCancel
     \/ FinishController
     \/ DrainWakeBatch
@@ -194,6 +262,9 @@ TypeOK ==
     /\ result \in ResultStates
     /\ cleanedUp \in BOOLEAN
     /\ cancelRequested \in BOOLEAN
+    /\ cancelPending \in BOOLEAN
+    /\ outcomeClaim \in OutcomeClaimStates
+    /\ latch \in BOOLEAN
     /\ cleanupCrashed \in BOOLEAN
     /\ runState \in RunStates
     /\ wakeQueued \in BOOLEAN
@@ -223,6 +294,12 @@ NoLostCompletion ==
 
 CancelWins ==
     (cancelRequested /\ result # "None") => result = "Cancelled"
+
+LatchOnlyFromCommit ==
+    latch => (outcomeClaim = "Cancel" /\ cancelRequested)
+
+PendingNeverCommitted ==
+    (cancelPending /\ ~cancelRequested) => ~latch
 
 ResultImmutable ==
     [][result # "None" => result' = result]_vars

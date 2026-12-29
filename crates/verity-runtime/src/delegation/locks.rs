@@ -133,6 +133,100 @@ fn legacy_controller_alive(pid: u32) -> Result<bool, String> {
 }
 
 
+pub(super) const OUTCOME_CLAIM_FILE: &str = "outcome-claim";
+pub(super) const CANCEL_REQUESTED_FILE: &str = "cancel-requested";
+pub(super) const CANCEL_PENDING_FILE: &str = "cancel-pending";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum OutcomeClaim {
+    Finish,
+    Cancel,
+}
+
+impl OutcomeClaim {
+    fn as_marker(self) -> &'static [u8] {
+        match self {
+            Self::Finish => b"finish\n",
+            Self::Cancel => b"cancel\n",
+        }
+    }
+
+    fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "finish" => Some(Self::Finish),
+            "cancel" => Some(Self::Cancel),
+            _ => None,
+        }
+    }
+}
+
+pub(super) fn read_outcome_claim(directory: &Path) -> Result<Option<OutcomeClaim>, String> {
+    let path = directory.join(OUTCOME_CLAIM_FILE);
+    let raw = match fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(io(error)),
+    };
+    OutcomeClaim::parse(&raw)
+        .map(Some)
+        .ok_or_else(|| format!("invalid outcome-claim marker: {:?}", raw.trim()))
+}
+
+pub(super) fn claim_outcome(directory: &Path, claim: OutcomeClaim) -> Result<OutcomeClaim, String> {
+    let path = directory.join(OUTCOME_CLAIM_FILE);
+    match OpenOptions::new().write(true).create_new(true).open(&path) {
+        Ok(mut file) => {
+            file.write_all(claim.as_marker())
+                .and_then(|_| file.sync_all())
+                .map_err(io)?;
+            Ok(claim)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            // Brief retry if another thread just created the file before writing its bytes.
+            for attempt in 0..20 {
+                match fs::read_to_string(&path) {
+                    Ok(raw) if raw.trim().is_empty() && attempt < 19 => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Ok(raw) => {
+                        return OutcomeClaim::parse(&raw).ok_or_else(|| {
+                            format!("invalid outcome-claim marker: {:?}", raw.trim())
+                        });
+                    }
+                    Err(read_err) => return Err(io(read_err)),
+                }
+            }
+            Err("outcome-claim marker remained empty".into())
+        }
+        Err(error) => Err(io(error)),
+    }
+}
+
+pub(super) fn write_cancel_requested(directory: &Path) -> Result<(), String> {
+    match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(directory.join(CANCEL_REQUESTED_FILE))
+    {
+        Ok(mut file) => file
+            .write_all(b"requested\n")
+            .and_then(|_| file.sync_all())
+            .map_err(io),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(io(error)),
+    }
+}
+
+fn parse_pending_cancel(raw: &str) -> Option<(String, u64)> {
+    let value: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let nonce = value.get("nonce")?.as_str()?.to_owned();
+    let grace_ms = value.get("grace_ms")?.as_u64()?;
+    if nonce.is_empty() {
+        return None;
+    }
+    Some((nonce, grace_ms))
+}
+
 pub(super) struct CancellationMonitor {
     finished: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -141,12 +235,48 @@ impl CancellationMonitor {
     pub(super) fn start(directory: &Path, cancelled: Arc<AtomicBool>) -> Self {
         let finished = Arc::new(AtomicBool::new(false));
         let stopped = finished.clone();
-        let marker = directory.join("cancel-requested");
+        let dir = directory.to_path_buf();
+        let marker = dir.join(CANCEL_REQUESTED_FILE);
+        let pending = dir.join(CANCEL_PENDING_FILE);
         let thread = std::thread::spawn(move || {
+            let mut pending_seen: Option<(String, Instant)> = None;
             while !stopped.load(Ordering::Relaxed) {
                 if marker.exists() {
                     cancelled.store(true, Ordering::Relaxed);
                     return;
+                }
+                match fs::read_to_string(&pending) {
+                    Ok(raw) => {
+                        if let Some((nonce, grace_ms)) = parse_pending_cancel(&raw) {
+                            let seen_at = match &pending_seen {
+                                Some((seen_nonce, instant)) if seen_nonce == &nonce => *instant,
+                                _ => {
+                                    let now = Instant::now();
+                                    pending_seen = Some((nonce, now));
+                                    now
+                                }
+                            };
+                            if seen_at.elapsed() >= Duration::from_millis(grace_ms) {
+                                match claim_outcome(&dir, OutcomeClaim::Cancel) {
+                                    Ok(OutcomeClaim::Cancel) => {
+                                        let _ = write_cancel_requested(&dir);
+                                        let _ = fs::remove_file(&pending);
+                                        cancelled.store(true, Ordering::Relaxed);
+                                        return;
+                                    }
+                                    Ok(OutcomeClaim::Finish) => {
+                                        let _ = fs::remove_file(&pending);
+                                        pending_seen = None;
+                                    }
+                                    Err(_) => {}
+                                }
+                            }
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        pending_seen = None;
+                    }
+                    Err(_) => {}
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }

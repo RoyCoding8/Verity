@@ -1,4 +1,7 @@
-use super::locks::{controller_active, with_cleanup_git, ActiveTask};
+use super::locks::{
+    claim_outcome, controller_active, read_outcome_claim, with_cleanup_git, write_cancel_requested,
+    ActiveTask, OutcomeClaim, CANCEL_PENDING_FILE,
+};
 use super::verification_store::{
     EdgeEndpoint, EdgeKind, EdgeSpec, EventKind, ObjectKind, ParentBindingRequirement,
     PublishRequest, VerificationStore,
@@ -260,10 +263,17 @@ pub fn load_result(repo: &Path, task_id: &str) -> Result<DelegationResult, Strin
         .ok_or_else(|| format!("delegation result not found for task '{task_id}'"))
 }
 
-pub fn cancel(repo: &Path, task_id: &str) -> Result<(), String> {
-    let repo = repository(repo)?;
-    let root = storage(&repo)?;
-    let directory = task_directory(&repo, task_id)?;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingCancelStatus {
+    Undone,
+    AlreadyCancelled,
+    AlreadyFinished,
+    NotPending,
+}
+
+fn validate_active_task_for_cancel(repo: &Path, task_id: &str) -> Result<PathBuf, String> {
+    let root = storage(repo)?;
+    let directory = task_directory(repo, task_id)?;
     if !has_exact_task_dir(&root, task_id)? || !controller_active(&directory.join("active"))? {
         return Err("task is not active".into());
     }
@@ -273,16 +283,88 @@ pub fn cancel(repo: &Path, task_id: &str) -> Result<(), String> {
             return Err("result task identity mismatch".into());
         }
     }
-    match OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(directory.join("cancel-requested"))
-    {
-        Ok(mut file) => file
-            .write_all(b"requested\n")
+    Ok(directory)
+}
+
+fn next_cancel_nonce() -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{}-{nanos}-{seq}", std::process::id())
+}
+
+pub fn cancel(repo: &Path, task_id: &str) -> Result<(), String> {
+    let repo = repository(repo)?;
+    let directory = validate_active_task_for_cancel(&repo, task_id)?;
+    match claim_outcome(&directory, OutcomeClaim::Cancel)? {
+        OutcomeClaim::Cancel => {
+            write_cancel_requested(&directory)?;
+            let _ = fs::remove_file(directory.join(CANCEL_PENDING_FILE));
+            Ok(())
+        }
+        OutcomeClaim::Finish => Err("task already finished".into()),
+    }
+}
+
+pub fn cancel_with_grace(repo: &Path, task_id: &str, grace_ms: u64) -> Result<(), String> {
+    if grace_ms == 0 {
+        return cancel(repo, task_id);
+    }
+    let repo = repository(repo)?;
+    let directory = validate_active_task_for_cancel(&repo, task_id)?;
+    if let Some(claim) = read_outcome_claim(&directory)? {
+        return match claim {
+            OutcomeClaim::Finish => Err("task already finished".into()),
+            OutcomeClaim::Cancel => Err("cancel already committed".into()),
+        };
+    }
+    let pending = directory.join(CANCEL_PENDING_FILE);
+    if pending.exists() {
+        return Err("cancel is already pending".into());
+    }
+    let nonce = next_cancel_nonce();
+    let payload = serde_json::json!({
+        "nonce": nonce,
+        "grace_ms": grace_ms,
+    })
+    .to_string();
+    let temp = directory.join(format!("{CANCEL_PENDING_FILE}.tmp-{nonce}"));
+    let result = (|| -> Result<(), String> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+            .map_err(io)?;
+        file.write_all(payload.as_bytes())
             .and_then(|_| file.sync_all())
-            .map_err(io),
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+            .map_err(io)?;
+        drop(file);
+        if pending.exists() {
+            return Err("cancel is already pending".into());
+        }
+        fs::rename(&temp, &pending).map_err(io)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
+
+pub fn clear_pending_cancel(repo: &Path, task_id: &str) -> Result<PendingCancelStatus, String> {
+    let repo = repository(repo)?;
+    let directory = task_directory(&repo, task_id)?;
+    match fs::remove_file(directory.join(CANCEL_PENDING_FILE)) {
+        Ok(()) => Ok(PendingCancelStatus::Undone),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            match read_outcome_claim(&directory)? {
+                Some(OutcomeClaim::Cancel) => Ok(PendingCancelStatus::AlreadyCancelled),
+                Some(OutcomeClaim::Finish) => Ok(PendingCancelStatus::AlreadyFinished),
+                None => Ok(PendingCancelStatus::NotPending),
+            }
+        }
         Err(error) => Err(io(error)),
     }
 }
