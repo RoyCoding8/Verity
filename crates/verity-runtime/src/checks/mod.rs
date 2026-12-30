@@ -326,7 +326,11 @@ impl IsolatedCargoHome {
 impl Drop for IsolatedCargoHome {
     fn drop(&mut self) {
         for cache_dir in ["registry", "git"] {
-            let _ = fs::remove_dir(self.path.join(cache_dir));
+            let link = self.path.join(cache_dir);
+            #[cfg(unix)]
+            let _ = fs::remove_file(&link);
+            #[cfg(windows)]
+            let _ = fs::remove_dir(&link);
         }
         let _ = fs::remove_dir_all(&self.path);
     }

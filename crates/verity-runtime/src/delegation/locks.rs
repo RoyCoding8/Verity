@@ -135,7 +135,7 @@ fn legacy_controller_alive(pid: u32) -> Result<bool, String> {
 pub(super) const OUTCOME_CLAIM_FILE: &str = "outcome-claim";
 pub(super) const CANCEL_REQUESTED_FILE: &str = "cancel-requested";
 pub(super) const CANCEL_PENDING_FILE: &str = "cancel-pending";
-const CANCEL_PROMOTING_FILE: &str = "cancel-promoting";
+pub(super) const CANCEL_PROMOTING_FILE: &str = "cancel-promoting";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum OutcomeClaim {

@@ -545,20 +545,29 @@ const BANNED_WORKER_CFGS: &[&str] = &[
     "kani",
 ];
 
-fn worker_cfg_open(tokens: &[(&str, usize)], i: usize) -> Option<usize> {
+fn worker_cfg_open(
+    tokens: &[(&str, usize)],
+    i: usize,
+) -> Option<(usize, &'static str, &'static str)> {
     let at = |k: usize, want: &str| tokens.get(k).is_some_and(|(t, _)| *t == want);
-    let open = if tokens[i].0 == "#" {
+    if tokens[i].0 == "#" {
         let bracket = if at(i + 1, "!") { i + 2 } else { i + 1 };
         if !at(bracket, "[") || !(at(bracket + 1, "cfg") || at(bracket + 1, "cfg_attr")) {
             return None;
         }
-        bracket + 2
-    } else if tokens[i].0 == "cfg" && at(i + 1, "!") {
-        i + 2
-    } else {
-        return None;
-    };
-    at(open, "(").then_some(open)
+        let open = bracket + 2;
+        return at(open, "(").then_some((open, "(", ")"));
+    }
+    if tokens[i].0 == "cfg" && at(i + 1, "!") {
+        let open = i + 2;
+        return match tokens.get(open).map(|(t, _)| *t) {
+            Some("(") => Some((open, "(", ")")),
+            Some("[") => Some((open, "[", "]")),
+            Some("{") => Some((open, "{", "}")),
+            _ => None,
+        };
+    }
+    None
 }
 
 /// Reject checker-specific predicates in `cfg`, `cfg_attr`, and `cfg!` in worker-editable files.
@@ -569,7 +578,7 @@ pub fn hygiene_lint_worker_cfg(rel_path: &str, source: &str) -> HygieneReport {
     let mut i = 0usize;
 
     while i < tokens.len() {
-        let Some(open) = worker_cfg_open(&tokens, i) else {
+        let Some((open, open_delim, close_delim)) = worker_cfg_open(&tokens, i) else {
             i += 1;
             continue;
         };
@@ -578,8 +587,8 @@ pub fn hygiene_lint_worker_cfg(rel_path: &str, source: &str) -> HygieneReport {
         while j < tokens.len() && depth > 0 {
             let (tok, line) = tokens[j];
             match tok {
-                "(" => depth += 1,
-                ")" => depth -= 1,
+                t if t == open_delim => depth += 1,
+                t if t == close_delim => depth -= 1,
                 _ if BANNED_WORKER_CFGS.contains(&tok) => {
                     violations.push(HygieneViolation {
                         rule: "no-worker-checker-cfg".into(),
@@ -669,6 +678,9 @@ mod tests {
             ),
             ("fn f() -> bool { cfg!(all(test, not(kani))) }", true),
             ("fn f() -> bool { cfg ! ( verus_only ) }", true),
+            ("fn f() -> bool { cfg!{ verus_keep_ghost } }", true),
+            ("fn f() -> bool { cfg![kani] }", true),
+            ("fn f() -> bool { std::cfg!(verus_only) }", true),
             ("#[cfg(feature = \"verus_only\")] fn f() {}", false),
             ("fn f() -> bool { cfg!(feature = \"kani\") }", false),
             ("fn f() -> bool { cfg!(kani_helper) }", false),

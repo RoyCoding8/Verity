@@ -1,6 +1,6 @@
 use super::locks::{
     claim_outcome, controller_active, publish_new_file, read_outcome_claim, with_cleanup_git,
-    write_cancel_requested, ActiveTask, OutcomeClaim, CANCEL_PENDING_FILE,
+    write_cancel_requested, ActiveTask, OutcomeClaim, CANCEL_PENDING_FILE, CANCEL_PROMOTING_FILE,
 };
 use super::verification_store::{
     EdgeEndpoint, EdgeKind, EdgeSpec, EventKind, ObjectKind, ParentBindingRequirement,
@@ -348,6 +348,9 @@ pub fn clear_pending_cancel(repo: &Path, task_id: &str) -> Result<PendingCancelS
         Some(OutcomeClaim::Cancel) => PendingCancelStatus::AlreadyCancelled,
         Some(OutcomeClaim::Finish) => PendingCancelStatus::AlreadyFinished,
         None if removed => PendingCancelStatus::Undone,
+        None if directory.join(CANCEL_PROMOTING_FILE).exists() => {
+            PendingCancelStatus::AlreadyCancelled
+        }
         None => PendingCancelStatus::NotPending,
     })
 }

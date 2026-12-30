@@ -101,9 +101,17 @@ pub(super) fn lake_default_roots(lakefile: &str) -> BTreeSet<String> {
         .filter_map(toml::Value::as_table)
         .filter_map(|lib| Some((lib.get("name")?.as_str()?, lib)))
         .filter(|(name, _)| defaults.iter().any(|d| d == name))
-        .flat_map(|(name, lib)| match strings(lib.get("roots")) {
-            roots if roots.is_empty() => vec![name.to_owned()],
-            roots => roots,
+        .flat_map(|(name, lib)| match lib.get("roots") {
+            None => vec![name.to_owned()],
+            Some(value) => value
+                .as_array()
+                .and_then(|items| {
+                    items
+                        .iter()
+                        .map(|v| v.as_str().map(str::to_owned))
+                        .collect::<Option<Vec<_>>>()
+                })
+                .unwrap_or_default(),
         })
         .collect()
 }

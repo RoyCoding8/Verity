@@ -293,7 +293,8 @@ pub fn run_test(context: &CheckContext<'_>, check: &TestCheck, index: usize) -> 
                 fs::write(&script, include_str!("../../resources/test-python.py"))
                     .map_err(|e| e.to_string())?;
                 let mut cmd = command(&python, &external_native_path(&project));
-                cmd.args(["-I", "-B"])
+                cmd.env("PYTHONDONTWRITEBYTECODE", "1")
+                    .args(["-I", "-B"])
                     .arg(external_native_path(&script))
                     .arg(if check.adapter == TestAdapter::Pytest {
                         "pytest"
