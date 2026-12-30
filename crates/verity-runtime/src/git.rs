@@ -351,6 +351,82 @@ pub fn create_scratch_checkout(
     Ok(dest.to_path_buf())
 }
 
+pub fn clean_ignored(checkout: &Path) -> Result<(), GitError> {
+    require_git_ok(checkout, &["clean", "-fdX"])?;
+    Ok(())
+}
+
+fn core_symlinks_disabled(checkout: &Path) -> Result<bool, GitError> {
+    let out = run_git(checkout, &["config", "--get", "core.symlinks"])?;
+    match out.status.code() {
+        Some(0) => Ok(String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .eq_ignore_ascii_case("false")),
+        Some(1) => Ok(false),
+        code => Err(GitError::CommandFailed {
+            args: vec!["config".into(), "--get".into(), "core.symlinks".into()],
+            code,
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        }),
+    }
+}
+
+fn git_blob_sha1_hex(bytes: &[u8]) -> String {
+    let header = format!("blob {}\0", bytes.len());
+    let total_len = header.len() + bytes.len();
+    let mut data = Vec::with_capacity(total_len + 72);
+    data.extend_from_slice(header.as_bytes());
+    data.extend_from_slice(bytes);
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    data.push(0x80);
+    while (data.len() % 64) != 56 {
+        data.push(0);
+    }
+    data.extend_from_slice(&bit_len.to_be_bytes());
+
+    let mut h0: u32 = 0x6745_2301;
+    let mut h1: u32 = 0xEFCD_AB89;
+    let mut h2: u32 = 0x98BA_DCFE;
+    let mut h3: u32 = 0x1032_5476;
+    let mut h4: u32 = 0xC3D2_E1F0;
+
+    for chunk in data.chunks_exact(64) {
+        let mut w = [0u32; 80];
+        for (i, word) in chunk.chunks_exact(4).enumerate() {
+            w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e) = (h0, h1, h2, h3, h4);
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999),
+                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
+                _ => (b ^ c ^ d, 0xCA62_C1D6),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h0 = h0.wrapping_add(a);
+        h1 = h1.wrapping_add(b);
+        h2 = h2.wrapping_add(c);
+        h3 = h3.wrapping_add(d);
+        h4 = h4.wrapping_add(e);
+    }
+    format!("{h0:08x}{h1:08x}{h2:08x}{h3:08x}{h4:08x}")
+}
+
 pub fn verify_checkout_integrity(checkout: &Path, expected: &CommitOid) -> Result<(), GitError> {
     if read_ref(checkout, "HEAD")?.as_ref() != Some(expected) {
         return Err(GitError::InvalidOutput(
@@ -367,7 +443,7 @@ pub fn verify_checkout_integrity(checkout: &Path, expected: &CommitOid) -> Resul
         ));
     }
     let tree = require_git_ok(checkout, &["ls-tree", "-r", "-z", expected.as_str()])?;
-    let mut regular_files: Vec<(String, String)> = Vec::new();
+    let mut symlinks_disabled: Option<bool> = None;
     for entry in tree.split(|&b| b == 0).filter(|e| !e.is_empty()) {
         let Some(tab_pos) = entry.iter().position(|&b| b == b'\t') else {
             return Err(GitError::InvalidOutput("malformed ls-tree entry".into()));
@@ -386,6 +462,35 @@ pub fn verify_checkout_integrity(checkout: &Path, expected: &CommitOid) -> Resul
         let Some(oid) = parts.next() else {
             return Err(GitError::InvalidOutput("missing ls-tree oid".into()));
         };
+        if mode == "160000" && kind == "commit" {
+            let disk_path = checkout.join(rel);
+            match std::fs::symlink_metadata(&disk_path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    return Err(GitError::InvalidOutput(format!(
+                        "failed to inspect gitlink '{rel}': {e}"
+                    )));
+                }
+                Ok(meta) => {
+                    if !meta.file_type().is_dir() {
+                        return Err(GitError::InvalidOutput(format!(
+                            "checker gitlink '{rel}' is not an empty directory; verdict rejected"
+                        )));
+                    }
+                    let mut entries = std::fs::read_dir(&disk_path).map_err(|e| {
+                        GitError::InvalidOutput(format!(
+                            "failed to read gitlink directory '{rel}': {e}"
+                        ))
+                    })?;
+                    if entries.next().is_some() {
+                        return Err(GitError::InvalidOutput(format!(
+                            "checker gitlink '{rel}' contains entries; verdict rejected"
+                        )));
+                    }
+                    continue;
+                }
+            }
+        }
         if kind != "blob" {
             continue;
         }
@@ -393,33 +498,45 @@ pub fn verify_checkout_integrity(checkout: &Path, expected: &CommitOid) -> Resul
         let meta = std::fs::symlink_metadata(&disk_path)
             .map_err(|e| GitError::InvalidOutput(format!("missing checkout entry '{rel}': {e}")))?;
         if mode == "120000" {
-            if !meta.file_type().is_symlink() {
+            let target_bytes = if meta.file_type().is_symlink() {
+                let target = std::fs::read_link(&disk_path)
+                    .map_err(|e| GitError::Io(format!("read_link failed for '{rel}': {e}")))?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::ffi::OsStrExt;
+                    target.as_os_str().as_bytes().to_vec()
+                }
+                #[cfg(not(unix))]
+                {
+                    target
+                        .to_str()
+                        .ok_or_else(|| GitError::InvalidOutput("non-UTF-8 symlink target".into()))?
+                        .as_bytes()
+                        .to_vec()
+                }
+            } else if meta.file_type().is_file() {
+                let disabled = match symlinks_disabled {
+                    Some(val) => val,
+                    None => {
+                        let val = core_symlinks_disabled(checkout)?;
+                        symlinks_disabled = Some(val);
+                        val
+                    }
+                };
+                if !disabled {
+                    return Err(GitError::InvalidOutput(format!(
+                        "checker entry '{rel}' is no longer a symlink; verdict rejected"
+                    )));
+                }
+                std::fs::read(&disk_path).map_err(|e| {
+                    GitError::Io(format!("failed to read symlink file '{rel}': {e}"))
+                })?
+            } else {
                 return Err(GitError::InvalidOutput(format!(
                     "checker entry '{rel}' is no longer a symlink; verdict rejected"
                 )));
-            }
-            let target = std::fs::read_link(&disk_path)
-                .map_err(|e| GitError::Io(format!("read_link failed for '{rel}': {e}")))?;
-            #[cfg(unix)]
-            let target_bytes = {
-                use std::os::unix::ffi::OsStrExt;
-                target.as_os_str().as_bytes().to_vec()
             };
-            #[cfg(not(unix))]
-            let target_bytes = target
-                .to_str()
-                .ok_or_else(|| GitError::InvalidOutput("non-UTF-8 symlink target".into()))?
-                .as_bytes()
-                .to_vec();
-            let out = run_git_with_stdin(checkout, &["hash-object", "--stdin"], target_bytes)?;
-            if !out.status.success() {
-                return Err(GitError::CommandFailed {
-                    args: vec!["hash-object".into(), "--stdin".into()],
-                    code: out.status.code(),
-                    stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-                });
-            }
-            let actual = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let actual = git_blob_sha1_hex(&target_bytes);
             if actual != oid {
                 return Err(GitError::InvalidOutput(format!(
                     "checker symlink '{rel}' OID mismatch (expected {oid}, got {actual}); verdict rejected"
@@ -431,44 +548,13 @@ pub fn verify_checkout_integrity(checkout: &Path, expected: &CommitOid) -> Resul
                     "checker entry '{rel}' is not a regular file; verdict rejected"
                 )));
             }
-            regular_files.push((rel.to_string(), oid.to_string()));
-        }
-    }
-    if !regular_files.is_empty() {
-        let mut stdin_paths = Vec::new();
-        for (rel, _) in &regular_files {
-            stdin_paths.extend_from_slice(rel.as_bytes());
-            stdin_paths.push(b'\n');
-        }
-        let out = run_git_with_stdin(
-            checkout,
-            &["hash-object", "--no-filters", "--stdin-paths"],
-            stdin_paths,
-        )?;
-        if !out.status.success() {
-            return Err(GitError::CommandFailed {
-                args: vec![
-                    "hash-object".into(),
-                    "--no-filters".into(),
-                    "--stdin-paths".into(),
-                ],
-                code: out.status.code(),
-                stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-            });
-        }
-        let actual_stdout = String::from_utf8_lossy(&out.stdout);
-        let actual_oids: Vec<&str> = actual_stdout.lines().collect();
-        if actual_oids.len() != regular_files.len() {
-            return Err(GitError::InvalidOutput(format!(
-                "hash-object returned {} OIDs for {} files",
-                actual_oids.len(),
-                regular_files.len()
-            )));
-        }
-        for ((rel, expected_oid), actual_oid) in regular_files.iter().zip(actual_oids.iter()) {
-            if actual_oid != expected_oid {
+            let bytes = std::fs::read(&disk_path).map_err(|e| {
+                GitError::Io(format!("failed to read checker file '{rel}': {e}"))
+            })?;
+            let actual_oid = git_blob_sha1_hex(&bytes);
+            if actual_oid != oid {
                 return Err(GitError::InvalidOutput(format!(
-                    "checker file '{rel}' OID mismatch (expected {expected_oid}, got {actual_oid}); verdict rejected"
+                    "checker file '{rel}' OID mismatch (expected {oid}, got {actual_oid}); verdict rejected"
                 )));
             }
         }
@@ -900,6 +986,92 @@ ignored_dir/
         {
             std::fs::remove_file(scratch.join("link.txt")).unwrap();
             std::os::unix::fs::symlink("/nonexistent/target", scratch.join("link.txt")).unwrap();
+            assert!(verify_checkout_integrity(&scratch, &commit).is_err());
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn verify_checkout_integrity_handles_gitlinks_special_names_symlinks_and_clean_ignored() {
+        let root = std::env::temp_dir().join(format!(
+            "verity-git-hardening-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let repo = root.join("repo");
+        let scratch = root.join("scratch");
+        std::fs::create_dir_all(&repo).unwrap();
+        assert!(run_git(&repo, &["init", "-b", "main"])
+            .unwrap()
+            .status
+            .success());
+        std::fs::write(repo.join(".gitignore"), "*.ignored\n").unwrap();
+        #[cfg(unix)]
+        {
+            std::fs::write(repo.join("quote\"name.txt"), "quoted\n").unwrap();
+            std::fs::write(repo.join("line\nname.txt"), "newline\n").unwrap();
+        }
+        std::fs::write(repo.join("plain.txt"), "ok\n").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("plain.txt", repo.join("link.txt")).unwrap();
+        let base = commit_worktree_changes(&repo, "base").unwrap();
+
+        // Add an uninitialized 160000 gitlink entry to the index.
+        assert!(run_git(
+            &repo,
+            &["update-index", "--add", "--cacheinfo", "160000", base.as_str(), "submod"],
+        )
+        .unwrap()
+        .status
+        .success());
+        assert!(run_git(
+            &repo,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "-m",
+                "with gitlink",
+            ],
+        )
+        .unwrap()
+        .status
+        .success());
+        let commit = read_ref(&repo, "HEAD").unwrap().unwrap();
+
+        create_scratch_checkout(&repo, &scratch, &commit).unwrap();
+        verify_checkout_integrity(&scratch, &commit).unwrap();
+
+        // Empty gitlink directory passes; non-empty gitlink directory fails.
+        std::fs::create_dir_all(scratch.join("submod")).unwrap();
+        verify_checkout_integrity(&scratch, &commit).unwrap();
+        std::fs::write(scratch.join("submod/payload.txt"), "oops\n").unwrap();
+        assert!(verify_checkout_integrity(&scratch, &commit).is_err());
+        std::fs::remove_file(scratch.join("submod/payload.txt")).unwrap();
+        verify_checkout_integrity(&scratch, &commit).unwrap();
+
+        // clean_ignored removes ignored files.
+        std::fs::write(scratch.join("artifact.ignored"), "stale\n").unwrap();
+        assert!(scratch.join("artifact.ignored").exists());
+        clean_ignored(&scratch).unwrap();
+        assert!(!scratch.join("artifact.ignored").exists());
+
+        // Tracked 120000 checked out as regular file: rejected unless core.symlinks=false
+        // AND contents hash to the target blob OID.
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(scratch.join("link.txt")).unwrap();
+            std::fs::write(scratch.join("link.txt"), b"plain.txt").unwrap();
+            assert!(verify_checkout_integrity(&scratch, &commit).is_err());
+            assert!(run_git(&scratch, &["config", "core.symlinks", "false"])
+                .unwrap()
+                .status
+                .success());
+            verify_checkout_integrity(&scratch, &commit).unwrap();
+            std::fs::write(scratch.join("link.txt"), b"evil.txt").unwrap();
             assert!(verify_checkout_integrity(&scratch, &commit).is_err());
         }
 

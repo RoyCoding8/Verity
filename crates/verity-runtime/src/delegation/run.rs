@@ -1107,6 +1107,7 @@ fn execute(
         let run_and_record =
             |check_index: usize, result: &mut DelegationResult| -> Result<(bool, bool), String> {
                 sync_live_cancel(directory, deadline, &options.cancelled)?;
+                with_cleanup_git(|| git::clean_ignored(&checker.path).map_err(ge))?;
                 let checked = run_planned_check(
                     request,
                     &baseline_cases,

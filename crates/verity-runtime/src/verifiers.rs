@@ -188,10 +188,19 @@ fn capture_kani_verdict(
         program,
         cargo_kani_env.as_deref(),
     )?;
+    let isolated_cargo_home = if invocation.mode == KaniMode::Cargo {
+        reject_ancestor_cargo_config(worktree_dir).map_err(VerifierError::NotAvailable)?;
+        Some(IsolatedCargoHome::new(worktree_dir).map_err(VerifierError::Io)?)
+    } else {
+        None
+    };
     let arg_refs: Vec<&str> = invocation.args.iter().map(String::as_str).collect();
     let mut command = std::process::Command::new(&invocation.program);
     command.args(&arg_refs).current_dir(worktree_dir);
     crate::process::clean_environment(&mut command);
+    if let Some(ref home) = isolated_cargo_home {
+        command.env("CARGO_HOME", home.path());
+    }
     let captured =
         crate::process::capture(&mut command, &run_dir.join("checker"), timeout, cancelled)
             .map_err(|reason| match reason.strip_prefix("unavailable: ") {
@@ -284,6 +293,89 @@ pub(crate) fn configured_checker_path(
     let path = env::var_os(variable)
         .ok_or_else(|| VerifierError::NotAvailable(format!("{variable} is unset")))?;
     independent_checker_file(Path::new(&path), worktree_dir, variable)
+}
+
+struct IsolatedCargoHome {
+    path: PathBuf,
+}
+
+impl IsolatedCargoHome {
+    fn new(checkout: &Path) -> Result<Self, String> {
+        use std::sync::atomic::AtomicU64;
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+        let checkout_digest =
+            verity_core::SpecDigest::of_spec(&checkout.to_string_lossy()).to_hex();
+        let dir = env::temp_dir().join(format!(
+            "verity-kani-cargo-home-{}-{}-{seq}",
+            std::process::id(),
+            &checkout_digest[..12],
+        ));
+        fs::create_dir_all(&dir)
+            .map_err(|e| format!("failed to create isolated cargo home dir: {e}"))?;
+        let canonical = crate::checks::external_native_path(&dir.canonicalize().unwrap_or(dir));
+        let host_cargo_home = env::var_os("CARGO_HOME")
+            .map(PathBuf::from)
+            .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".cargo")))
+            .or_else(|| env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join(".cargo")));
+        if let Some(host_home) = host_cargo_home {
+            for cache_dir in ["registry", "git"] {
+                let src = host_home.join(cache_dir);
+                if src.is_dir() {
+                    let dst = canonical.join(cache_dir);
+                    #[cfg(unix)]
+                    let _ = std::os::unix::fs::symlink(&src, &dst);
+                    #[cfg(windows)]
+                    let _ = std::process::Command::new(
+                        &(env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into())
+                            + r"\System32\cmd.exe"),
+                    )
+                    .current_dir(&canonical)
+                    .args(["/C", "mklink", "/J"])
+                    .arg(crate::checks::external_native_path(&dst))
+                    .arg(crate::checks::external_native_path(&src))
+                    .output();
+                }
+            }
+        }
+        Ok(Self { path: canonical })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for IsolatedCargoHome {
+    fn drop(&mut self) {
+        for cache_dir in ["registry", "git"] {
+            let link = self.path.join(cache_dir);
+            #[cfg(unix)]
+            let _ = fs::remove_file(&link);
+            #[cfg(windows)]
+            let _ = fs::remove_dir(&link);
+        }
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn reject_ancestor_cargo_config(checkout: &Path) -> Result<(), String> {
+    let canonical = checkout
+        .canonicalize()
+        .map_err(|e| format!("failed to canonicalize checkout for Cargo config check: {e}"))?;
+    for ancestor in canonical.ancestors().skip(1) {
+        let cargo_dir = ancestor.join(".cargo");
+        for name in ["config", "config.toml"] {
+            let candidate = cargo_dir.join(name);
+            if candidate.symlink_metadata().is_ok() {
+                return Err(format!(
+                    "rejected ancestor Cargo config outside checkout: {}",
+                    candidate.display()
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -420,6 +512,27 @@ mod tests {
         )
         .unwrap();
         assert_eq!(no_manifest.mode, KaniMode::Standalone);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn kani_cargo_isolation_blocks_ancestor_config_and_creates_home() {
+        let base = env::temp_dir().join(format!("verity-kani-iso-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let checkout = base.join("checkout");
+        fs::create_dir_all(&checkout).unwrap();
+        reject_ancestor_cargo_config(&checkout).unwrap();
+
+        let home = IsolatedCargoHome::new(&checkout).unwrap();
+        assert!(home.path().is_dir());
+        let home_path = home.path().to_path_buf();
+        drop(home);
+        assert!(!home_path.exists());
+
+        fs::create_dir_all(base.join(".cargo")).unwrap();
+        fs::write(base.join(".cargo/config.toml"), "[net]\noffline = true\n").unwrap();
+        assert!(reject_ancestor_cargo_config(&checkout).is_err());
 
         let _ = fs::remove_dir_all(&base);
     }

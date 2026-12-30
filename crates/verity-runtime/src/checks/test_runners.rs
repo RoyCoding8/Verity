@@ -88,6 +88,52 @@ fn accept_files(report: &Value, targets: &[PathBuf]) -> Result<(), String> {
     Ok(())
 }
 
+fn reject_python_bytecode(root: &Path) -> Result<(), String> {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries = fs::read_dir(&dir)
+            .map_err(|e| format!("failed to scan {} for Python bytecode: {e}", dir.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| {
+                format!("failed to read directory entry in {}: {e}", dir.display())
+            })?;
+            let path = entry.path();
+            let name = entry.file_name();
+            if name == ".git" {
+                continue;
+            }
+            let meta = fs::symlink_metadata(&path).map_err(|e| {
+                format!(
+                    "failed to inspect {} for Python bytecode: {e}",
+                    path.display()
+                )
+            })?;
+            let file_type = meta.file_type();
+            if file_type.is_symlink() {
+                continue;
+            }
+            if file_type.is_dir() {
+                if name == "__pycache__" {
+                    return Err(format!(
+                        "Python check rejected stale __pycache__ directory: {}",
+                        path.display()
+                    ));
+                }
+                stack.push(path);
+            } else if file_type.is_file() {
+                let lower = name.to_string_lossy().to_ascii_lowercase();
+                if lower.ends_with(".pyc") || lower.ends_with(".pyo") {
+                    return Err(format!(
+                        "Python check rejected stale bytecode file: {}",
+                        path.display()
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn run_test(context: &CheckContext<'_>, check: &TestCheck, index: usize) -> CheckResult {
     let deadline = Deadline::new(Instant::now(), context.timeout);
     let stem = format!("test-{index}");
@@ -292,6 +338,7 @@ pub fn run_test(context: &CheckContext<'_>, check: &TestCheck, index: usize) -> 
                 let script = context.evidence.join("test-python.py");
                 fs::write(&script, include_str!("../../resources/test-python.py"))
                     .map_err(|e| e.to_string())?;
+                reject_python_bytecode(context.checkout)?;
                 let mut cmd = command(&python, &external_native_path(&project));
                 cmd.env("PYTHONDONTWRITEBYTECODE", "1")
                     .args(["-I", "-B"])
@@ -325,9 +372,13 @@ pub fn run_test(context: &CheckContext<'_>, check: &TestCheck, index: usize) -> 
                     return Err("unavailable: Vitest requires frozen package.json and package-lock.json for npm ci --ignore-scripts".into());
                 }
                 let npm = super::tripwire::NPM;
-                let empty_npmrc = context.evidence.join(format!("{stem}-empty.npmrc"));
-                fs::write(&empty_npmrc, "").map_err(|e| e.to_string())?;
-                let empty_npmrc = external_native_path(&empty_npmrc);
+                let empty_user_npmrc = context.evidence.join(format!("{stem}-empty-user.npmrc"));
+                let empty_global_npmrc =
+                    context.evidence.join(format!("{stem}-empty-global.npmrc"));
+                fs::write(&empty_user_npmrc, "").map_err(|e| e.to_string())?;
+                fs::write(&empty_global_npmrc, "").map_err(|e| e.to_string())?;
+                let empty_user_npmrc = external_native_path(&empty_user_npmrc);
+                let empty_global_npmrc = external_native_path(&empty_global_npmrc);
                 let empty_home = context.evidence.join(format!("{stem}-npm-home"));
                 fs::create_dir_all(&empty_home).map_err(|e| e.to_string())?;
                 let empty_home = external_native_path(&empty_home);
@@ -335,8 +386,8 @@ pub fn run_test(context: &CheckContext<'_>, check: &TestCheck, index: usize) -> 
                     context,
                     &deadline,
                     command(npm, &project)
-                        .env("NPM_CONFIG_USERCONFIG", &empty_npmrc)
-                        .env("NPM_CONFIG_GLOBALCONFIG", &empty_npmrc)
+                        .env("NPM_CONFIG_USERCONFIG", &empty_user_npmrc)
+                        .env("NPM_CONFIG_GLOBALCONFIG", &empty_global_npmrc)
                         .env("HOME", &empty_home)
                         .env("USERPROFILE", &empty_home)
                         .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"]),
@@ -737,5 +788,26 @@ mod tests {
                 assert_eq!(start_line["args"][0], "-I", "{start_line}");
             }
         }
+    }
+
+    #[test]
+    fn reject_python_bytecode_blocks_pycache_and_pyc() {
+        let base = std::env::temp_dir().join(format!(
+            "verity-pyc-check-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("pkg")).unwrap();
+        std::fs::write(base.join("pkg/mod.py"), "x = 1\n").unwrap();
+        super::reject_python_bytecode(&base).unwrap();
+
+        std::fs::create_dir_all(base.join("pkg/__pycache__")).unwrap();
+        assert!(super::reject_python_bytecode(&base).is_err());
+        std::fs::remove_dir_all(base.join("pkg/__pycache__")).unwrap();
+
+        std::fs::write(base.join("pkg/mod.pyc"), b"stale").unwrap();
+        assert!(super::reject_python_bytecode(&base).is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

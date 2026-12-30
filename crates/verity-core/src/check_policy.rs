@@ -62,7 +62,8 @@ pub fn relevant_config(path: &str, project: &str) -> bool {
     if !runner_config(path) {
         return false;
     }
-    let project = project.trim_end_matches('/');
+    let path = path.to_ascii_lowercase();
+    let project = project.trim_end_matches('/').to_ascii_lowercase();
     project == "."
         || path.starts_with(&format!("{project}/"))
         || path.rsplit_once('/').is_none_or(|(parent, _)| {
@@ -992,5 +993,13 @@ Parsing file /other/Evil.tla
                 "output={output:?}, has_expected_states={has_expected_states}"
             );
         }
+    }
+
+    #[test]
+    fn relevant_config_is_case_insensitive() {
+        assert!(relevant_config("PKG/Conftest.py", "pkg"));
+        assert!(relevant_config("pkg/.CARGO/config.toml", "PKG/sub"));
+        assert!(relevant_config("Apps/Web/Package.json", "apps/web"));
+        assert!(!relevant_config("OTHER/Conftest.py", "pkg"));
     }
 }

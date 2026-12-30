@@ -16,6 +16,8 @@ const LOGICAL_TOOLS: &[(&str, &str, Option<&str>)] = &[
     ("lean", "lean", None),
     ("lake", "lake", None),
     ("verus", "verus", Some("VERITY_VERUS")),
+    ("kani", "kani", Some("VERITY_KANI")),
+    ("cargo-kani", "cargo-kani", Some("VERITY_CARGO_KANI")),
 ];
 
 pub(super) const PYTHON: &str = if cfg!(windows) { "python" } else { "python3" };
@@ -80,7 +82,7 @@ pub fn checker_tools(mode: &DelegationMode) -> BTreeSet<&'static str> {
         TestAdapter::Cargo => &["cargo", "rustc", "rustdoc"],
     });
     let formal = formal.into_iter().flat_map(|adapter| match adapter {
-        FormalAdapter::Kani => &["cargo", "rustc"][..],
+        FormalAdapter::Kani => &["cargo", "rustc", "kani", "cargo-kani"][..],
         FormalAdapter::Lean => &["lean", "lake"],
         FormalAdapter::Verus => &["verus", "rustc"],
         FormalAdapter::Tlc => &["java"],
@@ -110,11 +112,11 @@ impl ToolchainSnapshot {
         let mut tools = BTreeMap::new();
         let mut watches = BTreeSet::new();
         for (logical, program, env_var) in selected_tools(&selected) {
-            let Some(path) = resolve_logical(program, env_var) else {
+            let Some(raw_path) = resolve_logical(program, env_var) else {
                 continue;
             };
-            let path = canonicalize_file(&path)?;
-            watches.extend(runtime_watches(logical, &path, cwd));
+            watches.extend(runtime_watches(logical, &raw_path, cwd));
+            let path = canonicalize_file(&raw_path)?;
             let digest = hash_file(&path)?;
             tools.insert(logical.to_string(), ResolvedTool { path, digest });
         }
@@ -263,15 +265,30 @@ fn runtime_watches(logical: &str, program: &Path, cwd: &Path) -> Vec<Watch> {
                 ]
             })
             .unwrap_or_default(),
-        "java" => probe(program, cwd, &["-XshowSettings:properties", "-version"])
-            .and_then(|text| {
-                text.lines()
-                    .find_map(|line| line.trim().strip_prefix("java.home = ").map(PathBuf::from))
-            })
-            .map(|home| {
+        "java" => {
+            let mut watches = probe(program, cwd, &["-XshowSettings:properties", "-version"])
+                .and_then(|text| {
+                    text.lines()
+                        .find_map(|line| line.trim().strip_prefix("java.home = ").map(PathBuf::from))
+                })
+                .map(|home| {
+                    vec![
+                        Watch::Files(home.join("bin")),
+                        Watch::Files(home.join("lib")),
+                    ]
+                })
+                .unwrap_or_default();
+            if let Some(jar) = std::env::var_os("VERITY_TLC_JAR") {
+                watches.push(Watch::File(PathBuf::from(jar)));
+            }
+            watches
+        }
+        "kani" => program
+            .parent()
+            .map(|dir| {
                 vec![
-                    Watch::Files(home.join("bin")),
-                    Watch::Files(home.join("lib")),
+                    Watch::File(dir.join("cargo-kani")),
+                    Watch::File(dir.join("cargo-kani.exe")),
                 ]
             })
             .unwrap_or_default(),
@@ -525,5 +542,23 @@ mod tests {
         assert!(files
             .keys()
             .any(|p| p.ends_with(Path::new("unittest").join("case.py"))));
+    }
+
+    #[test]
+    fn kani_and_tlc_jar_watches_are_tracked() {
+        let dir = TempDir::new("kani-tlc");
+        let kani = dir.path().join("kani");
+        let cargo_kani = dir.path().join("cargo-kani");
+        fs::write(&kani, b"kani").unwrap();
+        fs::write(&cargo_kani, b"cargo-kani").unwrap();
+
+        let kani_watches = runtime_watches("kani", &kani, dir.path());
+        assert!(kani_watches
+            .contains(&Watch::File(cargo_kani.canonicalize().unwrap())));
+
+        let logical: BTreeSet<&str> = selected_tools(&BTreeSet::from(["kani", "cargo-kani"]))
+            .map(|(name, ..)| name)
+            .collect();
+        assert_eq!(logical, BTreeSet::from(["kani", "cargo-kani"]));
     }
 }
