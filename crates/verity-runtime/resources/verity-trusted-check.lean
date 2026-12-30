@@ -35,6 +35,9 @@ def checkSource (path : String) : TermElabM Unit := do
 def check (name : Name) (statement : Syntax) (allowed : List String) : TermElabM Unit := do
   let actual := (<- getConstInfo name).type
   let expected <- elabType statement
+  let expected <- instantiateMVars expected
+  if expected.hasMVar then
+    throwError "Lean statement check failed: unresolved metavariable in expected statement"
   unless <- isDefEq actual expected do
     throwError "Lean statement check failed: type mismatch"
   let axioms <- collectAxioms name

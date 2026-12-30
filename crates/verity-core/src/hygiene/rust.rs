@@ -606,6 +606,64 @@ pub fn hygiene_lint_worker_cfg(rel_path: &str, source: &str) -> HygieneReport {
         i = j;
     }
 
+    for statement in tokens.split(|(t, _)| *t == ";") {
+        if let Some(use_idx) = statement.iter().position(|(t, _)| *t == "use") {
+            let prefix = &statement[..use_idx];
+            let is_pub = prefix.iter().any(|(t, _)| *t == "pub");
+            let import = &statement[use_idx + 1..];
+            for (pos, &(tok, line)) in import.iter().enumerate() {
+                if (tok == "cfg" || tok == "cfg_attr")
+                    && import.get(pos + 1).map(|(t, _)| *t) != Some(":")
+                {
+                    violations.push(HygieneViolation {
+                        rule: "no-worker-cfg-alias".into(),
+                        path: rel_path.into(),
+                        line,
+                        detail: format!(
+                            "worker-editable files must not import or alias `{tok}`"
+                        ),
+                    });
+                }
+            }
+            let mentions_kani = import.iter().any(|(t, _)| *t == "kani");
+            if mentions_kani {
+                let line = statement[use_idx].1;
+                if is_pub {
+                    violations.push(HygieneViolation {
+                        rule: "no-worker-kani-reexport".into(),
+                        path: rel_path.into(),
+                        line,
+                        detail: "worker-editable files must not re-export `kani`".into(),
+                    });
+                }
+                let has_kani_alias = import.windows(2).any(|w| w[0].0 == "kani" && w[1].0 == "as")
+                    || import.windows(2).any(|w| w[0].0 == "self" && w[1].0 == "as");
+                if has_kani_alias {
+                    violations.push(HygieneViolation {
+                        rule: "no-worker-kani-alias".into(),
+                        path: rel_path.into(),
+                        line,
+                        detail: "worker-editable files must not alias the `kani` namespace".into(),
+                    });
+                }
+            }
+        } else if let Some(ec_idx) = statement.iter().position(|(t, _)| *t == "extern") {
+            let is_pub = statement[..ec_idx].iter().any(|(t, _)| *t == "pub");
+            let rest = &statement[ec_idx + 1..];
+            if rest.first().map(|(t, _)| *t) == Some("crate")
+                && rest.get(1).map(|(t, _)| *t) == Some("kani")
+                && (is_pub || rest.iter().any(|(t, _)| *t == "as"))
+            {
+                violations.push(HygieneViolation {
+                    rule: "no-worker-kani-alias".into(),
+                    path: rel_path.into(),
+                    line: statement[ec_idx].1,
+                    detail: "worker-editable files must not alias or re-export `kani`".into(),
+                });
+            }
+        }
+    }
+
     HygieneReport { violations }
 }
 
@@ -688,6 +746,19 @@ mod tests {
             ("// #[cfg(verus_only)]\nfn f() { let kani = 1; }", false),
             ("#[cfg(kani_helper)] fn f() {}", false),
             ("#[cfg(test)] mod tests {}", false),
+            ("use std::cfg;\nfn f() -> bool { cfg!(kani) }", true),
+            ("use core::cfg as configured;\nfn f() -> bool { configured!(kani) }", true),
+            ("use std::{cfg as c, path::Path};", true),
+            ("use std::cfg_attr as ca;", true),
+            ("use kani as k;", true),
+            ("use ::kani as k;", true),
+            ("pub use kani;", true),
+            ("pub use ::kani::assume;", true),
+            ("use kani::{self as k};", true),
+            ("extern crate kani as k;", true),
+            ("pub extern crate kani;", true),
+            ("use my_mod::cfg::Helper;", false),
+            ("fn f() { let _ = kani::any(); }", false),
         ] {
             let report = hygiene_lint_worker_cfg("worker.rs", src);
             assert_eq!(

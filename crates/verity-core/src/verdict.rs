@@ -299,31 +299,42 @@ pub fn classify_kani_core<C: CheckView>(
     }
 
     let mut probes_satisfied = 0usize;
-    let mut probe_index = 0usize;
-    while probe_index < expected_probes.len() {
-        let expected = expected_probes[probe_index].as_bytes();
-        let mut matched_count = 0usize;
+    if expected_probes.is_empty() {
         let mut i = 0usize;
         while i < checks.len() {
             let check = &checks[i];
-            if check.kind() == CheckKind::Cover && check.description().as_bytes() == expected {
-                matched_count += 1;
+            if check.kind() == CheckKind::Cover && check.status() == CheckStatus::Satisfied {
+                probes_satisfied += 1;
             }
             i += 1;
         }
-        if matched_count != 1 {
-            return VerdictCore {
-                status: VerdictStatus::InvalidReport,
-                reason: VerdictReason::ProbeMatchCountMismatch {
-                    probe_index,
-                    matched_count,
-                },
-                checks_passed,
-                probes_satisfied,
-            };
+    } else {
+        let mut probe_index = 0usize;
+        while probe_index < expected_probes.len() {
+            let expected = expected_probes[probe_index].as_bytes();
+            let mut matched_count = 0usize;
+            let mut i = 0usize;
+            while i < checks.len() {
+                let check = &checks[i];
+                if check.kind() == CheckKind::Cover && check.description().as_bytes() == expected {
+                    matched_count += 1;
+                }
+                i += 1;
+            }
+            if matched_count != 1 {
+                return VerdictCore {
+                    status: VerdictStatus::InvalidReport,
+                    reason: VerdictReason::ProbeMatchCountMismatch {
+                        probe_index,
+                        matched_count,
+                    },
+                    checks_passed,
+                    probes_satisfied,
+                };
+            }
+            probes_satisfied += 1;
+            probe_index += 1;
         }
-        probes_satisfied += 1;
-        probe_index += 1;
     }
 
     if checks_passed == 0 {
@@ -428,5 +439,44 @@ pub fn can_approve_gate_core(
     match verdict_status {
         VerdictStatus::Pass => Ok(()),
         _ => Err(GateError::VerdictNotPass(verdict_status)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn anonymous_satisfied_cover_counts_toward_probes_satisfied() {
+        let checks = [
+            KaniCheck {
+                kind: CheckKind::Assertion,
+                status: CheckStatus::Success,
+                description: "assert ok".into(),
+            },
+            KaniCheck {
+                kind: CheckKind::Cover,
+                status: CheckStatus::Satisfied,
+                description: "".into(),
+            },
+            KaniCheck {
+                kind: CheckKind::Cover,
+                status: CheckStatus::Satisfied,
+                description: "named".into(),
+            },
+        ];
+        let report = KaniReport {
+            harness_name: "h".into(),
+            should_panic: false,
+            solver_error: false,
+            checks: checks.to_vec(),
+        };
+        let verdict = classify_kani_report(&report, &[]);
+        assert_eq!(verdict.status, VerdictStatus::Pass);
+        assert_eq!(verdict.probes_satisfied, 2);
+
+        let named = classify_kani_report(&report, &["named"]);
+        assert_eq!(named.status, VerdictStatus::Pass);
+        assert_eq!(named.probes_satisfied, 1);
     }
 }

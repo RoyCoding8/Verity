@@ -669,20 +669,24 @@ pub fn validate_tlc_module_cone(
     output: &str,
     checkout_root: &str,
     pinned_artifacts: &BTreeSet<String>,
-    has_expected_states: bool,
+    _has_expected_states: bool,
 ) -> Result<(), String> {
+    let parsed = tlc_parsed_files(output);
+    if parsed.is_empty() {
+        return Err("TLC output did not report any parsed modules".into());
+    }
     let mut worker_editable = BTreeSet::new();
-    for path in tlc_parsed_files(output) {
+    for path in parsed {
         if classify_tlc_parsed_file(&path, checkout_root, pinned_artifacts)
             == TlcModuleClass::WorkerEditable
         {
             worker_editable.insert(path);
         }
     }
-    if !worker_editable.is_empty() && !has_expected_states {
+    if !worker_editable.is_empty() {
         let joined: Vec<&str> = worker_editable.iter().map(String::as_str).collect();
         return Err(format!(
-            "TLC parsed worker-editable module(s) [{}] without an explicit reachable_states= bound",
+            "TLC parsed unpinned worker-editable module(s) [{}]",
             joined.join(", ")
         ));
     }
@@ -971,14 +975,16 @@ Parsing file /repo/spec/Model.tla
 Parsing file /other/Evil.tla
 ";
         for (output, has_expected_states, expected_ok) in [
+            ("", false, false),
+            ("", true, false),
             (pinned_and_std, false, true),
             (pinned_and_std, true, true),
             (with_worker, false, false),
-            (with_worker, true, true),
+            (with_worker, true, false),
             (shadowed_std, false, false),
-            (shadowed_std, true, true),
+            (shadowed_std, true, false),
             (outside_unknown, false, false),
-            (outside_unknown, true, true),
+            (outside_unknown, true, false),
         ] {
             assert_eq!(
                 validate_tlc_module_cone(output, root, &pinned, has_expected_states).is_ok(),
