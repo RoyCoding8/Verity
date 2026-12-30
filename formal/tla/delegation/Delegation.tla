@@ -231,6 +231,23 @@ CleanupCrash ==
                    cancelRequested, cancelPending, outcomeClaim, latch,
                    runState, wakeQueued, wakeCount, wasBackgrounded>>
 
+RecoverInterrupted ==
+    /\ dir = "Partial"
+    /\ activeLock = "StaleCrash"
+    /\ cleanupLock = "Free"
+    /\ result = "None"
+    /\ result' = IF (outcomeClaim = "Cancel" \/ cancelRequested)
+                 THEN "Cancelled"
+                 ELSE "Failed"
+    /\ dir' = "Committed"
+    /\ activeLock' = "Free"
+    /\ runState' = IF runState = "Backgrounded" THEN "CompletedPendingWake" ELSE "Notified"
+    /\ wakeQueued' = (runState = "Backgrounded")
+    /\ wakeCount' = IF runState = "Backgrounded" THEN wakeCount ELSE wakeCount + 1
+    /\ UNCHANGED <<worktree, ref, cleanupLock, cleanedUp, cancelRequested,
+                   cancelPending, outcomeClaim, latch, cleanupCrashed,
+                   wasBackgrounded>>
+
 Next ==
     \/ ReserveTaskDir
     \/ StartController
@@ -244,6 +261,7 @@ Next ==
     \/ FinishController
     \/ DrainWakeBatch
     \/ ControllerCrash
+    \/ RecoverInterrupted
     \/ CleanupAcquire
     \/ CleanupRemoveWorktree
     \/ CleanupDeleteRef
@@ -292,7 +310,7 @@ NoLostCompletion ==
         \/ (runState = "Notified" /\ ~wakeQueued /\ wakeCount = 1)
 
 CancelWins ==
-    (cancelRequested /\ result # "None") => result = "Cancelled"
+    ((outcomeClaim = "Cancel" \/ cancelRequested) /\ result # "None") => result = "Cancelled"
 
 LatchOnlyFromCommit ==
     latch => (outcomeClaim = "Cancel" /\ cancelRequested)

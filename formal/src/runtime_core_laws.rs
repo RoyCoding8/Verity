@@ -362,7 +362,14 @@ fn repair_state_invariant(state: &RepairState, plan: &RepairPlan) -> bool {
         && (state.terminated
             || state.attempts_used < plan.max_attempts
             || (plan.max_attempts == 0 && state.attempts_used == 0));
-    let reserve_if_active = state.terminated || state.reserved == effective_reserve;
+    let reserve_if_active = state.terminated
+        || (state.reserved == effective_reserve
+            && (state.attempts_used == 0
+                || plan
+                    .initial_budget
+                    .saturating_sub(state.spent)
+                    .saturating_sub(state.reserved)
+                    >= plan.min_retry_budget.max(1)));
     let published_implies_terminated = !state.published || state.terminated;
 
     budget_ok && attempts_bound && reserve_if_active && published_implies_terminated

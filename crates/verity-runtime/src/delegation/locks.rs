@@ -13,6 +13,24 @@ pub(super) struct ActiveTask {
     unlink_on_drop: bool,
 }
 
+#[cfg(unix)]
+pub(super) fn sync_parent(path: &Path) -> std::io::Result<()> {
+    let Some(parent) = path.parent() else {
+        return Ok(());
+    };
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    File::open(parent)?.sync_all()
+}
+
+#[cfg(not(unix))]
+pub(super) fn sync_parent(_path: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
 impl ActiveTask {
     pub(super) fn acquire_new(path: PathBuf) -> Result<Self, String> {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -28,6 +46,7 @@ impl ActiveTask {
             file.write_all(b"locked\n").map_err(io)?;
             file.sync_all().map_err(io)?;
             fs::hard_link(&temp, &path).map_err(io)?;
+            sync_parent(&path).map_err(io)?;
             Ok(())
         })();
         if let Err(error) = published {
@@ -184,7 +203,8 @@ pub(super) fn publish_new_file(path: &Path, bytes: &[u8]) -> std::io::Result<()>
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
-        fs::hard_link(&temp, path)
+        fs::hard_link(&temp, path)?;
+        sync_parent(path)
     })();
     let _ = fs::remove_file(&temp);
     published
@@ -204,21 +224,19 @@ pub(super) fn claim_outcome(directory: &Path, claim: OutcomeClaim) -> Result<Out
 }
 
 pub(super) fn write_cancel_requested(directory: &Path) -> Result<(), String> {
-    match OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(directory.join(CANCEL_REQUESTED_FILE))
-    {
+    let path = directory.join(CANCEL_REQUESTED_FILE);
+    match OpenOptions::new().write(true).create_new(true).open(&path) {
         Ok(mut file) => file
             .write_all(b"requested\n")
             .and_then(|_| file.sync_all())
+            .and_then(|_| sync_parent(&path))
             .map_err(io),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
         Err(error) => Err(io(error)),
     }
 }
 
-fn parse_pending_cancel(raw: &str) -> Option<(String, u64)> {
+pub(super) fn parse_pending_cancel(raw: &str) -> Option<(String, u64)> {
     let value: serde_json::Value = serde_json::from_str(raw).ok()?;
     let nonce = value.get("nonce")?.as_str()?.to_owned();
     let grace_ms = value.get("grace_ms")?.as_u64()?;
@@ -226,6 +244,21 @@ fn parse_pending_cancel(raw: &str) -> Option<(String, u64)> {
         return None;
     }
     Some((nonce, grace_ms))
+}
+
+fn restore_pending_without_overwrite(promoting: &Path, pending: &Path) {
+    if fs::hard_link(promoting, pending).is_ok() {
+        let _ = sync_parent(pending);
+    }
+    let _ = fs::remove_file(promoting);
+    let _ = sync_parent(promoting);
+}
+
+fn promoted_cancel_matches_nonce(promoting: &Path, expected_nonce: &str) -> bool {
+    fs::read_to_string(promoting)
+        .ok()
+        .and_then(|raw| parse_pending_cancel(&raw))
+        .is_some_and(|(nonce, _)| nonce == expected_nonce)
 }
 
 pub(super) struct CancellationMonitor {
@@ -243,7 +276,9 @@ impl CancellationMonitor {
         let thread = std::thread::spawn(move || {
             let mut pending_seen: Option<(String, Instant)> = None;
             while !stopped.load(Ordering::Relaxed) {
-                if marker.exists() {
+                if marker.exists()
+                    || matches!(read_outcome_claim(&dir), Ok(Some(OutcomeClaim::Cancel)))
+                {
                     cancelled.store(true, Ordering::Relaxed);
                     return;
                 }
@@ -254,18 +289,26 @@ impl CancellationMonitor {
                                 Some((seen_nonce, instant)) if seen_nonce == &nonce => *instant,
                                 _ => {
                                     let now = Instant::now();
-                                    pending_seen = Some((nonce, now));
+                                    pending_seen = Some((nonce.clone(), now));
                                     now
                                 }
                             };
                             if seen_at.elapsed() >= Duration::from_millis(grace_ms)
                                 && fs::rename(&pending, &promoting).is_ok()
                             {
+                                let _ = sync_parent(&promoting);
+                                if !promoted_cancel_matches_nonce(&promoting, &nonce) {
+                                    restore_pending_without_overwrite(&promoting, &pending);
+                                    pending_seen = None;
+                                    continue;
+                                }
                                 let claim = claim_outcome(&dir, OutcomeClaim::Cancel);
                                 if claim.is_err() {
-                                    let _ = fs::hard_link(&promoting, &pending);
+                                    restore_pending_without_overwrite(&promoting, &pending);
+                                } else {
+                                    let _ = fs::remove_file(&promoting);
+                                    let _ = sync_parent(&promoting);
                                 }
-                                let _ = fs::remove_file(&promoting);
                                 match claim {
                                     Ok(OutcomeClaim::Cancel) => {
                                         let _ = write_cancel_requested(&dir);
@@ -308,4 +351,62 @@ pub(super) fn with_cleanup_git<T>(run: impl FnOnce() -> T) -> T {
         &Arc::new(AtomicBool::new(false)),
         run,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let unique = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "verity-locks-{}-{unique}-{label}",
+                std::process::id()
+            ));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn cancellation_monitor_observes_committed_outcome_claim_without_marker() {
+        let dir = TempDir::new("outcome-claim-cancel");
+        claim_outcome(&dir.0, OutcomeClaim::Cancel).unwrap();
+        assert!(!dir.0.join(CANCEL_REQUESTED_FILE).exists());
+
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let monitor = CancellationMonitor::start(&dir.0, cancelled.clone());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !cancelled.load(Ordering::Relaxed) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(monitor);
+        assert!(cancelled.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn restore_pending_does_not_overwrite_newer_pending_cancel() {
+        let dir = TempDir::new("restore-no-overwrite");
+        let promoting = dir.0.join(CANCEL_PROMOTING_FILE);
+        let pending = dir.0.join(CANCEL_PENDING_FILE);
+        publish_new_file(&promoting, br#"{"nonce":"old","grace_ms":50}"#).unwrap();
+        publish_new_file(&pending, br#"{"nonce":"new","grace_ms":500}"#).unwrap();
+
+        assert!(!promoted_cancel_matches_nonce(&promoting, "seen"));
+        restore_pending_without_overwrite(&promoting, &pending);
+
+        assert!(!promoting.exists());
+        let raw = fs::read_to_string(&pending).unwrap();
+        assert_eq!(parse_pending_cancel(&raw), Some(("new".into(), 500)));
+    }
 }

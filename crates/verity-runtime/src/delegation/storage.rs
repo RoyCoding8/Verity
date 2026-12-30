@@ -1,6 +1,7 @@
 use super::locks::{
-    claim_outcome, controller_active, publish_new_file, read_outcome_claim, with_cleanup_git,
-    write_cancel_requested, ActiveTask, OutcomeClaim, CANCEL_PENDING_FILE, CANCEL_PROMOTING_FILE,
+    claim_outcome, controller_active, parse_pending_cancel, publish_new_file, read_outcome_claim,
+    sync_parent, with_cleanup_git, write_cancel_requested, ActiveTask, OutcomeClaim,
+    CANCEL_PENDING_FILE, CANCEL_PROMOTING_FILE, CANCEL_REQUESTED_FILE,
 };
 use super::verification_store::{
     EdgeEndpoint, EdgeKind, EdgeSpec, EventKind, ObjectKind, ParentBindingRequirement,
@@ -74,7 +75,8 @@ pub(super) fn atomic_write(path: &Path, text: &str) -> Result<(), String> {
             .and_then(|_| file.sync_all())
             .map_err(io)?;
         drop(file);
-        fs::rename(&temporary, path).map_err(io)
+        fs::rename(&temporary, path).map_err(io)?;
+        sync_parent(path).map_err(io)
     })();
     if write_result.is_err() {
         let _ = fs::remove_file(&temporary);
@@ -91,6 +93,16 @@ pub(super) fn reserve_task_directory(
     match fs::create_dir(directory) {
         Ok(()) => {
             private_directory(directory)?;
+            let _guard = ActiveTask::try_acquire(directory.join("cleanup.lock")).map_err(|e| {
+                format!("task_id already reserved or unavailable; retry with a new task_id: {e}")
+            })?;
+            if controller_active(&directory.join("active"))?
+                || directory.join("result.json").exists()
+            {
+                return Err(
+                    "task_id already reserved or unavailable; retry with a new task_id".into(),
+                );
+            }
             ActiveTask::acquire_new(directory.join("active"))
         }
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -146,7 +158,17 @@ fn has_exact_task_dir(root: &Path, task_id: &str) -> Result<bool, String> {
     Ok(false)
 }
 
-fn reconcile_interrupted(result: &mut DelegationResult) {
+fn reconcile_interrupted(directory: &Path, result: &mut DelegationResult) {
+    let cancel_committed = matches!(read_outcome_claim(directory), Ok(Some(OutcomeClaim::Cancel)))
+        || directory.join(CANCEL_REQUESTED_FILE).is_file();
+    if cancel_committed {
+        result.lifecycle = Lifecycle::Cancelled;
+        if result.checking == CheckingOutcome::Pending {
+            result.checking = CheckingOutcome::Failed;
+        }
+        result.reason = "controller interrupted after cancellation committed".into();
+        return;
+    }
     result.lifecycle = Lifecycle::Failed;
     if result.checking == CheckingOutcome::Pending {
         result.checking = CheckingOutcome::Failed;
@@ -248,7 +270,7 @@ pub fn try_load_result(repo: &Path, task_id: &str) -> Result<Option<DelegationRe
             return Err("result task identity mismatch".into());
         }
         if fresh.lifecycle == Lifecycle::Running {
-            reconcile_interrupted(&mut fresh);
+            reconcile_interrupted(&directory, &mut fresh);
             let _ = atomic_write(&path, &fresh.to_json());
             append_store_tombstone(&repo, &fresh, "controller_interrupted")?;
         }
@@ -328,7 +350,23 @@ pub fn cancel_with_grace(repo: &Path, task_id: &str, grace_ms: u64) -> Result<()
     })
     .to_string();
     match publish_new_file(&pending, payload.as_bytes()) {
-        Ok(()) => Ok(()),
+        Ok(()) => {
+            if let Some(claim) = read_outcome_claim(&directory)? {
+                let matches_caller = fs::read_to_string(&pending)
+                    .ok()
+                    .and_then(|raw| parse_pending_cancel(&raw))
+                    .is_some_and(|(existing_nonce, _)| existing_nonce == nonce);
+                if matches_caller {
+                    let _ = fs::remove_file(&pending);
+                    let _ = sync_parent(&pending);
+                }
+                return match claim {
+                    OutcomeClaim::Finish => Err("task already finished".into()),
+                    OutcomeClaim::Cancel => Err("cancel already committed".into()),
+                };
+            }
+            Ok(())
+        }
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
             Err("cancel is already pending".into())
         }
@@ -338,7 +376,11 @@ pub fn cancel_with_grace(repo: &Path, task_id: &str, grace_ms: u64) -> Result<()
 
 pub fn clear_pending_cancel(repo: &Path, task_id: &str) -> Result<PendingCancelStatus, String> {
     let repo = repository(repo)?;
+    let root = storage(&repo)?;
     let directory = task_directory(&repo, task_id)?;
+    if !has_exact_task_dir(&root, task_id)? {
+        return Ok(PendingCancelStatus::NotPending);
+    }
     let removed = match fs::remove_file(directory.join(CANCEL_PENDING_FILE)) {
         Ok(()) => true,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
@@ -636,7 +678,7 @@ pub fn cleanup(
     }
     result.cleaned_up = true;
     if result.lifecycle == Lifecycle::Running {
-        reconcile_interrupted(&mut result);
+        reconcile_interrupted(&directory, &mut result);
     }
     atomic_write(&directory.join("result.json"), &result.to_json())?;
     append_store_tombstone(&repo, &result, "cleaned_up")?;
@@ -1346,12 +1388,59 @@ mod tests {
 
         drop(active);
         let loaded = load_result(&repo, "TaskCase").unwrap();
-        assert_eq!(loaded.lifecycle, Lifecycle::Failed);
+        assert_eq!(loaded.lifecycle, Lifecycle::Cancelled);
         assert_eq!(loaded.checking, CheckingOutcome::Failed);
         assert!(loaded.reason.contains("interrupted"), "{}", loaded.reason);
         assert_eq!(loaded.candidate_commit.as_deref(), Some(candidate.as_str()));
         let listed = list_results(&repo).unwrap();
         assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].lifecycle, Lifecycle::Failed);
+        assert_eq!(listed[0].lifecycle, Lifecycle::Cancelled);
+    }
+
+    #[test]
+    fn reconcile_interrupted_respects_committed_outcome_claim() {
+        let (_temp, repo, _worktree, _intent_path, _candidate, _candidate_ref) =
+            setup_partial_removal_fixture("reconcile-claim", "ClaimTask", false);
+        let dir = task_dir(&repo, &TaskId::parse("ClaimTask").unwrap()).unwrap();
+
+        let mut running = load_result(&repo, "ClaimTask").unwrap();
+        running.lifecycle = Lifecycle::Running;
+        running.checking = CheckingOutcome::Pending;
+
+        // Without cancel markers, interrupted running tasks become Failed.
+        let mut without_cancel = running.clone();
+        reconcile_interrupted(&dir, &mut without_cancel);
+        assert_eq!(without_cancel.lifecycle, Lifecycle::Failed);
+        assert_eq!(without_cancel.checking, CheckingOutcome::Failed);
+        assert_eq!(without_cancel.failure_kind, Some(FailureKind::ControllerRejected));
+
+        // With outcome-claim=cancel alone (no cancel-requested file), Cancelled wins.
+        claim_outcome(&dir, OutcomeClaim::Cancel).unwrap();
+        assert!(!dir.join(CANCEL_REQUESTED_FILE).exists());
+        let mut with_claim = running;
+        reconcile_interrupted(&dir, &mut with_claim);
+        assert_eq!(with_claim.lifecycle, Lifecycle::Cancelled);
+        assert_eq!(with_claim.checking, CheckingOutcome::Failed);
+    }
+
+    #[test]
+    fn clear_pending_cancel_enforces_exact_case() {
+        let (_temp, repo, _worktree, _intent_path, _candidate, _candidate_ref) =
+            setup_partial_removal_fixture("clear-case", "ExactTask", false);
+        let dir = task_dir(&repo, &TaskId::parse("ExactTask").unwrap()).unwrap();
+        let pending = dir.join(CANCEL_PENDING_FILE);
+        publish_new_file(&pending, br#"{"nonce":"n1","grace_ms":5000}"#).unwrap();
+
+        assert_eq!(
+            clear_pending_cancel(&repo, "exacttask").unwrap(),
+            PendingCancelStatus::NotPending
+        );
+        assert!(pending.is_file());
+
+        assert_eq!(
+            clear_pending_cancel(&repo, "ExactTask").unwrap(),
+            PendingCancelStatus::Undone
+        );
+        assert!(!pending.exists());
     }
 }

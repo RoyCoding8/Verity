@@ -1,6 +1,6 @@
 use super::locks::{
-    claim_outcome, with_cleanup_git, CancellationMonitor, OutcomeClaim, CANCEL_PENDING_FILE,
-    CANCEL_REQUESTED_FILE,
+    claim_outcome, read_outcome_claim, with_cleanup_git, CancellationMonitor, OutcomeClaim,
+    CANCEL_PENDING_FILE, CANCEL_REQUESTED_FILE,
 };
 use super::storage::{
     atomic_write, private_directory, repository, reserve_task_directory, task_dir,
@@ -422,7 +422,12 @@ fn sync_live_cancel(
     deadline: &Deadline,
     cancelled: &AtomicBool,
 ) -> Result<(), String> {
-    if directory.join("cancel-requested").is_file() {
+    if directory.join(CANCEL_REQUESTED_FILE).is_file()
+        || matches!(
+            read_outcome_claim(directory),
+            Ok(Some(OutcomeClaim::Cancel))
+        )
+    {
         cancelled.store(true, Ordering::Relaxed);
     }
     deadline.remaining(cancelled).map(|_| ())
@@ -866,6 +871,11 @@ fn execute(
 
         let remaining = deadline.remaining(&options.cancelled)?;
         let reserve = Duration::from_millis(repair_plan.effective_reserve());
+        if attempt_index > 1 && remaining <= reserve {
+            result.failure_kind = Some(FailureKind::BudgetExceeded);
+            record_stop(result, attempt_index, RepairStopReason::BudgetExhausted);
+            return Err("repair budget exhausted before final-check reserve".into());
+        }
         cfg.timeout = if multi_attempt && remaining > reserve {
             remaining.saturating_sub(reserve)
         } else {
