@@ -3,11 +3,11 @@ use super::locks::{
     CANCEL_PENDING_FILE, CANCEL_REQUESTED_FILE,
 };
 use super::storage::{
-    atomic_write, private_directory, repository, reserve_task_directory, task_dir,
-    TranscriptBuilder,
+    atomic_write, clear_pending_candidate, private_directory, repository, reserve_task_directory,
+    task_dir, write_pending_candidate, TranscriptBuilder,
 };
 use super::verification_store::{
-    EdgeEndpoint, EdgeKind, EdgeSpec, EventKind, ObjectKind, ParentBindingRequirement, PlanVersion,
+    EdgeEndpoint, EdgeKind, EdgeSpec, EventKind, ExtraBindingSpec, ObjectKind, PlanVersion,
     PublishRequest, VerificationStore,
 };
 use super::{candidate_ref_for, ge, io, DelegateOptions};
@@ -185,10 +185,12 @@ pub fn delegate_with_options(
             with_cleanup_git(|| {
                 if let Ok(Some(candidate)) = git::read_ref(Path::new(worktree), "HEAD") {
                     if let Ok(Some(old)) = git::read_ref(&repo, &candidate_reference) {
-                        if git::update_ref_cas(&repo, &candidate_reference, &candidate, Some(&old))
-                            .is_ok()
+                        if write_pending_candidate(&directory, &candidate).is_ok()
+                            && git::update_ref_cas(&repo, &candidate_reference, &candidate, Some(&old))
+                                .is_ok()
                         {
                             result.candidate_commit = Some(candidate.as_str().into());
+                            let _ = clear_pending_candidate(&directory);
                         }
                     }
                 }
@@ -260,7 +262,6 @@ pub fn delegate_with_options(
         }
     }
     result.elapsed_ms = elapsed_ms(started);
-    write_result(&directory, &result)?;
     publish_verification_bundle(
         &repo,
         &plan_version,
@@ -268,6 +269,7 @@ pub fn delegate_with_options(
         &result,
         PublishBundleKind::TerminalReceipt { repair_state },
     )?;
+    write_result(&directory, &result)?;
     record_terminal_run_log(&repo, &result);
     Ok(result)
 }
@@ -656,9 +658,9 @@ fn execute(
         let worktree = checks::external_native_path(&worktree.canonicalize().map_err(io)?);
         result.worktree_path = Some(worktree.to_string_lossy().into_owned());
         result.base_commit = Some(base.as_str().into());
-        git::update_ref_cas(repo, candidate_reference, &base, None).map_err(ge)?;
         result.candidate_commit = Some(base.as_str().into());
         write_result(directory, result)?;
+        git::update_ref_cas(repo, candidate_reference, &base, None).map_err(ge)?;
         base_commit = Some(base);
         worktree
     } else {
@@ -863,27 +865,37 @@ fn execute(
         }
 
         let attempt_started = Instant::now();
-        if attempt_index > 1 {
-            result.checks.clear();
-            result.checked_commit = None;
-            result.failure_kind = None;
-        }
-
         let remaining = deadline.remaining(&options.cancelled)?;
         let reserve = Duration::from_millis(repair_plan.effective_reserve());
         let min_retry_budget = Duration::from_millis(repair_plan.min_retry_budget);
-        if attempt_index > 1
-            && (remaining <= reserve || remaining.saturating_sub(reserve) < min_retry_budget)
+        if multi_attempt
+            && (remaining <= reserve
+                || (attempt_index > 1 && remaining.saturating_sub(reserve) < min_retry_budget))
         {
             result.failure_kind = Some(FailureKind::BudgetExceeded);
             record_stop(result, attempt_index, RepairStopReason::BudgetExhausted);
             return Err("repair budget exhausted before final-check reserve".into());
         }
-        cfg.timeout = if multi_attempt && remaining > reserve {
+        let remaining_calls = request
+            .execution
+            .max_tool_calls
+            .saturating_sub(total_tool_calls);
+        if remaining_calls == 0 {
+            result.failure_kind = Some(FailureKind::BudgetExceeded);
+            record_stop(result, attempt_index, RepairStopReason::BudgetExhausted);
+            return Err("tool-call budget exhausted".into());
+        }
+        cfg.max_tool_calls = remaining_calls;
+        cfg.timeout = if multi_attempt {
             remaining.saturating_sub(reserve)
         } else {
             remaining
         };
+        if attempt_index > 1 {
+            result.checks.clear();
+            result.checked_commit = None;
+            result.failure_kind = None;
+        }
 
         let prompt = build_worker_prompt(request, repo, &cwd, repair_feedback.as_ref())?;
         result.phase = Some("worker".into());
@@ -1004,12 +1016,14 @@ fn execute(
         }
         if current_ref_commit.as_ref() != Some(&head) {
             let expected_old = current_ref_commit.as_ref().ok_or("missing candidate ref")?;
+            write_pending_candidate(directory, &head)?;
             git::update_ref_cas(repo, candidate_reference, &head, Some(expected_old))
                 .map_err(ge)?;
             current_ref_commit = Some(head.clone());
         }
         result.candidate_commit = Some(head.as_str().into());
         write_result(directory, result)?;
+        let _ = clear_pending_candidate(directory);
         let changed = git::changed_paths(repo, base, &head).map_err(ge)?;
         let (_, scope, forbidden) = request.mode.workspace().ok_or("missing write scope")?;
         let paths = |values: &[String]| {
@@ -1460,69 +1474,45 @@ fn publish_verification_bundle(
         }
     };
 
-    let publish_slot = |store: &mut VerificationStore,
-                        slot: u32,
-                        primary_kind: ObjectKind,
-                        primary_payload: serde_json::Value,
-                        parent_bindings: Vec<ParentBindingRequirement>,
-                        edges: Vec<EdgeSpec>,
-                        event_kind: EventKind,
-                        event_detail: serde_json::Value| {
-        store
-            .publish(&PublishRequest {
-                job_id: job_id.clone(),
-                plan_id: plan.plan_id.clone(),
-                expected_plan_revision: plan.revision,
-                expected_plan_digest: Some(plan.plan_digest),
+    let extra_bindings: Vec<ExtraBindingSpec> = diagnostic_entries
+        .into_iter()
+        .map(|(slot, check_id, ce_payload)| {
+            let mut diag_detail = serde_json::json!({
+                "role": "repair_diagnostic",
+                "check_id": check_id,
+                "ref": slot,
+            });
+            if let Some(attempt_index) = attempt_field {
+                diag_detail["attempt"] = serde_json::json!(attempt_index);
+            }
+            ExtraBindingSpec {
                 slot,
-                primary_kind,
-                primary_payload,
-                extra_objects: Vec::new(),
-                parent_bindings,
-                edges,
-                event_kind,
-                event_detail,
-            })
-            .map_err(|e| e.to_string())
-    };
-    let primary_pub = publish_slot(
-        &mut store,
-        0,
-        primary_kind,
-        primary_payload,
-        Vec::new(),
-        edges,
-        event_kind,
-        event_detail,
-    )?;
+                kind: ObjectKind::Counterexample,
+                payload: ce_payload,
+                edge_kind: EdgeKind::DerivesFrom,
+                event_kind: EventKind::Published,
+                event_detail: diag_detail,
+            }
+        })
+        .collect();
 
-    for (slot, check_id, ce_payload) in diagnostic_entries {
-        let mut diag_detail = serde_json::json!({
-            "role": "repair_diagnostic",
-            "check_id": check_id,
-            "ref": slot,
-        });
-        if let Some(attempt_index) = attempt_field {
-            diag_detail["attempt"] = serde_json::json!(attempt_index);
-        }
-        publish_slot(
-            &mut store,
-            slot,
-            ObjectKind::Counterexample,
-            ce_payload,
-            vec![ParentBindingRequirement {
-                job_id: job_id.clone(),
-                slot: 0,
-                expected_digest: primary_pub.primary_digest,
-            }],
-            vec![primary_edge(
-                primary_pub.primary_digest,
-                EdgeKind::DerivesFrom,
-            )],
-            EventKind::Published,
-            diag_detail,
-        )?;
-    }
+    store
+        .publish(&PublishRequest {
+            job_id,
+            plan_id: plan.plan_id.clone(),
+            expected_plan_revision: plan.revision,
+            expected_plan_digest: Some(plan.plan_digest),
+            slot: 0,
+            primary_kind,
+            primary_payload,
+            extra_objects: Vec::new(),
+            extra_bindings,
+            parent_bindings: Vec::new(),
+            edges,
+            event_kind,
+            event_detail,
+        })
+        .map_err(|e| e.to_string())?;
 
     Ok(bound_diagnostics)
 }

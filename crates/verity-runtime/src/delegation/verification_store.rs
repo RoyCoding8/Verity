@@ -191,6 +191,16 @@ pub struct EdgeSpec {
 }
 
 #[derive(Debug, Clone)]
+pub struct ExtraBindingSpec {
+    pub slot: u32,
+    pub kind: ObjectKind,
+    pub payload: serde_json::Value,
+    pub edge_kind: EdgeKind,
+    pub event_kind: EventKind,
+    pub event_detail: serde_json::Value,
+}
+
+#[derive(Debug, Clone)]
 pub struct PublishRequest {
     pub job_id: String,
     pub plan_id: String,
@@ -200,6 +210,7 @@ pub struct PublishRequest {
     pub primary_kind: ObjectKind,
     pub primary_payload: serde_json::Value,
     pub extra_objects: Vec<(ObjectKind, serde_json::Value)>,
+    pub extra_bindings: Vec<ExtraBindingSpec>,
     pub parent_bindings: Vec<ParentBindingRequirement>,
     pub edges: Vec<EdgeSpec>,
     pub event_kind: EventKind,
@@ -340,6 +351,12 @@ impl VerificationStore {
         }
         let detail_json = String::from_utf8(canonical_json_bytes(&request.event_detail)?)
             .map_err(|_| StoreError::InvalidInput("event detail is not valid UTF-8".into()))?;
+        let mut extra_detail_jsons = Vec::with_capacity(request.extra_bindings.len());
+        for extra in &request.extra_bindings {
+            let encoded = String::from_utf8(canonical_json_bytes(&extra.event_detail)?)
+                .map_err(|_| StoreError::InvalidInput("event detail is not valid UTF-8".into()))?;
+            extra_detail_jsons.push(encoded);
+        }
         let now_ms = now_unix_ms();
         let tx = self
             .conn
@@ -362,6 +379,13 @@ impl VerificationStore {
                     latest.plan_digest.to_hex()
                 )));
             }
+        }
+        let plan_obj = require_object_conn(&tx, latest.plan_digest, "plan object missing")?;
+        if plan_obj.kind != ObjectKind::Plan {
+            return Err(StoreError::CorruptedObject {
+                digest: latest.plan_digest,
+                reason: format!("expected plan object kind, found '{}'", plan_obj.kind.as_str()),
+            });
         }
 
         for req in &request.parent_bindings {
@@ -403,27 +427,17 @@ impl VerificationStore {
 
         let rev_i64 = i64::try_from(request.expected_plan_revision)
             .map_err(|_| StoreError::InvalidInput("plan revision overflow".into()))?;
-        if let Some(existing) = resolve_binding_conn(&tx, &request.job_id, request.slot)? {
-            if existing.object_digest != primary_digest
-                || existing.plan_id != request.plan_id
-                || existing.plan_revision != request.expected_plan_revision
-            {
-                return Err(StoreError::Conflict(format!(
-                    "conflicting slot binding for job '{}' slot {}: existing {}, attempted {}",
-                    request.job_id,
-                    request.slot,
-                    existing.object_digest.to_hex(),
-                    primary_hex
-                )));
-            }
-        } else {
-            tx.execute(
-                "INSERT INTO binding (job_id, slot, object_digest, plan_id, plan_revision, created_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![request.job_id, i64::from(request.slot), primary_hex, request.plan_id, rev_i64, now_ms],
-            )?;
-        }
-
+        bind_slot_tx(
+            &tx,
+            &request.job_id,
+            request.slot,
+            primary_digest,
+            &primary_hex,
+            &request.plan_id,
+            request.expected_plan_revision,
+            rev_i64,
+            now_ms,
+        )?;
         insert_event_tx(
             &tx,
             &request.job_id,
@@ -434,6 +448,41 @@ impl VerificationStore {
             &detail_json,
             now_ms,
         )?;
+
+        for (extra, extra_detail_json) in request
+            .extra_bindings
+            .iter()
+            .zip(extra_detail_jsons.iter())
+        {
+            let extra_digest = insert_object_tx(&tx, extra.kind, &extra.payload, now_ms)?;
+            let extra_hex = extra_digest.to_hex();
+            tx.execute(
+                "INSERT OR IGNORE INTO edge (child_digest, parent_digest, edge_kind) VALUES (?1, ?2, ?3)",
+                params![extra_hex, primary_hex, extra.edge_kind.as_str()],
+            )?;
+            bind_slot_tx(
+                &tx,
+                &request.job_id,
+                extra.slot,
+                extra_digest,
+                &extra_hex,
+                &request.plan_id,
+                request.expected_plan_revision,
+                rev_i64,
+                now_ms,
+            )?;
+            insert_event_tx(
+                &tx,
+                &request.job_id,
+                &request.plan_id,
+                rev_i64,
+                extra.event_kind,
+                &extra_hex,
+                extra_detail_json,
+                now_ms,
+            )?;
+        }
+
         tx.commit()?;
         Ok(PublishReceipt { primary_digest })
     }
@@ -610,6 +659,38 @@ fn insert_object_tx(
         params![digest_hex, kind.as_str(), canonical, now_ms],
     )?;
     Ok(digest)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bind_slot_tx(
+    tx: &Transaction<'_>,
+    job_id: &str,
+    slot: u32,
+    digest: SpecDigest,
+    digest_hex: &str,
+    plan_id: &str,
+    plan_revision: u64,
+    rev_i64: i64,
+    now_ms: i64,
+) -> Result<(), StoreError> {
+    if let Some(existing) = resolve_binding_conn(tx, job_id, slot)? {
+        if existing.object_digest != digest
+            || existing.plan_id != plan_id
+            || existing.plan_revision != plan_revision
+        {
+            return Err(StoreError::Conflict(format!(
+                "conflicting slot binding for job '{job_id}' slot {slot}: existing {}, attempted {digest_hex}",
+                existing.object_digest.to_hex(),
+            )));
+        }
+        return Ok(());
+    }
+    tx.execute(
+        "INSERT INTO binding (job_id, slot, object_digest, plan_id, plan_revision, created_at_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![job_id, i64::from(slot), digest_hex, plan_id, rev_i64, now_ms],
+    )?;
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -792,6 +873,7 @@ mod tests {
             primary_kind: ObjectKind::Receipt,
             primary_payload: payload,
             extra_objects: vec![],
+            extra_bindings: vec![],
             parent_bindings: vec![],
             edges: vec![],
             event_kind: EventKind::Published,
@@ -1119,5 +1201,61 @@ mod tests {
             .resolve_slot("contended-job", 0)
             .unwrap()
             .is_some());
+    }
+
+    #[test]
+    fn publish_commits_extra_bindings_atomically_and_rolls_back_on_conflict() {
+        let (_dir, mut store, plan) = open_with_plan("extra-bindings", "plan-eb");
+        let mut req = base_publish("job-eb", "plan-eb", 1, 0, json!({"ok": false}));
+        req.extra_bindings.push(ExtraBindingSpec {
+            slot: 1,
+            kind: ObjectKind::Counterexample,
+            payload: json!({"ce": 1}),
+            edge_kind: EdgeKind::DerivesFrom,
+            event_kind: EventKind::Published,
+            event_detail: json!({"role": "diag", "ref": 1}),
+        });
+        let receipt = store.publish(&req).unwrap();
+        let (b1, o1) = store.resolve_slot("job-eb", 1).unwrap().unwrap();
+        assert_eq!(o1.kind, ObjectKind::Counterexample);
+        assert!(store
+            .parents_of(b1.object_digest)
+            .unwrap()
+            .iter()
+            .any(|e| e.parent_digest == receipt.primary_digest
+                && e.edge_kind == EdgeKind::DerivesFrom));
+
+        // Conflicting extra_binding on slot 0 must roll back primary and all events.
+        let mut conflict_req = base_publish("job-rollback", "plan-eb", 1, 0, json!({"ok": false}));
+        conflict_req.extra_bindings.push(ExtraBindingSpec {
+            slot: 0,
+            kind: ObjectKind::Counterexample,
+            payload: json!({"ce": "collides"}),
+            edge_kind: EdgeKind::DerivesFrom,
+            event_kind: EventKind::Published,
+            event_detail: json!({"role": "diag", "ref": 0}),
+        });
+        assert!(matches!(
+            store.publish(&conflict_req),
+            Err(StoreError::Conflict(m)) if m.contains("conflicting slot binding")
+        ));
+        assert!(store.list_bindings("job-rollback").unwrap().is_empty());
+        assert!(store.events_for_job("job-rollback").unwrap().is_empty());
+
+        // Corrupted plan object must fail closed inside publish.
+        store
+            .conn
+            .execute(
+                "UPDATE object SET body = ?1 WHERE digest = ?2",
+                params![b"{\"v\":999}".as_slice(), plan.plan_digest.to_hex()],
+            )
+            .unwrap();
+        let err = store
+            .publish(&base_publish("job-bad-plan", "plan-eb", 1, 0, json!({"x": 1})))
+            .unwrap_err();
+        assert!(
+            matches!(err, StoreError::CorruptedObject { digest, .. } if digest == plan.plan_digest)
+        );
+        assert!(store.list_bindings("job-bad-plan").unwrap().is_empty());
     }
 }

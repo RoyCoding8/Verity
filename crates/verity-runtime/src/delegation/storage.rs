@@ -44,6 +44,19 @@ pub(super) fn storage(repo: &Path) -> Result<PathBuf, String> {
 }
 
 pub(super) fn task_dir(repo: &Path, task: &TaskId) -> Result<PathBuf, String> {
+    const RESERVED_DB_NAMES: &[&str] = &[
+        "verification.db",
+        "verification.db-wal",
+        "verification.db-shm",
+        "verification.db-journal",
+    ];
+    let lower = task.as_str().to_ascii_lowercase();
+    if RESERVED_DB_NAMES.contains(&lower.as_str()) {
+        return Err(format!(
+            "task_id '{}' collides with reserved verification store file",
+            task.as_str()
+        ));
+    }
     Ok(storage(repo)?.join(task.as_str()))
 }
 
@@ -236,6 +249,7 @@ fn append_store_tombstone(
             primary_kind: ObjectKind::Tombstone,
             primary_payload: tombstone_payload,
             extra_objects: Vec::new(),
+            extra_bindings: Vec::new(),
             parent_bindings,
             edges,
             event_kind: EventKind::Tombstoned,
@@ -249,34 +263,45 @@ fn append_store_tombstone(
     Ok(())
 }
 
-pub fn try_load_result(repo: &Path, task_id: &str) -> Result<Option<DelegationResult>, String> {
-    let repo = repository(repo)?;
-    let directory = task_directory(&repo, task_id)?;
+fn load_result_unlocked(
+    directory: &Path,
+    task_id: &str,
+) -> Result<Option<DelegationResult>, String> {
     let path = directory.join("result.json");
     let raw = match fs::read_to_string(&path) {
         Ok(raw) => raw,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(io(error)),
     };
-    let mut result = DelegationResult::from_json(&raw)?;
+    let result = DelegationResult::from_json(&raw)?;
     if result.task_id != task_id {
         return Err("result task identity mismatch".into());
     }
+    result.validate_persisted()?;
+    Ok(Some(result))
+}
+
+pub fn try_load_result(repo: &Path, task_id: &str) -> Result<Option<DelegationResult>, String> {
+    let repo = repository(repo)?;
+    let directory = task_directory(&repo, task_id)?;
+    let Some(mut result) = load_result_unlocked(&directory, task_id)? else {
+        return Ok(None);
+    };
     if result.lifecycle == Lifecycle::Running && !controller_active(&directory.join("active"))? {
-        // Re-read once so a controller that finished and dropped its active lock
-        // between our first read and controller_active() is never clobbered.
-        let fresh_raw = fs::read_to_string(&path).map_err(io)?;
-        let mut fresh = DelegationResult::from_json(&fresh_raw)?;
-        if fresh.task_id != task_id {
-            return Err("result task identity mismatch".into());
+        // Hold cleanup.lock across re-read, reconciliation, write, and tombstone
+        // so recovery never clobbers a concurrent cleanup's cleaned_up = true.
+        let _guard = ActiveTask::try_acquire(directory.join("cleanup.lock"))?;
+        if let Some(mut fresh) = load_result_unlocked(&directory, task_id)? {
+            if fresh.lifecycle == Lifecycle::Running
+                && !controller_active(&directory.join("active"))?
+            {
+                let _ = claim_outcome(&directory, OutcomeClaim::Finish)?;
+                reconcile_interrupted(&directory, &mut fresh);
+                atomic_write(&directory.join("result.json"), &fresh.to_json())?;
+                append_store_tombstone(&repo, &fresh, "controller_interrupted")?;
+            }
+            result = fresh;
         }
-        if fresh.lifecycle == Lifecycle::Running {
-            let _ = claim_outcome(&directory, OutcomeClaim::Finish)?;
-            reconcile_interrupted(&directory, &mut fresh);
-            let _ = atomic_write(&path, &fresh.to_json());
-            append_store_tombstone(&repo, &fresh, "controller_interrupted")?;
-        }
-        result = fresh;
     }
     Ok(Some(result))
 }
@@ -408,7 +433,7 @@ pub fn clear_pending_cancel(repo: &Path, task_id: &str) -> Result<PendingCancelS
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(io(error)),
         }
-        if !promoting_path.exists() || Instant::now() >= deadline {
+        if !promoting_path.exists() {
             return match read_outcome_claim(&directory)? {
                 Some(OutcomeClaim::Cancel) => Ok(PendingCancelStatus::AlreadyCancelled),
                 Some(OutcomeClaim::Finish) => Ok(PendingCancelStatus::AlreadyFinished),
@@ -419,6 +444,13 @@ pub fn clear_pending_cancel(repo: &Path, task_id: &str) -> Result<PendingCancelS
                     }
                     Err(error) => Err(io(error)),
                 },
+            };
+        }
+        if Instant::now() >= deadline {
+            return match read_outcome_claim(&directory)? {
+                Some(OutcomeClaim::Cancel) => Ok(PendingCancelStatus::AlreadyCancelled),
+                Some(OutcomeClaim::Finish) => Ok(PendingCancelStatus::AlreadyFinished),
+                None => Err("cancel promotion still in progress; retry".into()),
             };
         }
         std::thread::sleep(Duration::from_millis(10));
@@ -466,6 +498,34 @@ pub fn list_results(repo: &Path) -> Result<Vec<DelegationResult>, String> {
 
 const CLEANUP_INTENT_FILE: &str = "cleanup_intent.json";
 const CLEANUP_TOKEN_FILE: &str = ".verity-cleanup-token";
+const PENDING_CANDIDATE_FILE: &str = "pending-candidate-commit";
+
+pub(super) fn write_pending_candidate(directory: &Path, commit: &CommitOid) -> Result<(), String> {
+    atomic_write(&directory.join(PENDING_CANDIDATE_FILE), commit.as_str())
+}
+
+fn read_pending_candidate(directory: &Path) -> Result<Option<String>, String> {
+    match fs::read_to_string(directory.join(PENDING_CANDIDATE_FILE)) {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(trimmed.to_owned()))
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(io(error)),
+    }
+}
+
+pub(super) fn clear_pending_candidate(directory: &Path) -> Result<(), String> {
+    match fs::remove_file(directory.join(PENDING_CANDIDATE_FILE)) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(io(error)),
+    }
+}
 
 fn generate_cleanup_token(task_id: &str, expected_candidate: &str) -> String {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -584,8 +644,12 @@ pub fn cleanup(
     if controller_active(&active)? {
         return Err("refusing cleanup of active or interrupted-unknown worker".into());
     }
-    let mut result = load_result(&repo, task.as_str())?;
-    if result.candidate_commit.as_deref() != Some(expected_candidate) {
+    let mut result = load_result_unlocked(&directory, task.as_str())?
+        .ok_or_else(|| format!("delegation result not found for task '{task_id}'"))?;
+    let pending_candidate = read_pending_candidate(&directory)?;
+    if result.candidate_commit.as_deref() != Some(expected_candidate)
+        && pending_candidate.as_deref() != Some(expected_candidate)
+    {
         return Err("cleanup candidate identity mismatch".into());
     }
     if result.cleaned_up {
@@ -674,13 +738,13 @@ pub fn cleanup(
                 let token = intent_token
                     .filter(|_| token_matches)
                     .unwrap_or_else(|| generate_cleanup_token(task.as_str(), expected_candidate));
-                atomic_write(&worktree.join(CLEANUP_TOKEN_FILE), &token)?;
                 write_cleanup_intent(
                     &intent_path,
                     expected_candidate,
                     &canonical_worktree,
                     &token,
                 )?;
+                atomic_write(&worktree.join(CLEANUP_TOKEN_FILE), &token)?;
                 git::remove_worktree(&repo, &worktree).map_err(ge)?;
                 true
             }
@@ -711,6 +775,7 @@ pub fn cleanup(
     }
     atomic_write(&directory.join("result.json"), &result.to_json())?;
     append_store_tombstone(&repo, &result, "cleaned_up")?;
+    let _ = clear_pending_candidate(&directory);
     match fs::remove_file(active) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -1556,5 +1621,65 @@ mod tests {
             PendingCancelStatus::NotPending
         );
         handle3.join().unwrap();
+    }
+
+    #[test]
+    fn task_dir_rejects_reserved_verification_db_names() {
+        let (_temp, repo, _wt, _intent, _cand, _rref) =
+            setup_partial_removal_fixture("reserved-names", "NormalTask", false);
+        for name in [
+            "verification.db",
+            "VERIFICATION.DB",
+            "verification.db-wal",
+            "verification.db-shm",
+            "verification.db-journal",
+        ] {
+            let task = TaskId::parse(name).unwrap();
+            let err = task_dir(&repo, &task).unwrap_err();
+            assert!(err.contains("reserved"), "{name}: {err}");
+        }
+    }
+
+    #[test]
+    fn clear_pending_cancel_errors_when_promotion_remains_unresolved() {
+        let (_temp, repo, _wt, _intent, _cand, _rref) =
+            setup_partial_removal_fixture("undo-stuck", "UndoStuck", false);
+        let dir = task_dir(&repo, &TaskId::parse("UndoStuck").unwrap()).unwrap();
+        let promoting = dir.join(CANCEL_PROMOTING_FILE);
+        publish_new_file(&promoting, br#"{"nonce":"n-stuck","grace_ms":5000}"#).unwrap();
+        let err = clear_pending_cancel(&repo, "UndoStuck").unwrap_err();
+        assert!(err.contains("cancel promotion still in progress"), "{err}");
+    }
+
+    #[test]
+    fn cleanup_accepts_pending_candidate_and_clears_sidecar() {
+        let (_temp, repo, _wt, _intent, candidate, _rref) =
+            setup_partial_removal_fixture("pending-cand", "PendingCand", true);
+        let dir = task_dir(&repo, &TaskId::parse("PendingCand").unwrap()).unwrap();
+        let mut result = load_result(&repo, "PendingCand").unwrap();
+        result.candidate_commit = Some("1".repeat(40));
+        atomic_write(&dir.join("result.json"), &result.to_json()).unwrap();
+        write_pending_candidate(&dir, &candidate).unwrap();
+
+        let cleaned = cleanup(&repo, "PendingCand", candidate.as_str()).unwrap();
+        assert!(cleaned.cleaned_up);
+        assert!(!dir.join(PENDING_CANDIDATE_FILE).exists());
+    }
+
+    #[test]
+    fn try_load_result_rejects_tampered_completed_checked_result() {
+        let (_temp, repo, _wt, _intent, candidate, _rref) =
+            setup_partial_removal_fixture("tampered-load", "TamperedLoad", false);
+        let dir = task_dir(&repo, &TaskId::parse("TamperedLoad").unwrap()).unwrap();
+        let mut result = load_result(&repo, "TamperedLoad").unwrap();
+        result.mode = "tested".into();
+        result.lifecycle = Lifecycle::Completed;
+        result.checking = CheckingOutcome::Passed;
+        result.candidate_commit = Some(candidate.as_str().into());
+        result.checked_commit = None;
+        atomic_write(&dir.join("result.json"), &result.to_json()).unwrap();
+
+        let err = try_load_result(&repo, "TamperedLoad").unwrap_err();
+        assert!(err.contains("does not match"), "{err}");
     }
 }

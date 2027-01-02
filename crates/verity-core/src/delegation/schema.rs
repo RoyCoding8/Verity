@@ -772,6 +772,38 @@ impl DelegationResult {
     pub fn to_json(&self) -> String {
         serde_json::to_string(self).expect("serializable result")
     }
+    pub fn validate_persisted(&self) -> Result<(), String> {
+        for check in &self.checks {
+            for ce in &check.counterexamples {
+                ce.validate()?;
+            }
+        }
+        if self.lifecycle == Lifecycle::Completed
+            && self.checking == CheckingOutcome::Passed
+            && matches!(self.mode.as_str(), "tested" | "formal")
+        {
+            if self.candidate_commit.is_none() {
+                return Err("completed checked result missing candidate_commit".into());
+            }
+            if self.candidate_commit != self.checked_commit {
+                return Err(
+                    "completed checked result candidate_commit does not match checked_commit"
+                        .into(),
+                );
+            }
+            if self.checks.is_empty() {
+                return Err("completed checked result has no checks".into());
+            }
+            if self
+                .checks
+                .iter()
+                .any(|check| check.outcome != CheckingOutcome::Passed)
+            {
+                return Err("completed checked result contains non-passing check".into());
+            }
+        }
+        Ok(())
+    }
     pub fn to_consumer_dto(
         &self,
         ref_slot: Option<u64>,
@@ -1339,5 +1371,63 @@ mod tests {
         })
         .to_string();
         assert!(SpecRefuted::from_json(&bad_json).is_err());
+    }
+
+    #[test]
+    fn validate_persisted_rejects_tampered_completed_checked_results() {
+        let mut passed = sample_check_result("ok", "ev.log");
+        passed.outcome = CheckingOutcome::Passed;
+        passed.failed = 0;
+
+        let mut valid = sample_delegation_result("ok", "ok", "ev.log", passed.clone());
+        valid.lifecycle = Lifecycle::Completed;
+        valid.checking = CheckingOutcome::Passed;
+        valid.failure_kind = None;
+        valid.phase = None;
+        assert_eq!(valid.validate_persisted(), Ok(()));
+
+        let mut missing_candidate = valid.clone();
+        missing_candidate.candidate_commit = None;
+        assert!(missing_candidate
+            .validate_persisted()
+            .unwrap_err()
+            .contains("candidate_commit"));
+
+        let mut mismatched = valid.clone();
+        mismatched.checked_commit = Some("d".repeat(40));
+        assert!(mismatched
+            .validate_persisted()
+            .unwrap_err()
+            .contains("does not match"));
+
+        let mut empty_checks = valid.clone();
+        empty_checks.checks.clear();
+        assert!(empty_checks
+            .validate_persisted()
+            .unwrap_err()
+            .contains("no checks"));
+
+        let mut non_passing = valid.clone();
+        non_passing.checks[0].outcome = CheckingOutcome::Failed;
+        assert!(non_passing
+            .validate_persisted()
+            .unwrap_err()
+            .contains("non-passing"));
+
+        let mut bad_ce = valid;
+        bad_ce.checks[0]
+            .counterexamples
+            .push(CounterexampleV1::InfrastructureBlocked {
+                check_id: "check-1".into(),
+                tool: "kani".into(),
+                code: "err".into(),
+                scope: ClaimScope::Code,
+                replay: ReplayStatus::Unavailable,
+                evidence_digest: "not-hex".into(),
+            });
+        assert!(bad_ce
+            .validate_persisted()
+            .unwrap_err()
+            .contains("evidence_digest"));
     }
 }
