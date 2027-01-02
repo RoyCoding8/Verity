@@ -7,7 +7,7 @@ use std::process::{Command, Output};
 use std::sync::{atomic::AtomicBool, Arc};
 use std::time::{Duration, Instant};
 use verity_core::git_parse::{parse_cat_file_batch, parse_merge_tree_z, parse_raw_diff_z};
-use verity_core::{CommitOid, RelPath, TaskId};
+use verity_core::{sha256_bytes, CommitOid, RelPath, SpecDigest, TaskId};
 
 pub use verity_core::git_parse::MergeOutcome;
 
@@ -352,7 +352,7 @@ pub fn create_scratch_checkout(
 }
 
 pub fn clean_ignored(checkout: &Path) -> Result<(), GitError> {
-    require_git_ok(checkout, &["clean", "-fdX"])?;
+    require_git_ok(checkout, &["clean", "-ffdX"])?;
     Ok(())
 }
 
@@ -368,6 +368,18 @@ fn core_symlinks_disabled(checkout: &Path) -> Result<bool, GitError> {
             code,
             stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
         }),
+    }
+}
+
+fn git_blob_oid_hex(bytes: &[u8], oid_len: usize) -> String {
+    if oid_len == 64 {
+        let header = format!("blob {}\0", bytes.len());
+        let mut data = Vec::with_capacity(header.len() + bytes.len());
+        data.extend_from_slice(header.as_bytes());
+        data.extend_from_slice(bytes);
+        SpecDigest::from_bytes(sha256_bytes(&data)).to_hex()
+    } else {
+        git_blob_sha1_hex(bytes)
     }
 }
 
@@ -536,7 +548,7 @@ pub fn verify_checkout_integrity(checkout: &Path, expected: &CommitOid) -> Resul
                     "checker entry '{rel}' is no longer a symlink; verdict rejected"
                 )));
             };
-            let actual = git_blob_sha1_hex(&target_bytes);
+            let actual = git_blob_oid_hex(&target_bytes, oid.len());
             if actual != oid {
                 return Err(GitError::InvalidOutput(format!(
                     "checker symlink '{rel}' OID mismatch (expected {oid}, got {actual}); verdict rejected"
@@ -551,7 +563,7 @@ pub fn verify_checkout_integrity(checkout: &Path, expected: &CommitOid) -> Resul
             let bytes = std::fs::read(&disk_path).map_err(|e| {
                 GitError::Io(format!("failed to read checker file '{rel}': {e}"))
             })?;
-            let actual_oid = git_blob_sha1_hex(&bytes);
+            let actual_oid = git_blob_oid_hex(&bytes, oid.len());
             if actual_oid != oid {
                 return Err(GitError::InvalidOutput(format!(
                     "checker file '{rel}' OID mismatch (expected {oid}, got {actual_oid}); verdict rejected"
@@ -1074,6 +1086,64 @@ ignored_dir/
             std::fs::write(scratch.join("link.txt"), b"evil.txt").unwrap();
             assert!(verify_checkout_integrity(&scratch, &commit).is_err());
         }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn clean_ignored_removes_nested_git_repo() {
+        let root = std::env::temp_dir().join(format!(
+            "verity-git-clean-nested-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        assert!(run_git(&root, &["init", "-b", "main"])
+            .unwrap()
+            .status
+            .success());
+        std::fs::write(root.join(".gitignore"), "nested/\n").unwrap();
+        let _base = commit_worktree_changes(&root, "base").unwrap();
+
+        let nested = root.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        assert!(run_git(&nested, &["init", "-b", "main"])
+            .unwrap()
+            .status
+            .success());
+        std::fs::write(nested.join("data.txt"), "stale\n").unwrap();
+        assert!(nested.join(".git").exists());
+
+        clean_ignored(&root).unwrap();
+        assert!(!nested.exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn verify_checkout_integrity_supports_sha256_repo() {
+        let root = std::env::temp_dir().join(format!(
+            "verity-git-sha256-integrity-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let init = run_git(&repo, &["init", "--object-format=sha256", "-b", "main"]).unwrap();
+        if !init.status.success() {
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        }
+        std::fs::write(repo.join("hello.txt"), "sha256 content\n").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("hello.txt", repo.join("link.txt")).unwrap();
+        let commit = commit_worktree_changes(&repo, "base").unwrap();
+        assert_eq!(commit.as_str().len(), 64);
+
+        verify_checkout_integrity(&repo, &commit).unwrap();
+
+        std::fs::write(repo.join("hello.txt"), "tampered\n").unwrap();
+        assert!(verify_checkout_integrity(&repo, &commit).is_err());
 
         let _ = std::fs::remove_dir_all(&root);
     }

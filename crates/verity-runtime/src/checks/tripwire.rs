@@ -101,6 +101,7 @@ pub struct ToolchainSnapshot {
     pub tools: BTreeMap<String, ResolvedTool>,
     pub watched_files: BTreeMap<PathBuf, SpecDigest>,
     watches: BTreeSet<Watch>,
+    tlc_jar: Option<ResolvedTool>,
 }
 
 impl ToolchainSnapshot {
@@ -120,6 +121,18 @@ impl ToolchainSnapshot {
             let digest = hash_file(&path)?;
             tools.insert(logical.to_string(), ResolvedTool { path, digest });
         }
+        let tlc_jar = if selected.contains("java") {
+            match std::env::var_os("VERITY_TLC_JAR") {
+                Some(raw) => {
+                    let path = canonicalize_file(Path::new(&raw))?;
+                    let digest = hash_file(&path)?;
+                    Some(ResolvedTool { path, digest })
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
         for dir in extra_watched_dirs {
             let canon = dir.canonicalize().map_err(|e| {
                 format!("failed to canonicalize watched dir {}: {e}", dir.display())
@@ -138,44 +151,33 @@ impl ToolchainSnapshot {
             tools,
             watched_files,
             watches,
+            tlc_jar,
         })
     }
 
-    /// Fails closed when a checker program resolves to a different file, appears, disappears,
-    /// or changes, or when any file in the captured load set is added, removed, or modified.
+    /// Fails closed when a checker program or `VERITY_TLC_JAR` resolves to a different file,
+    /// appears, disappears, or changes, or when any file in the captured load set is added,
+    /// removed, or modified.
     pub fn verify_unchanged(&self) -> Result<(), String> {
         let mut deltas = Vec::new();
         for (logical, program, env_var) in selected_tools(&self.selected) {
             let current = resolve_logical(program, env_var).map(|p| canonicalize_file(&p));
-            match (self.tools.get(logical), current) {
-                (None, None) => {}
-                (None, Some(path)) => deltas.push(format!(
-                    "tool {logical} appeared: {}",
-                    path.map_or_else(|e| e, |p| p.display().to_string())
-                )),
-                (Some(expected), None) => deltas.push(format!(
-                    "tool {logical} no longer resolves: {}",
-                    expected.path.display()
-                )),
-                (Some(_), Some(Err(err))) => {
-                    deltas.push(format!("tool {logical} is unreadable: {err}"))
-                }
-                (Some(expected), Some(Ok(path))) if path != expected.path => deltas.push(format!(
-                    "tool {logical} now resolves to {} instead of {}",
-                    path.display(),
-                    expected.path.display()
-                )),
-                (Some(expected), Some(Ok(path))) => match hash_file(&path) {
-                    Ok(digest) if digest == expected.digest => {}
-                    Ok(digest) => deltas.push(format!(
-                        "modified tool {logical} ({}): was {}, now {}",
-                        path.display(),
-                        expected.digest.to_hex(),
-                        digest.to_hex()
-                    )),
-                    Err(err) => deltas.push(format!("tool {logical} is unreadable: {err}")),
-                },
-            }
+            check_resolved(
+                &format!("tool {logical}"),
+                self.tools.get(logical),
+                current,
+                &mut deltas,
+            );
+        }
+        if self.selected.contains("java") {
+            let current_jar =
+                std::env::var_os("VERITY_TLC_JAR").map(|p| canonicalize_file(Path::new(&p)));
+            check_resolved(
+                "VERITY_TLC_JAR",
+                self.tlc_jar.as_ref(),
+                current_jar,
+                &mut deltas,
+            );
         }
         let current = scan(&self.watches)?;
         for (path, expected) in &self.watched_files {
@@ -204,6 +206,41 @@ impl ToolchainSnapshot {
                 deltas.join("\n")
             ))
         }
+    }
+}
+
+fn check_resolved(
+    label: &str,
+    expected: Option<&ResolvedTool>,
+    current: Option<Result<PathBuf, String>>,
+    deltas: &mut Vec<String>,
+) {
+    match (expected, current) {
+        (None, None) => {}
+        (None, Some(path)) => deltas.push(format!(
+            "{label} appeared: {}",
+            path.map_or_else(|e| e, |p| p.display().to_string())
+        )),
+        (Some(expected), None) => deltas.push(format!(
+            "{label} no longer resolves: {}",
+            expected.path.display()
+        )),
+        (Some(_), Some(Err(err))) => deltas.push(format!("{label} is unreadable: {err}")),
+        (Some(expected), Some(Ok(path))) if path != expected.path => deltas.push(format!(
+            "{label} now resolves to {} instead of {}",
+            path.display(),
+            expected.path.display()
+        )),
+        (Some(expected), Some(Ok(path))) => match hash_file(&path) {
+            Ok(digest) if digest == expected.digest => {}
+            Ok(digest) => deltas.push(format!(
+                "modified {label} ({}): was {}, now {}",
+                path.display(),
+                expected.digest.to_hex(),
+                digest.to_hex()
+            )),
+            Err(err) => deltas.push(format!("{label} is unreadable: {err}")),
+        },
     }
 }
 
@@ -265,36 +302,34 @@ fn runtime_watches(logical: &str, program: &Path, cwd: &Path) -> Vec<Watch> {
                 ]
             })
             .unwrap_or_default(),
-        "java" => {
-            let mut watches = probe(program, cwd, &["-XshowSettings:properties", "-version"])
-                .and_then(|text| {
-                    text.lines()
-                        .find_map(|line| line.trim().strip_prefix("java.home = ").map(PathBuf::from))
-                })
-                .map(|home| {
-                    vec![
-                        Watch::Files(home.join("bin")),
-                        Watch::Files(home.join("lib")),
-                    ]
-                })
-                .unwrap_or_default();
-            if let Some(jar) = std::env::var_os("VERITY_TLC_JAR") {
-                watches.push(Watch::File(PathBuf::from(jar)));
-            }
-            watches
-        }
-        "kani" => program
-            .parent()
-            .map(|dir| {
+        "java" => probe(program, cwd, &["-XshowSettings:properties", "-version"])
+            .and_then(|text| {
+                text.lines()
+                    .find_map(|line| line.trim().strip_prefix("java.home = ").map(PathBuf::from))
+            })
+            .map(|home| {
                 vec![
-                    Watch::File(dir.join("cargo-kani")),
-                    Watch::File(dir.join("cargo-kani.exe")),
+                    Watch::Files(home.join("bin")),
+                    Watch::Files(home.join("lib")),
                 ]
             })
             .unwrap_or_default(),
+        "kani" => program
+            .canonicalize()
+            .ok()
+            .and_then(|canon| {
+                canon.parent().map(|dir| {
+                    vec![
+                        Watch::File(dir.join("cargo-kani")),
+                        Watch::File(dir.join("cargo-kani.exe")),
+                    ]
+                })
+            })
+            .unwrap_or_default(),
         "verus" => program
-            .parent()
-            .map(|dir| vec![Watch::Files(dir.into())])
+            .canonicalize()
+            .ok()
+            .and_then(|canon| canon.parent().map(|dir| vec![Watch::Files(dir.into())]))
             .unwrap_or_default(),
         "python" => probe(program, cwd, &["-I", "-B", "-c", PYTHON_LOAD_SET_PROBE])
             .map(|text| {
@@ -560,5 +595,111 @@ mod tests {
             .map(|(name, ..)| name)
             .collect();
         assert_eq!(logical, BTreeSet::from(["kani", "cargo-kani"]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kani_and_verus_watch_canonical_sibling_dir() {
+        let dir = TempDir::new("canon-siblings");
+        let real_kani = dir.path().join("real-kani");
+        let real_verus = dir.path().join("real-verus");
+        let bin_dir = dir.path().join("bin");
+        fs::create_dir_all(&real_kani).unwrap();
+        fs::create_dir_all(&real_verus).unwrap();
+        fs::create_dir_all(&bin_dir).unwrap();
+
+        let kani_bin = real_kani.join("kani");
+        let cargo_kani = real_kani.join("cargo-kani");
+        fs::write(&kani_bin, b"kani").unwrap();
+        fs::write(&cargo_kani, b"cargo-kani").unwrap();
+        let kani_link = bin_dir.join("kani");
+        std::os::unix::fs::symlink(&kani_bin, &kani_link).unwrap();
+
+        let kani_watches = runtime_watches("kani", &kani_link, dir.path());
+        assert!(kani_watches.contains(&Watch::File(cargo_kani.canonicalize().unwrap())));
+
+        let verus_bin = real_verus.join("verus");
+        fs::write(&verus_bin, b"verus").unwrap();
+        let verus_link = bin_dir.join("verus");
+        std::os::unix::fs::symlink(&verus_bin, &verus_link).unwrap();
+
+        let verus_watches = runtime_watches("verus", &verus_link, dir.path());
+        assert!(verus_watches.contains(&Watch::Files(real_verus.canonicalize().unwrap())));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tlc_jar_retarget_appearance_disappearance_and_edit_fail_closed() {
+        struct EnvGuard(Option<std::ffi::OsString>);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(val) => std::env::set_var("VERITY_TLC_JAR", val),
+                    None => std::env::remove_var("VERITY_TLC_JAR"),
+                }
+            }
+        }
+        let _guard = EnvGuard(std::env::var_os("VERITY_TLC_JAR"));
+
+        let dir = TempDir::new("tlc-jar");
+        let jar_a = dir.path().join("a.jar");
+        let jar_b = dir.path().join("b.jar");
+        let link = dir.path().join("tla2tools.jar");
+        fs::write(&jar_a, b"same-bytes").unwrap();
+        fs::write(&jar_b, b"same-bytes").unwrap();
+        std::os::unix::fs::symlink(&jar_a, &link).unwrap();
+        std::env::set_var("VERITY_TLC_JAR", &link);
+
+        let mut tools = BTreeMap::new();
+        if let Some(raw_java) = resolve_logical("java", None) {
+            let path = canonicalize_file(&raw_java).unwrap();
+            let digest = hash_file(&path).unwrap();
+            tools.insert("java".to_string(), ResolvedTool { path, digest });
+        }
+
+        let initial_path = canonicalize_file(&link).unwrap();
+        let initial_digest = hash_file(&initial_path).unwrap();
+        let snap = ToolchainSnapshot {
+            selected: BTreeSet::from(["java"]),
+            tools: tools.clone(),
+            watched_files: BTreeMap::new(),
+            watches: BTreeSet::new(),
+            tlc_jar: Some(ResolvedTool {
+                path: initial_path,
+                digest: initial_digest,
+            }),
+        };
+        snap.verify_unchanged().unwrap();
+
+        // Retarget symlink to a different file with identical bytes.
+        fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&jar_b, &link).unwrap();
+        let err = snap.verify_unchanged().unwrap_err();
+        assert!(err.contains("VERITY_TLC_JAR now resolves to"), "{err}");
+
+        // Restore symlink and modify jar content.
+        fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&jar_a, &link).unwrap();
+        fs::write(&jar_a, b"tampered-bytes").unwrap();
+        let err = snap.verify_unchanged().unwrap_err();
+        assert!(err.contains("modified VERITY_TLC_JAR"), "{err}");
+
+        // Unset VERITY_TLC_JAR.
+        std::env::remove_var("VERITY_TLC_JAR");
+        let err = snap.verify_unchanged().unwrap_err();
+        assert!(err.contains("VERITY_TLC_JAR no longer resolves"), "{err}");
+
+        // Appearance when snapshot had no jar configured.
+        let empty_snap = ToolchainSnapshot {
+            selected: BTreeSet::from(["java"]),
+            tools,
+            watched_files: BTreeMap::new(),
+            watches: BTreeSet::new(),
+            tlc_jar: None,
+        };
+        empty_snap.verify_unchanged().unwrap();
+        std::env::set_var("VERITY_TLC_JAR", &link);
+        let err = empty_snap.verify_unchanged().unwrap_err();
+        assert!(err.contains("VERITY_TLC_JAR appeared"), "{err}");
     }
 }
