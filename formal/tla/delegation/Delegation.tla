@@ -236,17 +236,18 @@ RecoverInterrupted ==
     /\ activeLock = "StaleCrash"
     /\ cleanupLock = "Free"
     /\ result = "None"
-    /\ result' = IF (outcomeClaim = "Cancel" \/ cancelRequested)
-                 THEN "Cancelled"
-                 ELSE "Failed"
+    /\ LET claim == IF outcomeClaim = "None" THEN "Finish" ELSE outcomeClaim
+       IN /\ outcomeClaim' = claim
+          /\ result' = IF (claim = "Cancel" \/ cancelRequested)
+                       THEN "Cancelled"
+                       ELSE "Failed"
     /\ dir' = "Committed"
     /\ activeLock' = "Free"
     /\ runState' = IF runState = "Backgrounded" THEN "CompletedPendingWake" ELSE "Notified"
     /\ wakeQueued' = (runState = "Backgrounded")
     /\ wakeCount' = IF runState = "Backgrounded" THEN wakeCount ELSE wakeCount + 1
     /\ UNCHANGED <<worktree, ref, cleanupLock, cleanedUp, cancelRequested,
-                   cancelPending, outcomeClaim, latch, cleanupCrashed,
-                   wasBackgrounded>>
+                   cancelPending, latch, cleanupCrashed, wasBackgrounded>>
 
 Next ==
     \/ ReserveTaskDir

@@ -871,7 +871,10 @@ fn execute(
 
         let remaining = deadline.remaining(&options.cancelled)?;
         let reserve = Duration::from_millis(repair_plan.effective_reserve());
-        if attempt_index > 1 && remaining <= reserve {
+        let min_retry_budget = Duration::from_millis(repair_plan.min_retry_budget);
+        if attempt_index > 1
+            && (remaining <= reserve || remaining.saturating_sub(reserve) < min_retry_budget)
+        {
             result.failure_kind = Some(FailureKind::BudgetExceeded);
             record_stop(result, attempt_index, RepairStopReason::BudgetExhausted);
             return Err("repair budget exhausted before final-check reserve".into());

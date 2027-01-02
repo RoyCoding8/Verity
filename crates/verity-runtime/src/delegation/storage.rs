@@ -14,6 +14,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 use verity_core::delegation::{CheckingOutcome, DelegationResult, FailureKind, Lifecycle};
 use verity_core::{CommitOid, SpecDigest, TaskId};
 
@@ -270,6 +271,7 @@ pub fn try_load_result(repo: &Path, task_id: &str) -> Result<Option<DelegationRe
             return Err("result task identity mismatch".into());
         }
         if fresh.lifecycle == Lifecycle::Running {
+            let _ = claim_outcome(&directory, OutcomeClaim::Finish)?;
             reconcile_interrupted(&directory, &mut fresh);
             let _ = atomic_write(&path, &fresh.to_json());
             append_store_tombstone(&repo, &fresh, "controller_interrupted")?;
@@ -381,20 +383,46 @@ pub fn clear_pending_cancel(repo: &Path, task_id: &str) -> Result<PendingCancelS
     if !has_exact_task_dir(&root, task_id)? {
         return Ok(PendingCancelStatus::NotPending);
     }
-    let removed = match fs::remove_file(directory.join(CANCEL_PENDING_FILE)) {
+    let pending_path = directory.join(CANCEL_PENDING_FILE);
+    let promoting_path = directory.join(CANCEL_PROMOTING_FILE);
+    let mut removed = match fs::remove_file(&pending_path) {
         Ok(()) => true,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
         Err(error) => return Err(io(error)),
     };
-    Ok(match read_outcome_claim(&directory)? {
-        Some(OutcomeClaim::Cancel) => PendingCancelStatus::AlreadyCancelled,
-        Some(OutcomeClaim::Finish) => PendingCancelStatus::AlreadyFinished,
-        None if removed => PendingCancelStatus::Undone,
-        None if directory.join(CANCEL_PROMOTING_FILE).exists() => {
-            PendingCancelStatus::AlreadyCancelled
+    let deadline = Instant::now() + Duration::from_millis(500);
+    loop {
+        match read_outcome_claim(&directory)? {
+            Some(OutcomeClaim::Cancel) => return Ok(PendingCancelStatus::AlreadyCancelled),
+            Some(OutcomeClaim::Finish) => return Ok(PendingCancelStatus::AlreadyFinished),
+            None => {}
         }
-        None => PendingCancelStatus::NotPending,
-    })
+        if removed {
+            return Ok(PendingCancelStatus::Undone);
+        }
+        match fs::remove_file(&pending_path) {
+            Ok(()) => {
+                removed = true;
+                continue;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(io(error)),
+        }
+        if !promoting_path.exists() || Instant::now() >= deadline {
+            return match read_outcome_claim(&directory)? {
+                Some(OutcomeClaim::Cancel) => Ok(PendingCancelStatus::AlreadyCancelled),
+                Some(OutcomeClaim::Finish) => Ok(PendingCancelStatus::AlreadyFinished),
+                None => match fs::remove_file(&pending_path) {
+                    Ok(()) => Ok(PendingCancelStatus::Undone),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        Ok(PendingCancelStatus::NotPending)
+                    }
+                    Err(error) => Err(io(error)),
+                },
+            };
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -678,6 +706,7 @@ pub fn cleanup(
     }
     result.cleaned_up = true;
     if result.lifecycle == Lifecycle::Running {
+        let _ = claim_outcome(&directory, OutcomeClaim::Finish)?;
         reconcile_interrupted(&directory, &mut result);
     }
     atomic_write(&directory.join("result.json"), &result.to_json())?;
@@ -1442,5 +1471,90 @@ mod tests {
             PendingCancelStatus::Undone
         );
         assert!(!pending.exists());
+    }
+
+    #[test]
+    fn try_load_result_claims_finish_on_interrupted_running_task() {
+        let (_temp, repo, _worktree, _intent_path, _candidate, _candidate_ref) =
+            setup_partial_removal_fixture("load-claim-finish", "InterruptedClaim", false);
+        let dir = task_dir(&repo, &TaskId::parse("InterruptedClaim").unwrap()).unwrap();
+
+        let mut running = load_result(&repo, "InterruptedClaim").unwrap();
+        running.lifecycle = Lifecycle::Running;
+        running.checking = CheckingOutcome::Pending;
+        atomic_write(&dir.join("result.json"), &running.to_json()).unwrap();
+
+        let loaded = try_load_result(&repo, "InterruptedClaim").unwrap().unwrap();
+        assert_eq!(loaded.lifecycle, Lifecycle::Failed);
+        assert_eq!(
+            read_outcome_claim(&dir).unwrap(),
+            Some(OutcomeClaim::Finish)
+        );
+        assert_eq!(
+            claim_outcome(&dir, OutcomeClaim::Cancel).unwrap(),
+            OutcomeClaim::Finish
+        );
+    }
+
+    #[test]
+    fn clear_pending_cancel_waits_for_cancel_promoting_resolution() {
+        // Restored cancel-pending resolves to Undone.
+        let (_temp, repo, _worktree, _intent_path, _candidate, _candidate_ref) =
+            setup_partial_removal_fixture("undo-restore", "UndoRestore", false);
+        let dir = task_dir(&repo, &TaskId::parse("UndoRestore").unwrap()).unwrap();
+        let promoting = dir.join(CANCEL_PROMOTING_FILE);
+        let pending = dir.join(CANCEL_PENDING_FILE);
+        publish_new_file(&promoting, br#"{"nonce":"n1","grace_ms":5000}"#).unwrap();
+
+        let promoting_t = promoting.clone();
+        let pending_t = pending.clone();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            fs::rename(&promoting_t, &pending_t).unwrap();
+        });
+        assert_eq!(
+            clear_pending_cancel(&repo, "UndoRestore").unwrap(),
+            PendingCancelStatus::Undone
+        );
+        handle.join().unwrap();
+        assert!(!pending.exists());
+
+        // Committed outcome-claim resolves to AlreadyCancelled.
+        let (_temp2, repo2, _wt2, _intent2, _cand2, _ref2) =
+            setup_partial_removal_fixture("undo-commit", "UndoCommit", false);
+        let dir2 = task_dir(&repo2, &TaskId::parse("UndoCommit").unwrap()).unwrap();
+        let promoting2 = dir2.join(CANCEL_PROMOTING_FILE);
+        publish_new_file(&promoting2, br#"{"nonce":"n2","grace_ms":5000}"#).unwrap();
+
+        let dir2_t = dir2.clone();
+        let promoting2_t = promoting2.clone();
+        let handle2 = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            claim_outcome(&dir2_t, OutcomeClaim::Cancel).unwrap();
+            let _ = fs::remove_file(&promoting2_t);
+        });
+        assert_eq!(
+            clear_pending_cancel(&repo2, "UndoCommit").unwrap(),
+            PendingCancelStatus::AlreadyCancelled
+        );
+        handle2.join().unwrap();
+
+        // Vanishing cancel-promoting with no claim or pending resolves to NotPending.
+        let (_temp3, repo3, _wt3, _intent3, _cand3, _ref3) =
+            setup_partial_removal_fixture("undo-none", "UndoNone", false);
+        let dir3 = task_dir(&repo3, &TaskId::parse("UndoNone").unwrap()).unwrap();
+        let promoting3 = dir3.join(CANCEL_PROMOTING_FILE);
+        publish_new_file(&promoting3, br#"{"nonce":"n3","grace_ms":5000}"#).unwrap();
+
+        let promoting3_t = promoting3.clone();
+        let handle3 = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            let _ = fs::remove_file(&promoting3_t);
+        });
+        assert_eq!(
+            clear_pending_cancel(&repo3, "UndoNone").unwrap(),
+            PendingCancelStatus::NotPending
+        );
+        handle3.join().unwrap();
     }
 }
