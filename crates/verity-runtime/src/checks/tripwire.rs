@@ -102,6 +102,7 @@ pub struct ToolchainSnapshot {
     pub watched_files: BTreeMap<PathBuf, SpecDigest>,
     watches: BTreeSet<Watch>,
     tlc_jar: Option<ResolvedTool>,
+    re_resolved_files: Vec<(PathBuf, ResolvedTool)>,
 }
 
 impl ToolchainSnapshot {
@@ -112,11 +113,20 @@ impl ToolchainSnapshot {
     ) -> Result<Self, String> {
         let mut tools = BTreeMap::new();
         let mut watches = BTreeSet::new();
+        let mut re_resolved_files = Vec::new();
         for (logical, program, env_var) in selected_tools(&selected) {
             let Some(raw_path) = resolve_logical(program, env_var) else {
                 continue;
             };
             watches.extend(runtime_watches(logical, &raw_path, cwd));
+            if logical == "kani" {
+                for sibling in kani_sibling_paths(&raw_path) {
+                    if let Ok(path) = canonicalize_file(&sibling) {
+                        let digest = hash_file(&path)?;
+                        re_resolved_files.push((sibling, ResolvedTool { path, digest }));
+                    }
+                }
+            }
             let path = canonicalize_file(&raw_path)?;
             let digest = hash_file(&path)?;
             tools.insert(logical.to_string(), ResolvedTool { path, digest });
@@ -152,6 +162,7 @@ impl ToolchainSnapshot {
             watched_files,
             watches,
             tlc_jar,
+            re_resolved_files,
         })
     }
 
@@ -176,6 +187,14 @@ impl ToolchainSnapshot {
                 "VERITY_TLC_JAR",
                 self.tlc_jar.as_ref(),
                 current_jar,
+                &mut deltas,
+            );
+        }
+        for (unresolved, expected) in &self.re_resolved_files {
+            check_resolved(
+                &format!("sibling {}", unresolved.display()),
+                Some(expected),
+                Some(canonicalize_file(unresolved)),
                 &mut deltas,
             );
         }
@@ -314,18 +333,10 @@ fn runtime_watches(logical: &str, program: &Path, cwd: &Path) -> Vec<Watch> {
                 ]
             })
             .unwrap_or_default(),
-        "kani" => program
-            .canonicalize()
-            .ok()
-            .and_then(|canon| {
-                canon.parent().map(|dir| {
-                    vec![
-                        Watch::File(dir.join("cargo-kani")),
-                        Watch::File(dir.join("cargo-kani.exe")),
-                    ]
-                })
-            })
-            .unwrap_or_default(),
+        "kani" => kani_sibling_paths(program)
+            .into_iter()
+            .map(Watch::File)
+            .collect(),
         "verus" => program
             .canonicalize()
             .ok()
@@ -353,6 +364,18 @@ fn runtime_watches(logical: &str, program: &Path, cwd: &Path) -> Vec<Watch> {
     .into_iter()
     .filter_map(|watch| watch.canonical())
     .collect()
+}
+
+fn kani_sibling_paths(program: &Path) -> Vec<PathBuf> {
+    program
+        .canonicalize()
+        .ok()
+        .and_then(|canon| {
+            canon
+                .parent()
+                .map(|dir| vec![dir.join("cargo-kani"), dir.join("cargo-kani.exe")])
+        })
+        .unwrap_or_default()
 }
 
 fn probe(program: &Path, cwd: &Path, args: &[&str]) -> Option<String> {
@@ -668,6 +691,7 @@ mod tests {
                 path: initial_path,
                 digest: initial_digest,
             }),
+            re_resolved_files: Vec::new(),
         };
         snap.verify_unchanged().unwrap();
 
@@ -696,10 +720,67 @@ mod tests {
             watched_files: BTreeMap::new(),
             watches: BTreeSet::new(),
             tlc_jar: None,
+            re_resolved_files: Vec::new(),
         };
         empty_snap.verify_unchanged().unwrap();
         std::env::set_var("VERITY_TLC_JAR", &link);
         let err = empty_snap.verify_unchanged().unwrap_err();
         assert!(err.contains("VERITY_TLC_JAR appeared"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kani_sibling_symlink_retarget_and_edit_fail_closed() {
+        let dir = TempDir::new("kani-sibling-retarget");
+        let real_kani = dir.path().join("real-kani");
+        let bin_dir = dir.path().join("bin");
+        fs::create_dir_all(&real_kani).unwrap();
+        fs::create_dir_all(&bin_dir).unwrap();
+
+        let kani_bin = real_kani.join("kani");
+        let target_a = dir.path().join("cargo-kani-a");
+        let target_b = dir.path().join("cargo-kani-b");
+        let sibling_link = real_kani.join("cargo-kani");
+        let kani_link = bin_dir.join("kani");
+        fs::write(&kani_bin, b"kani").unwrap();
+        fs::write(&target_a, b"same-bytes").unwrap();
+        fs::write(&target_b, b"same-bytes").unwrap();
+        std::os::unix::fs::symlink(&target_a, &sibling_link).unwrap();
+        std::os::unix::fs::symlink(&kani_bin, &kani_link).unwrap();
+
+        let siblings = kani_sibling_paths(&kani_link);
+        let path = canonicalize_file(&siblings[0]).unwrap();
+        let digest = hash_file(&path).unwrap();
+        let watches: BTreeSet<Watch> = runtime_watches("kani", &kani_link, dir.path())
+            .into_iter()
+            .collect();
+        let watched_files = scan(&watches).unwrap();
+        let snap = ToolchainSnapshot {
+            selected: BTreeSet::new(),
+            tools: BTreeMap::new(),
+            watched_files,
+            watches,
+            tlc_jar: None,
+            re_resolved_files: vec![(siblings[0].clone(), ResolvedTool { path, digest })],
+        };
+        snap.verify_unchanged().unwrap();
+
+        // Retarget sibling symlink to a different file with identical bytes while leaving old target untouched.
+        fs::remove_file(&sibling_link).unwrap();
+        std::os::unix::fs::symlink(&target_b, &sibling_link).unwrap();
+        let err = snap.verify_unchanged().unwrap_err();
+        assert!(err.contains("now resolves to"), "{err}");
+
+        // Restore symlink and modify target content.
+        fs::remove_file(&sibling_link).unwrap();
+        std::os::unix::fs::symlink(&target_a, &sibling_link).unwrap();
+        fs::write(&target_a, b"tampered").unwrap();
+        let err = snap.verify_unchanged().unwrap_err();
+        assert!(err.contains("modified sibling"), "{err}");
+
+        // Remove sibling symlink altogether.
+        fs::remove_file(&sibling_link).unwrap();
+        let err = snap.verify_unchanged().unwrap_err();
+        assert!(err.contains("is unreadable"), "{err}");
     }
 }

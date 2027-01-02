@@ -316,7 +316,12 @@ pub fn create_scratch_checkout(
         .to_str()
         .ok_or_else(|| GitError::InvalidOutput("non-utf8 repo path".to_string()))?;
     let init_res = (|| -> Result<(), GitError> {
-        require_git_ok(dest, &["init"])?;
+        let init_args: &[&str] = if commit.as_str().len() == 64 {
+            &["init", "--object-format=sha256"]
+        } else {
+            &["init"]
+        };
+        require_git_ok(dest, init_args)?;
         std::fs::write(
             dest.join(".git").join("info").join("attributes"),
             "* -text -eol -ident -filter -diff -merge -working-tree-encoding\n",
@@ -1128,6 +1133,7 @@ ignored_dir/
         ));
         let _ = std::fs::remove_dir_all(&root);
         let repo = root.join("repo");
+        let scratch = root.join("scratch");
         std::fs::create_dir_all(&repo).unwrap();
         let init = run_git(&repo, &["init", "--object-format=sha256", "-b", "main"]).unwrap();
         if !init.status.success() {
@@ -1140,10 +1146,11 @@ ignored_dir/
         let commit = commit_worktree_changes(&repo, "base").unwrap();
         assert_eq!(commit.as_str().len(), 64);
 
-        verify_checkout_integrity(&repo, &commit).unwrap();
+        create_scratch_checkout(&repo, &scratch, &commit).unwrap();
+        verify_checkout_integrity(&scratch, &commit).unwrap();
 
-        std::fs::write(repo.join("hello.txt"), "tampered\n").unwrap();
-        assert!(verify_checkout_integrity(&repo, &commit).is_err());
+        std::fs::write(scratch.join("hello.txt"), "tampered\n").unwrap();
+        assert!(verify_checkout_integrity(&scratch, &commit).is_err());
 
         let _ = std::fs::remove_dir_all(&root);
     }
