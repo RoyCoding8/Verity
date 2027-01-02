@@ -292,5 +292,12 @@ fn verify_cfg_attr_harness() {
         assert_eq!(targets.len(), 1);
         assert_eq!(targets[0].name, "verify_spaced_attr");
         assert_eq!(targets[0].probes, ["spaced"]);
+
+        let vtab = "#\x0b[kani::proof]\nfn verify_vtab_attr() { kani::cover!(true, \"vtab\"); }\n";
+        let files = vec![(RelPath::parse("src/vtab.rs").unwrap(), vtab.to_string())];
+        let targets = discover_kani_proofs(&files);
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].name, "verify_vtab_attr");
+        assert_eq!(targets[0].probes, ["vtab"]);
     }
 }

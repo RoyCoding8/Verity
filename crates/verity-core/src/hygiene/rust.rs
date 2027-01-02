@@ -1,5 +1,6 @@
 use super::{
-    is_ident_byte, match_char_literal, push_char_at, skip_ws, starts_with_ident, utf8_char_width,
+    is_ident_byte, is_rust_ascii_ws, match_char_literal, push_char_at, skip_ws, starts_with_ident,
+    utf8_char_width,
 };
 use crate::verdict::{HygieneReport, HygieneViolation};
 use std::collections::BTreeSet;
@@ -149,11 +150,21 @@ pub fn parse_rust_string_literal(source: &str, pos: usize) -> Option<(String, us
                     if end >= len || end == start {
                         return None;
                     }
-                    let hex = std::str::from_utf8(&bytes[start..end]).ok()?;
-                    if hex.len() > 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    let raw_hex = &bytes[start..end];
+                    if !raw_hex[0].is_ascii_hexdigit()
+                        || !raw_hex.iter().all(|b| b.is_ascii_hexdigit() || *b == b'_')
+                    {
                         return None;
                     }
-                    let code = u32::from_str_radix(hex, 16).ok()?;
+                    let hex: String = raw_hex
+                        .iter()
+                        .filter(|b| **b != b'_')
+                        .map(|b| *b as char)
+                        .collect();
+                    if hex.is_empty() || hex.len() > 6 {
+                        return None;
+                    }
+                    let code = u32::from_str_radix(&hex, 16).ok()?;
                     let ch = char::from_u32(code)?;
                     out.push(ch);
                     i = end + 1;
@@ -334,7 +345,7 @@ pub(super) fn for_each_rust_token<'a>(stripped: &'a str, mut emit: impl FnMut(&'
 
     while i < len {
         let b = bytes[i];
-        if b == b'\n' || b.is_ascii_whitespace() {
+        if is_rust_ascii_ws(b) {
             flush(&mut word_start, i, line_no, &mut emit);
             if b == b'\n' {
                 line_no += 1;
@@ -620,6 +631,25 @@ pub fn hygiene_lint_worker_cfg(rel_path: &str, source: &str) -> HygieneReport {
     let stripped = strip_rust_source(source, true);
     let tokens = rust_tokens_from_stripped(&stripped);
     let mut violations = Vec::new();
+    for w in tokens.windows(4) {
+        if w[0].0 == "$"
+            && w[1]
+                .0
+                .as_bytes()
+                .first()
+                .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+            && w[1].0.bytes().all(is_ident_byte)
+            && w[2].0 == "!"
+            && matches!(w[3].0, "(" | "[" | "{")
+        {
+            violations.push(HygieneViolation {
+                rule: "no-worker-checker-cfg".into(),
+                path: rel_path.into(),
+                line: w[0].1,
+                detail: "worker-editable files must not invoke macro metavariables".into(),
+            });
+        }
+    }
     let mut i = 0usize;
 
     while i < tokens.len() {
@@ -814,6 +844,12 @@ mod tests {
             ("fn f() { let _ = kani::any(); }", false),
             ("macro_rules! m { ($x:ident) => { fn f() -> bool { cfg!($x) } } }", true),
             ("macro_rules! m { ($x:ident) => { #[cfg($x)] fn f() {} } }", true),
+            ("macro_rules! call { ($m:ident) => { $m!(kani) } }", true),
+            ("macro_rules! call { ($m:ident) => { $m![kani] } }", true),
+            ("macro_rules! call { ($m:ident) => { $m!{kani} } }", true),
+            ("macro_rules! add { ($x:expr) => { $x + 1 } }", false),
+            ("#\x0b[cfg(verus_only)] fn f() {}", true),
+            ("fn f() -> bool { cfg\x0b!(kani) }", true),
             ("#[cfg(all(\u{200E}kani\u{200E}))]\nfn f() {}", true),
         ] {
             let report = hygiene_lint_worker_cfg("worker.rs", src);
@@ -826,6 +862,20 @@ mod tests {
         assert_eq!(
             parse_rust_string_literal(r#""a\0b\x41\u{200E}c""#, 0),
             Some(("a\0bA\u{200E}c".to_string(), 19))
+        );
+        assert_eq!(
+            parse_rust_string_literal(r#""\u{6_1}.inc""#, 0),
+            Some(("a.inc".to_string(), 13))
+        );
+        assert_eq!(
+            parse_rust_string_literal(r#""\u{0_0_0_0_6_1}.inc""#, 0),
+            Some(("a.inc".to_string(), 21))
+        );
+        assert_eq!(parse_rust_string_literal(r#""\u{_61}""#, 0), None);
+        assert_eq!(parse_rust_string_literal(r#""\u{1_234_567}""#, 0), None);
+        assert_eq!(
+            extract_rust_include_paths(r#"include!("\u{6_1}.inc");"#),
+            vec!["a.inc".to_string()]
         );
         assert_eq!(parse_rust_string_literal(r#""\q""#, 0), None);
         assert_eq!(parse_rust_string_literal(r#""\xGG""#, 0), None);

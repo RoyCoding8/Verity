@@ -19,7 +19,7 @@ use verity_core::delegation::{
 };
 use verity_core::hygiene::{
     extract_rust_include_paths, hygiene_lint_lean, hygiene_lint_rust, hygiene_lint_tlc,
-    hygiene_lint_verus, hygiene_lint_worker_cfg, parse_rust_string_literal,
+    hygiene_lint_verus, hygiene_lint_worker_cfg, is_ident_byte, parse_rust_string_literal,
     rust_tokens_from_stripped, skip_rust_literal, strip_rust_source,
     validate_lean_elaboration_boundary,
 };
@@ -224,13 +224,16 @@ pub(super) fn lake_default_root_mappings_lean(lakefile: &str) -> Vec<LakeRootMap
     };
 
     for raw_line in lakefile.lines() {
-        let line = raw_line.split("--").next().unwrap_or("").trim();
+        let mut line = raw_line.split("--").next().unwrap_or("").trim();
         if line.is_empty() {
             continue;
         }
-        if line.starts_with("@[default_target]") {
+        if let Some(rest) = line.strip_prefix("@[default_target]") {
             next_is_default = true;
-            continue;
+            line = rest.trim();
+            if line.is_empty() {
+                continue;
+            }
         }
         if let Some(rest) = line.strip_prefix("package ") {
             let _ = rest;
@@ -918,11 +921,15 @@ pub(crate) fn run_formal_with_phase(
                 ));
             }
             if let Some(parent) = source_path.parent() {
+                let file_stem = source_path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !matches!(*s, "mod" | "lib" | "main"));
                 for (kind, inc) in extract_rust_include_paths(&source)
                     .into_iter()
                     .map(|p| ("include!", p))
                     .chain(
-                        extract_rust_path_attr_targets(&source)
+                        extract_rust_path_attr_targets(&source, file_stem)
                             .into_iter()
                             .map(|p| ("#[path]", p)),
                     )
@@ -1632,7 +1639,7 @@ fn verus_decl_matches_name(tokens: &[(&str, usize)], name: &str) -> bool {
         && tokens.get(idx + 1).map(|(t, _)| *t) == Some(name)
 }
 
-pub(super) fn extract_rust_path_attr_targets(source: &str) -> Vec<String> {
+pub(super) fn extract_rust_path_attr_targets(source: &str, file_stem: Option<&str>) -> Vec<String> {
     let stripped = strip_rust_source(source, false);
     let bytes = stripped.as_bytes();
     let len = bytes.len();
@@ -1669,12 +1676,15 @@ pub(super) fn extract_rust_path_attr_targets(source: &str) -> Vec<String> {
                             j += 1;
                         }
                         if let Some((path, next_i)) = parse_rust_string_literal(&stripped, j) {
-                            let dir_prefix = mod_stack
-                                .iter()
-                                .flatten()
-                                .map(String::as_str)
-                                .collect::<Vec<_>>()
-                                .join("/");
+                            let has_inline_mod = mod_stack.iter().any(Option::is_some);
+                            let mut parts: Vec<&str> = Vec::new();
+                            if has_inline_mod {
+                                if let Some(stem) = file_stem {
+                                    parts.push(stem);
+                                }
+                            }
+                            parts.extend(mod_stack.iter().flatten().map(String::as_str));
+                            let dir_prefix = parts.join("/");
                             let resolved = if dir_prefix.is_empty() {
                                 path
                             } else {
@@ -1728,6 +1738,22 @@ pub(super) fn extract_rust_path_attr_targets(source: &str) -> Vec<String> {
     paths
 }
 
+fn offset_is_in_rust_literal(source: &str, offset: usize) -> bool {
+    let bytes = source.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && i <= offset {
+        if let Some(end) = skip_rust_literal(bytes, i) {
+            if offset >= i && offset < end {
+                return true;
+            }
+            i = end;
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
 fn verus_obligation_enclosing_cfg(source_before: &str) -> Option<&'static str> {
     let stripped = strip_rust_source(source_before, true);
     let tokens = rust_tokens_from_stripped(&stripped);
@@ -1735,11 +1761,11 @@ fn verus_obligation_enclosing_cfg(source_before: &str) -> Option<&'static str> {
     let mut stack: Vec<Option<&'static str>> = vec![None];
     let mut pending_cfg: Option<&'static str> = None;
     let mut pending_macro_rules = false;
-    let mut macro_delim: Option<(&'static str, &'static str, usize)> = None;
+    let mut macro_delim: Option<(&'static str, &'static str, &'static str, usize)> = None;
     let mut i = 0usize;
     while i < tokens.len() {
         let tok = tokens[i].0;
-        if let Some((open_d, close_d, ref mut depth)) = macro_delim {
+        if let Some((_, open_d, close_d, ref mut depth)) = macro_delim {
             if tok == open_d {
                 *depth += 1;
             } else if tok == close_d {
@@ -1754,21 +1780,21 @@ fn verus_obligation_enclosing_cfg(source_before: &str) -> Option<&'static str> {
         if pending_macro_rules {
             match tok {
                 "{" => {
-                    macro_delim = Some(("{", "}", 1));
+                    macro_delim = Some(("macro_rules", "{", "}", 1));
                     pending_macro_rules = false;
                     pending_cfg = None;
                     i += 1;
                     continue;
                 }
                 "(" => {
-                    macro_delim = Some(("(", ")", 1));
+                    macro_delim = Some(("macro_rules", "(", ")", 1));
                     pending_macro_rules = false;
                     pending_cfg = None;
                     i += 1;
                     continue;
                 }
                 "[" => {
-                    macro_delim = Some(("[", "]", 1));
+                    macro_delim = Some(("macro_rules", "[", "]", 1));
                     pending_macro_rules = false;
                     pending_cfg = None;
                     i += 1;
@@ -1787,6 +1813,27 @@ fn verus_obligation_enclosing_cfg(source_before: &str) -> Option<&'static str> {
             pending_macro_rules = true;
             i += 2;
             continue;
+        }
+        if tok
+            .as_bytes()
+            .first()
+            .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+            && tok.bytes().all(is_ident_byte)
+            && !matches!(tok, "verus" | "verus_")
+            && at(i + 1, "!")
+        {
+            let delim = match tokens.get(i + 2).map(|(t, _)| *t) {
+                Some("{") => Some(("{", "}")),
+                Some("(") => Some(("(", ")")),
+                Some("[") => Some(("[", "]")),
+                _ => None,
+            };
+            if let Some((open_d, close_d)) = delim {
+                macro_delim = Some(("macro", open_d, close_d, 1));
+                pending_cfg = None;
+                i += 3;
+                continue;
+            }
         }
         if tok == "#" {
             let is_inner = at(i + 1, "!");
@@ -1832,8 +1879,11 @@ fn verus_obligation_enclosing_cfg(source_before: &str) -> Option<&'static str> {
         }
         i += 1;
     }
-    if macro_delim.is_some() || pending_macro_rules {
+    if pending_macro_rules {
         return Some("macro_rules");
+    }
+    if let Some((kind, _, _, _)) = macro_delim {
+        return Some(kind);
     }
     stack.into_iter().flatten().next().or(pending_cfg)
 }
@@ -1880,6 +1930,9 @@ pub(super) fn verus_obligation_targets(
                 continue;
             }
             for (offset, _) in source.match_indices(stripped) {
+                if offset_is_in_rust_literal(source, offset) {
+                    continue;
+                }
                 let before = &source[..offset];
                 let after = &source[offset + stripped.len()..];
                 if !before.chars().next_back().is_some_and(|c| c.is_alphanumeric() || c == '_')
@@ -1889,6 +1942,12 @@ pub(super) fn verus_obligation_targets(
                         if attr == "macro_rules" {
                             return Err(format!(
                                 "Verus obligation {} must not be enclosed in a macro_rules! definition",
+                                obligation.name
+                            ));
+                        }
+                        if attr == "macro" {
+                            return Err(format!(
+                                "Verus obligation {} must not be enclosed in a macro invocation",
                                 obligation.name
                             ));
                         }
@@ -2234,15 +2293,43 @@ lean_lib B where
             .unwrap(),
             "Target"
         );
+        let same_line_lean = r#"
+package p where
+  srcDir := "pkg"
+
+@[default_target] lean_lib A where
+  roots := #[`A.Spec]
+"#;
+        assert_eq!(
+            lake_default_root_mappings_lean(same_line_lean),
+            vec![LakeRootMapping {
+                module: "A.Spec".into(),
+                src_dir: "pkg".into(),
+            }]
+        );
         assert_eq!(
             extract_rust_path_attr_targets(
-                r#"mod outer { mod inner { #[path = "leaf.rs"] mod leaf; } fn f() {} #[path = "sib.rs"] mod sib; }"#
+                r#"mod outer { mod inner { #[path = "leaf.rs"] mod leaf; } fn f() {} #[path = "sib.rs"] mod sib; }"#,
+                None,
             ),
             vec!["outer/inner/leaf.rs", "outer/sib.rs"]
+        );
+        assert_eq!(
+            extract_rust_path_attr_targets(
+                r#"mod outer { #[path = "leaf.rs"] mod leaf; }"#,
+                Some("foo"),
+            ),
+            vec!["foo/outer/leaf.rs"]
         );
         assert_eq!(verus_obligation_enclosing_cfg("macro_rules! m { () => { "), Some("macro_rules"));
         assert_eq!(verus_obligation_enclosing_cfg("macro_rules! m ( () => ( "), Some("macro_rules"));
         assert_eq!(verus_obligation_enclosing_cfg("macro_rules! m { () => {} }\n"), None);
+        assert_eq!(verus_obligation_enclosing_cfg("discard! { "), Some("macro"));
+        assert_eq!(verus_obligation_enclosing_cfg("discard!( "), Some("macro"));
+        assert_eq!(verus_obligation_enclosing_cfg("discard![ "), Some("macro"));
+        assert_eq!(verus_obligation_enclosing_cfg("verus! { "), None);
+        assert_eq!(verus_obligation_enclosing_cfg("verus_! { "), None);
+        assert_eq!(verus_obligation_enclosing_cfg("discard! { x } "), None);
         assert_eq!(
             verus_obligation_enclosing_cfg("let _s = \"#[cfg(test)] {\";\n"),
             None
@@ -2278,6 +2365,26 @@ lean_lib B where
         assert!(verus_obligation_targets(&check(
             "macro_rules! m { () => { fn f() ensures true { } } }",
             "fn f() ensures true"
+        ))
+        .is_err());
+        assert!(verus_obligation_targets(&check(
+            "discard! { fn f() ensures false {} }",
+            "fn f() ensures false"
+        ))
+        .is_err());
+        assert!(verus_obligation_targets(&check(
+            "const S: &str = \"proof fn f() ensures false {}\";\nfn f() {}",
+            "proof fn f() ensures false"
+        ))
+        .is_err());
+        assert!(verus_obligation_targets(&check(
+            "const S: &str = r#\"proof fn f() ensures false {}\"#;\nfn f() {}",
+            "proof fn f() ensures false"
+        ))
+        .is_err());
+        assert!(verus_obligation_targets(&check(
+            "const S: &[u8] = b\"proof fn f() ensures false {}\";\nfn f() {}",
+            "proof fn f() ensures false"
         ))
         .is_err());
 
@@ -2320,7 +2427,7 @@ mod hidden;
 const S: &str = "#[path = \"str.txt\"]";
 "##;
         assert_eq!(
-            extract_rust_path_attr_targets(src),
+            extract_rust_path_attr_targets(src, None),
             vec!["hidden.txt".to_string(), "nested/mod.dat".to_string()]
         );
     }

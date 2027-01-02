@@ -38,8 +38,12 @@ pub fn starts_with_ident(bytes: &[u8], pos: usize, kw: &[u8]) -> bool {
     bytes.get(pos + kw.len()).is_none_or(|&b| !is_ident_byte(b))
 }
 
+pub(crate) fn is_rust_ascii_ws(b: u8) -> bool {
+    b == 0x0B || b.is_ascii_whitespace()
+}
+
 pub fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
-    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+    while i < bytes.len() && is_rust_ascii_ws(bytes[i]) {
         i += 1;
     }
     i
