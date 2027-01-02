@@ -312,6 +312,25 @@ pub fn classify_kani_core<C: CheckView>(
         let mut probe_index = 0usize;
         while probe_index < expected_probes.len() {
             let expected = expected_probes[probe_index].as_bytes();
+            let mut expected_count = 0usize;
+            let mut other = 0usize;
+            while other < expected_probes.len() {
+                if expected_probes[other].as_bytes() == expected {
+                    expected_count += 1;
+                }
+                other += 1;
+            }
+            if expected_count != 1 {
+                return VerdictCore {
+                    status: VerdictStatus::InvalidReport,
+                    reason: VerdictReason::ProbeMatchCountMismatch {
+                        probe_index,
+                        matched_count: expected_count,
+                    },
+                    checks_passed,
+                    probes_satisfied,
+                };
+            }
             let mut matched_count = 0usize;
             let mut i = 0usize;
             while i < checks.len() {
@@ -478,5 +497,23 @@ mod tests {
         let named = classify_kani_report(&report, &["named"]);
         assert_eq!(named.status, VerdictStatus::Pass);
         assert_eq!(named.probes_satisfied, 1);
+
+        let check_refs: Vec<KaniCheckRef<'_>> = checks
+            .iter()
+            .map(|c| KaniCheckRef {
+                kind: c.kind,
+                description: &c.description,
+                status: c.status,
+            })
+            .collect();
+        let dup = classify_kani_core(true, false, false, &check_refs, &["named", "named"]);
+        assert_eq!(dup.status, VerdictStatus::InvalidReport);
+        assert_eq!(
+            dup.reason,
+            VerdictReason::ProbeMatchCountMismatch {
+                probe_index: 0,
+                matched_count: 2
+            }
+        );
     }
 }

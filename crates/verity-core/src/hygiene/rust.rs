@@ -112,6 +112,10 @@ pub fn parse_rust_string_literal(source: &str, pos: usize) -> Option<(String, us
                     out.push('\t');
                     i += 1;
                 }
+                b'0' => {
+                    out.push('\0');
+                    i += 1;
+                }
                 b'\\' => {
                     out.push('\\');
                     i += 1;
@@ -124,7 +128,37 @@ pub fn parse_rust_string_literal(source: &str, pos: usize) -> Option<(String, us
                     out.push('\'');
                     i += 1;
                 }
-                _ => i = push_char_at(source, i, &mut out),
+                b'x' => {
+                    let hex = std::str::from_utf8(bytes.get(i + 1..i + 3)?).ok()?;
+                    let value = u8::from_str_radix(hex, 16).ok()?;
+                    if value > 0x7f {
+                        return None;
+                    }
+                    out.push(value as char);
+                    i += 3;
+                }
+                b'u' => {
+                    if bytes.get(i + 1) != Some(&b'{') {
+                        return None;
+                    }
+                    let start = i + 2;
+                    let mut end = start;
+                    while end < len && bytes[end] != b'}' {
+                        end += 1;
+                    }
+                    if end >= len || end == start {
+                        return None;
+                    }
+                    let hex = std::str::from_utf8(&bytes[start..end]).ok()?;
+                    if hex.len() > 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return None;
+                    }
+                    let code = u32::from_str_radix(hex, 16).ok()?;
+                    let ch = char::from_u32(code)?;
+                    out.push(ch);
+                    i = end + 1;
+                }
+                _ => return None,
             }
         } else if bytes[i] == b'"' {
             return Some((out, i + 1));
@@ -331,7 +365,18 @@ pub(super) fn for_each_rust_token<'a>(stripped: &'a str, mut emit: impl FnMut(&'
             i += 1;
             continue;
         }
-        let w = utf8_char_width(b).min(len - i);
+        let Some(ch) = stripped[i..].chars().next() else {
+            break;
+        };
+        let w = ch.len_utf8();
+        if matches!(
+            ch,
+            '\u{0085}' | '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}'
+        ) {
+            flush(&mut word_start, i, line_no, &mut emit);
+            i += w;
+            continue;
+        }
         if word_start.is_none() {
             word_start = Some(i);
         }
@@ -589,6 +634,14 @@ pub fn hygiene_lint_worker_cfg(rel_path: &str, source: &str) -> HygieneReport {
             match tok {
                 t if t == open_delim => depth += 1,
                 t if t == close_delim => depth -= 1,
+                "$" => {
+                    violations.push(HygieneViolation {
+                        rule: "no-worker-checker-cfg".into(),
+                        path: rel_path.into(),
+                        line,
+                        detail: "worker-editable files must not use macro metavariables in cfg predicates".into(),
+                    });
+                }
                 _ if BANNED_WORKER_CFGS.contains(&tok) => {
                     violations.push(HygieneViolation {
                         rule: "no-worker-checker-cfg".into(),
@@ -759,6 +812,9 @@ mod tests {
             ("pub extern crate kani;", true),
             ("use my_mod::cfg::Helper;", false),
             ("fn f() { let _ = kani::any(); }", false),
+            ("macro_rules! m { ($x:ident) => { fn f() -> bool { cfg!($x) } } }", true),
+            ("macro_rules! m { ($x:ident) => { #[cfg($x)] fn f() {} } }", true),
+            ("#[cfg(all(\u{200E}kani\u{200E}))]\nfn f() {}", true),
         ] {
             let report = hygiene_lint_worker_cfg("worker.rs", src);
             assert_eq!(
@@ -767,5 +823,13 @@ mod tests {
                 "src={src:?}, report={report:?}"
             );
         }
+        assert_eq!(
+            parse_rust_string_literal(r#""a\0b\x41\u{200E}c""#, 0),
+            Some(("a\0bA\u{200E}c".to_string(), 19))
+        );
+        assert_eq!(parse_rust_string_literal(r#""\q""#, 0), None);
+        assert_eq!(parse_rust_string_literal(r#""\xGG""#, 0), None);
+        assert_eq!(parse_rust_string_literal(r#""\u{}"#, 0), None);
+        assert_eq!(parse_rust_string_literal(r#""\x80""#, 0), None);
     }
 }

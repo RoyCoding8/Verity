@@ -128,9 +128,21 @@ pub fn parse_kani_export(raw: &str) -> Result<KaniExport, String> {
     if property_count != Some(&JsonValue::Number(checks_array.len() as f64)) {
         return Err("Kani verification checks disagree with the property count".to_string());
     }
+    let property_counts = properties
+        .get("property_details")
+        .ok_or_else(|| "missing Kani property_details".to_string())?;
     let total_properties = checks_array.len();
     let mut checks = Vec::with_capacity(checks_array.len());
     let mut has_unwind_or_recursion = false;
+    let mut count_passed = 0usize;
+    let mut count_failed = 0usize;
+    let mut count_unreachable = 0usize;
+    let mut count_undetermined = 0usize;
+    let mut count_solver_error = 0usize;
+    let mut count_satisfied = 0usize;
+    let mut count_unsatisfiable = 0usize;
+    let mut count_covered = 0usize;
+    let mut count_uncovered = 0usize;
     let mut solver_error = !succeeded
         && (kani_text(errors, "exit_status")? != "properties_failed"
             || !matches!(
@@ -145,22 +157,54 @@ pub fn parse_kani_export(raw: &str) -> Result<KaniExport, String> {
             _ => CheckKind::Safety,
         };
         let status = match kani_text(item, "status")? {
-            "Success" => CheckStatus::Success,
+            "Success" => {
+                count_passed += 1;
+                CheckStatus::Success
+            }
             "Failure" if matches!(category, "unwind" | "recursion") => {
+                count_failed += 1;
                 has_unwind_or_recursion = true;
                 CheckStatus::Undetermined
             }
-            "Failure" => CheckStatus::Failure,
-            "Unreachable" => CheckStatus::Unreachable,
-            "Satisfied" => CheckStatus::Satisfied,
-            "Unsatisfiable" => CheckStatus::Unsatisfiable,
-            "Undetermined" | "Unknown" | "Covered" | "Uncovered" => {
+            "Failure" => {
+                count_failed += 1;
+                CheckStatus::Failure
+            }
+            "Unreachable" => {
+                count_unreachable += 1;
+                CheckStatus::Unreachable
+            }
+            "Satisfied" => {
+                count_satisfied += 1;
+                CheckStatus::Satisfied
+            }
+            "Unsatisfiable" => {
+                count_unsatisfiable += 1;
+                CheckStatus::Unsatisfiable
+            }
+            "Undetermined" | "Unknown" => {
+                count_undetermined += 1;
+                if matches!(category, "unwind" | "recursion") {
+                    has_unwind_or_recursion = true;
+                }
+                CheckStatus::Undetermined
+            }
+            "Covered" => {
+                count_covered += 1;
+                if matches!(category, "unwind" | "recursion") {
+                    has_unwind_or_recursion = true;
+                }
+                CheckStatus::Undetermined
+            }
+            "Uncovered" => {
+                count_uncovered += 1;
                 if matches!(category, "unwind" | "recursion") {
                     has_unwind_or_recursion = true;
                 }
                 CheckStatus::Undetermined
             }
             "Error" => {
+                count_solver_error += 1;
                 if matches!(category, "unwind" | "recursion") {
                     has_unwind_or_recursion = true;
                 }
@@ -174,6 +218,23 @@ pub fn parse_kani_export(raw: &str) -> Result<KaniExport, String> {
             description: kani_text(item, "description")?.to_string(),
             status,
         });
+    }
+    for (field, actual) in [
+        ("passed", count_passed),
+        ("failed", count_failed),
+        ("unreachable", count_unreachable),
+        ("undetermined", count_undetermined),
+        ("solver_error", count_solver_error),
+        ("satisfied", count_satisfied),
+        ("unsatisfiable", count_unsatisfiable),
+        ("covered", count_covered),
+        ("uncovered", count_uncovered),
+    ] {
+        if property_counts.get(field) != Some(&JsonValue::Number(actual as f64)) {
+            return Err(format!(
+                "Kani verification checks disagree with property_details '{field}'"
+            ));
+        }
     }
 
     let has_failed_check = checks
@@ -576,5 +637,12 @@ mod tests {
         assert!(validate_kani_export_summary_core(true, 2, 2, 2, 0, 0, 0, false, false).is_err());
         assert!(validate_kani_export_summary_core(true, 2, 2, 2, 0, 0, 0, true, true).is_err());
         assert!(validate_kani_export_summary_core(true, 0, 0, 0, 0, 0, 0, true, false).is_err());
+    }
+
+    #[test]
+    fn parse_kani_export_rejects_mismatched_property_details_counter() {
+        let tampered = KANI_PASS.replace("\"passed\": 1,", "\"passed\": 0,");
+        let err = parse_kani_export(&tampered).unwrap_err();
+        assert!(err.contains("passed"), "got {err}");
     }
 }

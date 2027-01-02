@@ -89,32 +89,35 @@ pub fn discover_kani_proofs(files: &[(RelPath, String)]) -> Vec<KaniProofTarget>
                 continue;
             }
 
-            if bytes[i] == b'#' && bytes.get(i + 1) == Some(&b'[') {
-                let attr_start = i + 2;
-                let mut j = attr_start;
-                let mut depth = 1usize;
-                while j < len && depth > 0 {
-                    if let Some(next_j) = skip_rust_literal(bytes, j) {
-                        j = next_j;
-                        continue;
+            if bytes[i] == b'#' {
+                let bracket = skip_ws(bytes, i + 1);
+                if bytes.get(bracket) == Some(&b'[') {
+                    let attr_start = bracket + 1;
+                    let mut j = attr_start;
+                    let mut depth = 1usize;
+                    while j < len && depth > 0 {
+                        if let Some(next_j) = skip_rust_literal(bytes, j) {
+                            j = next_j;
+                            continue;
+                        }
+                        match bytes[j] {
+                            b'[' => depth += 1,
+                            b']' => depth -= 1,
+                            _ => {}
+                        }
+                        j += 1;
                     }
-                    match bytes[j] {
-                        b'[' => depth += 1,
-                        b']' => depth -= 1,
-                        _ => {}
+                    let attr_end = if depth == 0 { j - 1 } else { j };
+                    let compact: String = stripped[attr_start..attr_end]
+                        .chars()
+                        .filter(|c| !c.is_whitespace())
+                        .collect();
+                    if is_kani_proof_attr(&compact) && active_proof.is_none() {
+                        pending_proof = true;
                     }
-                    j += 1;
+                    i = j;
+                    continue;
                 }
-                let attr_end = if depth == 0 { j - 1 } else { j };
-                let compact: String = stripped[attr_start..attr_end]
-                    .chars()
-                    .filter(|c| !c.is_whitespace())
-                    .collect();
-                if is_kani_proof_attr(&compact) && active_proof.is_none() {
-                    pending_proof = true;
-                }
-                i = j;
-                continue;
             }
 
             if pending_proof {
@@ -279,5 +282,15 @@ fn verify_cfg_attr_harness() {
         assert_eq!(targets.len(), 1);
         assert_eq!(targets[0].name, "verify_cfg_attr_harness");
         assert_eq!(targets[0].probes, ["cfg_probe"]);
+    }
+
+    #[test]
+    fn discover_kani_proofs_allows_whitespace_after_hash() {
+        let src = "# [kani::proof]\nfn verify_spaced_attr() { kani::cover!(true, \"spaced\"); }\n";
+        let files = vec![(RelPath::parse("src/spaced.rs").unwrap(), src.to_string())];
+        let targets = discover_kani_proofs(&files);
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].name, "verify_spaced_attr");
+        assert_eq!(targets[0].probes, ["spaced"]);
     }
 }

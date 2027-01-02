@@ -98,6 +98,20 @@ impl LakeRootMapping {
     }
 }
 
+fn join_src_dir(pkg: &str, lib: &str) -> String {
+    let parts: Vec<&str> = [pkg, lib]
+        .into_iter()
+        .flat_map(|s| s.split(['/', '\\']))
+        .map(str::trim)
+        .filter(|seg| !seg.is_empty() && *seg != ".")
+        .collect();
+    if parts.is_empty() {
+        ".".to_owned()
+    } else {
+        parts.join("/")
+    }
+}
+
 pub(super) fn lake_default_root_mappings_toml(lakefile: &str) -> Vec<LakeRootMapping> {
     let Ok(config) = lakefile.parse::<toml::Table>() else {
         return Vec::new();
@@ -124,10 +138,10 @@ pub(super) fn lake_default_root_mappings_toml(lakefile: &str) -> Vec<LakeRootMap
         .filter_map(|lib| Some((lib.get("name")?.as_str()?, lib)))
         .filter(|(name, _)| defaults.iter().any(|d| d == name))
         .flat_map(|(name, lib)| {
-            let src_dir = lib
-                .get("srcDir")
-                .and_then(toml::Value::as_str)
-                .unwrap_or(pkg_src_dir);
+            let src_dir = match lib.get("srcDir").and_then(toml::Value::as_str) {
+                Some(lib_dir) => join_src_dir(pkg_src_dir, lib_dir),
+                None => join_src_dir(pkg_src_dir, "."),
+            };
             let roots = match lib.get("roots") {
                 None => vec![name.to_owned()],
                 Some(value) => value
@@ -142,7 +156,7 @@ pub(super) fn lake_default_root_mappings_toml(lakefile: &str) -> Vec<LakeRootMap
             };
             roots.into_iter().map(move |module| LakeRootMapping {
                 module,
-                src_dir: src_dir.to_owned(),
+                src_dir: src_dir.clone(),
             })
         })
         .collect()
@@ -284,7 +298,10 @@ pub(super) fn lake_default_root_mappings_lean(lakefile: &str) -> Vec<LakeRootMap
 
     libs.into_iter()
         .flat_map(|(name, src_dir, roots)| {
-            let dir = src_dir.unwrap_or_else(|| pkg_src_dir.clone());
+            let dir = match src_dir {
+                Some(lib_dir) => join_src_dir(&pkg_src_dir, &lib_dir),
+                None => join_src_dir(&pkg_src_dir, "."),
+            };
             let modules = roots.unwrap_or_else(|| vec![name]);
             modules.into_iter().map(move |module| LakeRootMapping {
                 module,
@@ -292,6 +309,64 @@ pub(super) fn lake_default_root_mappings_lean(lakefile: &str) -> Vec<LakeRootMap
             })
         })
         .collect()
+}
+
+fn load_lake_default_root_mappings(project: &Path) -> Result<Vec<LakeRootMapping>, String> {
+    let toml_path = project.join("lakefile.toml");
+    let lean_path = project.join("lakefile.lean");
+    if toml_path.is_file() {
+        let content = fs::read_to_string(&toml_path).map_err(|e| e.to_string())?;
+        Ok(lake_default_root_mappings_toml(&content))
+    } else if lean_path.is_file() {
+        let content = fs::read_to_string(&lean_path).map_err(|e| e.to_string())?;
+        Ok(lake_default_root_mappings_lean(&content))
+    } else {
+        Err("unavailable: Lean replay requires lakefile.toml or lakefile.lean".into())
+    }
+}
+
+fn lean_target_module_name(
+    target_rel: &str,
+    mappings: &[LakeRootMapping],
+) -> Result<String, String> {
+    let normalized = target_rel.trim_end_matches('/').replace('\\', "/");
+    let normalized = normalized.strip_prefix("./").unwrap_or(&normalized);
+    if !normalized.ends_with(".lean") {
+        return Err("Lean targets must be module .lean files".into());
+    }
+    let module = mappings
+        .iter()
+        .find(|m| m.expected_source_path() == normalized)
+        .map(|m| m.module.clone())
+        .or_else(|| {
+            mappings.iter().find_map(|m| {
+                let dir = m.src_dir.trim().trim_matches('/').replace('\\', "/");
+                if dir.is_empty() || dir == "." {
+                    return None;
+                }
+                let prefix = format!("{dir}/");
+                normalized
+                    .strip_prefix(&prefix)
+                    .and_then(|s| s.strip_suffix(".lean"))
+                    .map(|s| s.replace('/', "."))
+            })
+        })
+        .unwrap_or_else(|| {
+            normalized
+                .strip_suffix(".lean")
+                .unwrap_or(normalized)
+                .replace('/', ".")
+        });
+    if module
+        .split('.')
+        .any(|part| part.is_empty() || !part.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+    {
+        return Err("unsupported Lean module path".into());
+    }
+    if module.split('.').next() == Some("VerityTrustedCheck") {
+        return Err("reserved Lean checker module".into());
+    }
+    Ok(module)
 }
 
 /// Root modules of the `lakefile.toml` default targets, the only modules `lake check` replays.
@@ -307,17 +382,7 @@ pub(super) fn verify_lean_lake_root_targets(
     project: &Path,
     target_mappings: &[(String, String)],
 ) -> Result<(), String> {
-    let toml_path = project.join("lakefile.toml");
-    let lean_path = project.join("lakefile.lean");
-    let mappings = if toml_path.is_file() {
-        let content = fs::read_to_string(&toml_path).map_err(|e| e.to_string())?;
-        lake_default_root_mappings_toml(&content)
-    } else if lean_path.is_file() {
-        let content = fs::read_to_string(&lean_path).map_err(|e| e.to_string())?;
-        lake_default_root_mappings_lean(&content)
-    } else {
-        return Err("unavailable: Lean replay requires lakefile.toml or lakefile.lean".into());
-    };
+    let mappings = load_lake_default_root_mappings(project)?;
     for (module, target_rel) in target_mappings {
         let matching: Vec<&LakeRootMapping> =
             mappings.iter().filter(|m| &m.module == module).collect();
@@ -1100,23 +1165,14 @@ pub(crate) fn run_formal_with_phase(
                 on_phase("module_compile");
                 let mut imported_modules = Vec::with_capacity(check.targets.len());
                 let mut imported_targets = Vec::with_capacity(check.targets.len());
+                let lake_mappings = load_lake_default_root_mappings(&project).unwrap_or_default();
                 for (number, target) in check.targets.iter().enumerate() {
                     let target = target.trim_end_matches('/');
                     let target_path = external_native_path(&inside(&project, target, false)?);
-                    let module = target
-                        .strip_suffix(".lean")
-                        .ok_or("Lean targets must be module .lean files")?
-                        .replace('/', ".");
-                    if module.split('.').any(|part| {
-                        part.is_empty()
-                            || !part.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-                    }) {
-                        return Err("unsupported Lean module path".into());
-                    }
-                    if module.split('.').next() == Some("VerityTrustedCheck") {
-                        return Err("reserved Lean checker module".into());
-                    }
-                    let output_path = modules.join(target).with_extension("olean");
+                    let module = lean_target_module_name(target, &lake_mappings)?;
+                    let output_path = modules
+                        .join(module.replace('.', "/"))
+                        .with_extension("olean");
                     fs::create_dir_all(
                         output_path
                             .parent()
@@ -1582,6 +1638,7 @@ pub(super) fn extract_rust_path_attr_targets(source: &str) -> Vec<String> {
     let len = bytes.len();
     let mut i = 0usize;
     let mut paths = Vec::new();
+    let mut mod_stack: Vec<Option<String>> = Vec::new();
     while i < len {
         if let Some(next_i) = skip_rust_literal(bytes, i) {
             i = next_i;
@@ -1612,7 +1669,18 @@ pub(super) fn extract_rust_path_attr_targets(source: &str) -> Vec<String> {
                             j += 1;
                         }
                         if let Some((path, next_i)) = parse_rust_string_literal(&stripped, j) {
-                            paths.push(path);
+                            let dir_prefix = mod_stack
+                                .iter()
+                                .flatten()
+                                .map(String::as_str)
+                                .collect::<Vec<_>>()
+                                .join("/");
+                            let resolved = if dir_prefix.is_empty() {
+                                path
+                            } else {
+                                format!("{dir_prefix}/{path}")
+                            };
+                            paths.push(resolved);
                             i = next_i;
                             continue;
                         }
@@ -1620,19 +1688,106 @@ pub(super) fn extract_rust_path_attr_targets(source: &str) -> Vec<String> {
                 }
             }
         }
+        if bytes.get(i..i + 3) == Some(b"mod")
+            && (i == 0 || (!bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_'))
+            && bytes
+                .get(i + 3)
+                .is_some_and(|b| !b.is_ascii_alphanumeric() && *b != b'_')
+        {
+            let mut j = i + 3;
+            while j < len && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if bytes.get(j..j + 2) == Some(b"r#") {
+                j += 2;
+            }
+            let name_start = j;
+            while j < len && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                j += 1;
+            }
+            let name_end = j;
+            while j < len && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if name_end > name_start && bytes.get(j) == Some(&b'{') {
+                let name = stripped[name_start..name_end].to_owned();
+                mod_stack.push(Some(name));
+                i = j + 1;
+                continue;
+            }
+        }
+        match bytes[i] {
+            b'{' => mod_stack.push(None),
+            b'}' => {
+                mod_stack.pop();
+            }
+            _ => {}
+        }
         i += 1;
     }
     paths
 }
 
 fn verus_obligation_enclosing_cfg(source_before: &str) -> Option<&'static str> {
-    let tokens = rust_tokens_from_stripped(source_before);
+    let stripped = strip_rust_source(source_before, true);
+    let tokens = rust_tokens_from_stripped(&stripped);
     let at = |k: usize, want: &str| tokens.get(k).is_some_and(|(t, _)| *t == want);
     let mut stack: Vec<Option<&'static str>> = vec![None];
     let mut pending_cfg: Option<&'static str> = None;
+    let mut pending_macro_rules = false;
+    let mut macro_delim: Option<(&'static str, &'static str, usize)> = None;
     let mut i = 0usize;
     while i < tokens.len() {
         let tok = tokens[i].0;
+        if let Some((open_d, close_d, ref mut depth)) = macro_delim {
+            if tok == open_d {
+                *depth += 1;
+            } else if tok == close_d {
+                *depth -= 1;
+                if *depth == 0 {
+                    macro_delim = None;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if pending_macro_rules {
+            match tok {
+                "{" => {
+                    macro_delim = Some(("{", "}", 1));
+                    pending_macro_rules = false;
+                    pending_cfg = None;
+                    i += 1;
+                    continue;
+                }
+                "(" => {
+                    macro_delim = Some(("(", ")", 1));
+                    pending_macro_rules = false;
+                    pending_cfg = None;
+                    i += 1;
+                    continue;
+                }
+                "[" => {
+                    macro_delim = Some(("[", "]", 1));
+                    pending_macro_rules = false;
+                    pending_cfg = None;
+                    i += 1;
+                    continue;
+                }
+                ";" => {
+                    pending_macro_rules = false;
+                    pending_cfg = None;
+                }
+                _ => {}
+            }
+            i += 1;
+            continue;
+        }
+        if tok == "macro_rules" && at(i + 1, "!") {
+            pending_macro_rules = true;
+            i += 2;
+            continue;
+        }
         if tok == "#" {
             let is_inner = at(i + 1, "!");
             let bracket = if is_inner { i + 2 } else { i + 1 };
@@ -1677,6 +1832,9 @@ fn verus_obligation_enclosing_cfg(source_before: &str) -> Option<&'static str> {
         }
         i += 1;
     }
+    if macro_delim.is_some() || pending_macro_rules {
+        return Some("macro_rules");
+    }
     stack.into_iter().flatten().next().or(pending_cfg)
 }
 
@@ -1697,7 +1855,7 @@ pub(super) fn verus_obligation_targets(
                 .ok_or_else(|| format!("Verus target is not a frozen Rust artifact: {path}"))?;
             Ok((
                 path,
-                strip_rust_source(&artifact.content.replace("\r\n", "\n"), true),
+                strip_rust_source(&artifact.content.replace("\r\n", "\n"), false),
             ))
         })
         .collect::<Result<Vec<_>, String>>()?;
@@ -1706,14 +1864,15 @@ pub(super) fn verus_obligation_targets(
     }
     check.obligations.iter().map(|obligation| {
         let statement = obligation.statement.replace("\r\n", "\n");
-        let stripped_owned = strip_rust_source(statement.trim(), true);
+        let stripped_owned = strip_rust_source(statement.trim(), false);
         let stripped = stripped_owned.trim();
         let tokens = rust_tokens_from_stripped(stripped);
         let has_contract = verus_decl_matches_name(&tokens, &obligation.name)
             && tokens.iter().any(|(token, _)| *token == "ensures");
         let mut matched_paths = Vec::new();
         for (path, source) in &targets {
-            let definitions = rust_tokens_from_stripped(source);
+            let scan_source = strip_rust_source(source, true);
+            let definitions = rust_tokens_from_stripped(&scan_source);
             let definitions = definitions.windows(2).filter(|pair| {
                 pair[0].0 == "fn" && pair[1].0 == obligation.name
             }).count();
@@ -1727,6 +1886,12 @@ pub(super) fn verus_obligation_targets(
                     && after.trim_start().starts_with('{')
                 {
                     if let Some(attr) = verus_obligation_enclosing_cfg(before) {
+                        if attr == "macro_rules" {
+                            return Err(format!(
+                                "Verus obligation {} must not be enclosed in a macro_rules! definition",
+                                obligation.name
+                            ));
+                        }
                         return Err(format!(
                             "Verus obligation {} must not have #[{attr}] on the item or an enclosing block",
                             obligation.name
@@ -2020,7 +2185,7 @@ roots = ["B.Main"]
                 },
                 LakeRootMapping {
                     module: "B.Main".into(),
-                    src_dir: "alt".into(),
+                    src_dir: "pkg/alt".into(),
                 },
             ]
         );
@@ -2046,10 +2211,75 @@ lean_lib B where
                 },
                 LakeRootMapping {
                     module: "B".into(),
-                    src_dir: "custom".into(),
+                    src_dir: "pkg/custom".into(),
                 },
             ]
         );
+        assert_eq!(
+            lean_target_module_name(
+                "pkg/alt/B/Main.lean",
+                &lake_default_root_mappings_toml(toml)
+            )
+            .unwrap(),
+            "B.Main"
+        );
+        assert_eq!(
+            lean_target_module_name(
+                "src/Target.lean",
+                &[LakeRootMapping {
+                    module: "Target".into(),
+                    src_dir: "src".into(),
+                }]
+            )
+            .unwrap(),
+            "Target"
+        );
+        assert_eq!(
+            extract_rust_path_attr_targets(
+                r#"mod outer { mod inner { #[path = "leaf.rs"] mod leaf; } fn f() {} #[path = "sib.rs"] mod sib; }"#
+            ),
+            vec!["outer/inner/leaf.rs", "outer/sib.rs"]
+        );
+        assert_eq!(verus_obligation_enclosing_cfg("macro_rules! m { () => { "), Some("macro_rules"));
+        assert_eq!(verus_obligation_enclosing_cfg("macro_rules! m ( () => ( "), Some("macro_rules"));
+        assert_eq!(verus_obligation_enclosing_cfg("macro_rules! m { () => {} }\n"), None);
+        assert_eq!(
+            verus_obligation_enclosing_cfg("let _s = \"#[cfg(test)] {\";\n"),
+            None
+        );
+        let check = |src: &str, stmt: &str| FormalCheck {
+            id: "v".into(),
+            adapter: FormalAdapter::Verus,
+            scope: ClaimScope::Code,
+            project_dir: ".".into(),
+            targets: vec!["lib.rs".into()],
+            artifacts: vec![verity_core::delegation::ContractArtifact {
+                path: "lib.rs".into(),
+                content: src.into(),
+            }],
+            obligations: vec![Obligation {
+                name: "f".into(),
+                statement: stmt.into(),
+            }],
+            allowed_axioms: vec![],
+            assumptions: vec![],
+            bounds: vec![],
+        };
+        assert!(verus_obligation_targets(&check(
+            "fn f() ensures 'a' == 'b' { }",
+            "fn f() ensures 'a' == 'a'"
+        ))
+        .is_err());
+        assert!(verus_obligation_targets(&check(
+            "fn f() ensures 'a' == 'a' { }",
+            "fn f() ensures 'a' == 'a'"
+        ))
+        .is_ok());
+        assert!(verus_obligation_targets(&check(
+            "macro_rules! m { () => { fn f() ensures true { } } }",
+            "fn f() ensures true"
+        ))
+        .is_err());
 
         let dir = std::env::temp_dir().join(format!("verity-lean-srcdir-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);

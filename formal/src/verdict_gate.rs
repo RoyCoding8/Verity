@@ -54,12 +54,16 @@ pub fn prove_verdict_and_hygiene_gate() {
                 | (CheckKind::Cover, CheckStatus::Satisfied)
         )
     });
-    let unique_expected_covers = expected_probes.iter().all(|expected| {
-        checks
+    let unique_expected_covers = expected_probes.iter().enumerate().all(|(idx, expected)| {
+        expected_probes
             .iter()
-            .filter(|check| check.kind == CheckKind::Cover && check.description == *expected)
-            .count()
-            == 1
+            .enumerate()
+            .all(|(other, name)| other == idx || name != expected)
+            && checks
+                .iter()
+                .filter(|check| check.kind == CheckKind::Cover && check.description == *expected)
+                .count()
+                == 1
     });
     let metadata_valid = named && !should_panic && !solver_error;
     let should_pass =
@@ -86,9 +90,17 @@ pub fn prove_verdict_and_hygiene_gate() {
             VerdictReason::ProbeMatchCountMismatch { .. }
         ));
     }
+    let expected_probes_satisfied = if probe_count == 0 {
+        checks
+            .iter()
+            .filter(|check| check.kind == CheckKind::Cover && check.status == CheckStatus::Satisfied)
+            .count()
+    } else {
+        probe_count
+    };
     if should_pass {
         assert_eq!(verdict.checks_passed, successes);
-        assert_eq!(verdict.probes_satisfied, probe_count);
+        assert_eq!(verdict.probes_satisfied, expected_probes_satisfied);
         assert_eq!(verdict.reason, VerdictReason::AllPassed);
     }
 
